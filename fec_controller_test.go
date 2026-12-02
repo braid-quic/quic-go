@@ -174,6 +174,46 @@ func TestFECControllerCloseWithPendingIdleTimer(t *testing.T) {
 	require.Zero(t, fecRepairQueueLen(fc))
 }
 
+func TestFECControllerRandLossDecoupledFromTransientQueueAndBurstExcess(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	fc := newFECController(nil)
+	fc.clock = func() time.Time { return now }
+	fc.Activate(make([]byte, 32))
+	defer fc.Close()
+
+	// Learn 40% random loss on an uncongested 200ms link.
+	fc.UpdateObservedLoss(0.40, 256, 0, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, false, false, -1)
+	require.InDelta(t, 0.40, fc.randLossEst, 0.01)
+
+	// Transient self-induced queue (+60ms RTT) arrives: randLossEst must hold baseline (~0.40),
+	// NOT collapse to 0 or inflate from congestion tail-drops.
+	now = now.Add(200 * time.Millisecond)
+	fc.UpdateObservedLoss(0.55, 256, 0.12, 260*time.Millisecond, 260*time.Millisecond, 200*time.Millisecond, false, false, -1)
+	require.InDelta(t, 0.40, fc.randLossEst, 0.02, "transient queue must not zero out or inflate learned random loss")
+	require.Less(t, fc.burstExcessEst, 0.01, "transient queue must not inflate burstExcessEst")
+
+	// When real loss drops to 5% on a clean link, downward tracking adapts unconditionally.
+	for range 10 {
+		now = now.Add(200 * time.Millisecond)
+		fc.UpdateObservedLoss(0.05, 256, 0, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, false, false, -1)
+	}
+	require.Less(t, fc.randLossEst, 0.07)
+
+	// On a bursty channel with 8% mean loss and 6% excess burst std, design redundancy must rise above plain BEC.
+	for range 10 {
+		now = now.Add(200 * time.Millisecond)
+		fc.UpdateObservedLoss(0.08, 256, 0.06, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, false, false, -1)
+	}
+	redBursty := fc.UpdateObservedLoss(0.08, 256, 0.06, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, false, false, -1)
+	require.Greater(t, redBursty, fec.OptimalRedundancy(0.08)*1.3, "burstExcess must add burst headroom over plain BEC")
+
+	// When Policer activates, burstExcessEst clears immediately and randLossEst caps to policerLossCap.
+	now = now.Add(200 * time.Millisecond)
+	fc.UpdateObservedLoss(0.35, 256, 0.15, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, true, true, 0.08)
+	require.Zero(t, fc.burstExcessEst, "policer activation must clear burstExcessEst")
+	require.LessOrEqual(t, fc.randLossEst, 0.08+1e-9, "policer activation must cap randLossEst")
+}
+
 func BenchmarkFECControllerOnSourcePacked(b *testing.B) {
 	fc := newFECController(nil)
 	fc.Activate(make([]byte, 32))

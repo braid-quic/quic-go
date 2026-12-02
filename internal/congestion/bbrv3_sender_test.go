@@ -361,3 +361,60 @@ func TestBBRv3ProbeRTTExitResetsLowerBounds(t *testing.T) {
 	require.Zero(t, b.bwLo, "exiting ProbeRTT must reset bwLo per BBRv3 §4.3.4.5")
 	require.Equal(t, protocol.MaxByteCount, b.inflightLo, "exiting ProbeRTT must reset inflightLo per BBRv3 §4.3.4.5")
 }
+
+func TestBBRv3StartupSuppressesImpliedBWWhenQueued(t *testing.T) {
+	d := newBBRTestDriver(true)
+	b := d.b
+	b.minRTT = 100 * time.Millisecond
+	b.maxBW = BandwidthFromDelta(10_000_000, time.Second)
+	b.cwnd = b.bdp(8.0) // huge cwnd overshoot
+
+	// With standing queue > queueThresh, pacingRate must NOT use cwnd-implied BW.
+	b.recentMaxQ = 60 * time.Millisecond
+	b.recentMaxQAt = d.now
+	expected := Bandwidth(float64(b.maxBW) * b.pacingGain * 0.99)
+	require.InDelta(t, float64(expected), float64(b.pacingRate()), float64(expected)*0.02)
+}
+
+func TestBBRv3ZeroQueuePolicerDetectionAndGentleProbing(t *testing.T) {
+	d := newBBRTestDriver(true)
+	b := d.b
+	b.mode = bbrProbeBW
+	b.probePhase = probeBWUp
+	b.minRTT = 70 * time.Millisecond
+	b.minRTTStamp = d.now
+	b.maxBW = BandwidthFromDelta(25_000_000, time.Second)
+	b.cwnd = b.bdp(2.0)
+	b.priorInFlight = b.cwnd
+	b.roundPeakInFlight = b.cwnd
+
+	// Prior cruise round delivered ~18 MB/s raw at 8% random loss.
+	b.prevRoundRawBW = BandwidthFromDelta(18_000_000, time.Second)
+	b.prevRoundWireLoss = 0.08
+	b.prevRoundRandLoss = 0.08
+	b.randLossEst = 0.08
+	b.hasRandLoss = true
+	b.lastRandLossAt = d.now
+
+	// ProbeBW-Up sends 26 MB/s with 0ms queue, but policer clips raw delivery at 18 MB/s and wireLoss jumps to 30%.
+	b.roundStartTime = d.now.Add(-70 * time.Millisecond)
+	b.roundSentBytes = uint64(26_000_000 * 70 / 1000)
+	b.roundRawMaxBW = BandwidthFromDelta(18_000_000, time.Second)
+	b.wireLossEst = 0.30
+	b.recentMaxQ = 0
+
+	b.onRoundComplete(d.now, 70*time.Millisecond)
+	require.True(t, b.PolicerActive(), "zero-queue ProbeBW-Up clip must trigger policer hold")
+	require.True(t, b.FreezeFECUp(), "FEC upward updates must freeze during policer hold")
+	require.True(t, b.policerConfirmed)
+	require.Equal(t, probeBWDown, b.probePhase)
+	require.Less(t, b.maxBW, BandwidthFromDelta(22_000_000, time.Second), "maxBW window must clamp to policer rate")
+
+	// After policer hold expires, Refill -> ProbeBW-Up must use gentle 1.10x pacing gain.
+	d.now = b.policerHoldUntil.Add(time.Second)
+	b.probePhase = probeBWRefill
+	b.roundRawMaxBW = BandwidthFromDelta(18_000_000, time.Second)
+	b.onRoundComplete(d.now, 70*time.Millisecond)
+	require.Equal(t, probeBWUp, b.probePhase)
+	require.InDelta(t, 1.10, b.pacingGain, 1e-9, "confirmed policer must use gentle 1.10x probe gain")
+}

@@ -2103,6 +2103,11 @@ func (c *Conn) handleFramesWithFECFlag(
 					if fecAck, ok := c.sentPacketHandler.(interface {
 						MarkFECRecovered(protocol.PacketNumber, monotime.Time) bool
 						WireLossRateAndSamples() (float64, float64)
+						WireLossBurstExcess() float64
+						CongestionPolicerActive() bool
+						CongestionFreezeFECUp() bool
+						CongestionRandLossEst() float64
+						SetFECDormant(bool)
 					}); ok {
 						for _, seq := range ff.Seqs {
 							if pn, found := c.fec.LookupPN(seq); found {
@@ -2112,7 +2117,14 @@ func (c *Conn) handleFramesWithFECFlag(
 							}
 						}
 						wl, nEff := fecAck.WireLossRateAndSamples()
-						c.fec.UpdateObservedLoss(wl, nEff, c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT())
+						red := c.fec.UpdateObservedLoss(
+							wl, nEff, fecAck.WireLossBurstExcess(),
+							c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT(),
+							fecAck.CongestionPolicerActive(), fecAck.CongestionFreezeFECUp(), fecAck.CongestionRandLossEst(),
+						)
+						if red >= 0 {
+							fecAck.SetFECDormant(red <= 0.035)
+						}
 					}
 				}
 			default:
@@ -2429,9 +2441,23 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	// An ACK for an original packet that FEC already delivered can still
 	// correct the loss estimate after the packet left the retransmission history.
 	if encLevel == protocol.Encryption1RTT && c.fec.IsActive() {
-		if lr, ok := c.sentPacketHandler.(interface{ WireLossRateAndSamples() (float64, float64) }); ok {
+		if lr, ok := c.sentPacketHandler.(interface {
+			WireLossRateAndSamples() (float64, float64)
+			WireLossBurstExcess() float64
+			CongestionPolicerActive() bool
+			CongestionFreezeFECUp() bool
+			CongestionRandLossEst() float64
+			SetFECDormant(bool)
+		}); ok {
 			wl, nEff := lr.WireLossRateAndSamples()
-			c.fec.UpdateObservedLoss(wl, nEff, c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT())
+			red := c.fec.UpdateObservedLoss(
+				wl, nEff, lr.WireLossBurstExcess(),
+				c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT(),
+				lr.CongestionPolicerActive(), lr.CongestionFreezeFECUp(), lr.CongestionRandLossEst(),
+			)
+			if red >= 0 {
+				lr.SetFECDormant(red <= 0.035)
+			}
 		}
 	}
 	if !acked1RTTPacket {

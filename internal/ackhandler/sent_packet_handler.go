@@ -141,6 +141,7 @@ type sentPacketHandler struct {
 	enableECN  bool
 	ecnTracker ecnHandler
 	fecEnabled atomic.Bool
+	fecDormant atomic.Bool // true when auto-FEC is at 0%-loss floor (c <= 0.035): restore fast retransmit
 	wireLoss   *wireLossEstimator
 
 	perspective protocol.Perspective
@@ -953,7 +954,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	timeThresholdEighths := uint8(defaultTimeThresholdEighths)
 	if space == protocol.PacketNumberSpaceAppData {
 		timeThresholdEighths = h.timeThresholdEighths
-		if h.fecEnabled.Load() && timeThresholdEighths < 3 {
+		if h.fecEnabled.Load() && !h.fecDormant.Load() && timeThresholdEighths < 3 {
 			// Give FECRecoveredFrame (8+3)/8 = 1.375x RTT grace to arrive through transient queues
 			timeThresholdEighths = 3
 		}
@@ -970,7 +971,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	// When encrypted 1-RTT FEC is active, disable packetThreshold (which fires in ~7ms at 250 Mbps,
 	// long before FECRecoveredFrame can travel 1 RTT back) and rely on RFC 9002 time threshold
 	// (1.375 * RTT) so FECRecoveredFrame cancels ~99% of premature QUIC retransmissions.
-	if h.fecEnabled.Load() && encLevel == protocol.Encryption1RTT {
+	// When auto-FEC is dormant at its 0%-loss floor (e.g. lossless FIFO bottleneck), restore
+	// standard RFC 9002 packetThreshold so congestion tail-drops recover without waiting 1.375x RTT.
+	if h.fecEnabled.Load() && !h.fecDormant.Load() && encLevel == protocol.Encryption1RTT {
 		usePacketThreshold = false
 	}
 
@@ -1494,6 +1497,39 @@ func (h *sentPacketHandler) CongestionFECMode() bool {
 	return false
 }
 
+// SetFECDormant informs loss detection whether auto-FEC is currently dormant at its
+// 0%-loss floor so RFC 9002 packet-threshold fast retransmit can recover FIFO tail-drops.
+func (h *sentPacketHandler) SetFECDormant(dormant bool) {
+	h.fecDormant.Store(dormant)
+}
+
+// CongestionPolicerActive reports whether the congestion controller recently detected a
+// zero-queue rate policer.
+func (h *sentPacketHandler) CongestionPolicerActive() bool {
+	if pCC, ok := h.getCongestionControl().(interface{ PolicerActive() bool }); ok {
+		return pCC.PolicerActive()
+	}
+	return false
+}
+
+// CongestionFreezeFECUp reports whether the congestion controller is probing above cruise
+// or holding a policer cap, during which FEC upward redundancy updates should freeze.
+func (h *sentPacketHandler) CongestionFreezeFECUp() bool {
+	if fCC, ok := h.getCongestionControl().(interface{ FreezeFECUp() bool }); ok {
+		return fCC.FreezeFECUp()
+	}
+	return h.CongestionPolicerActive()
+}
+
+// CongestionRandLossEst returns the congestion controller's decoupled random erasure
+// estimate, or -1 if the active controller does not track one.
+func (h *sentPacketHandler) CongestionRandLossEst() float64 {
+	if rCC, ok := h.getCongestionControl().(interface{ RandLossEst() float64 }); ok {
+		return rCC.RandLossEst()
+	}
+	return -1
+}
+
 func (h *sentPacketHandler) flushWireLossRate() {
 	wl := h.ensureWireLoss()
 	if wl == nil {
@@ -1584,4 +1620,13 @@ func (h *sentPacketHandler) WireLossRateAndSamples() (float64, float64) {
 		return -1, 0
 	}
 	return h.wireLoss.rateAndEffSamples()
+}
+
+// WireLossBurstExcess returns excess loss variability beyond stationary i.i.d. BEC
+// (window-to-window excess std + lag-1 consecutive-loss overdispersion).
+func (h *sentPacketHandler) WireLossBurstExcess() float64 {
+	if !h.fecEnabled.Load() || h.wireLoss == nil {
+		return 0
+	}
+	return h.wireLoss.burstExcess()
 }

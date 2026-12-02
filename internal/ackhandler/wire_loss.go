@@ -1,6 +1,7 @@
 package ackhandler
 
 import (
+	"math"
 	"slices"
 
 	"github.com/apernet/quic-go/internal/protocol"
@@ -53,8 +54,10 @@ func (e *wireLossEstimator) record(pn protocol.PacketNumber, lost bool) {
 // packets from the same ACK together instead of splitting a loss sweep into artificial
 // 0% and 100% windows.
 func (e *wireLossEstimator) flush() {
-	if e.windows[e.current].resolved >= wireLossWindowSize {
-		e.windows[e.current].sealed = true
+	w := &e.windows[e.current]
+	if w.resolved >= wireLossWindowSize && !w.sealed {
+		slices.Sort(w.lost)
+		w.sealed = true
 	}
 }
 
@@ -126,4 +129,69 @@ func (e *wireLossEstimator) rateAndEffSamples() (float64, float64) {
 func (e *wireLossEstimator) rate() float64 {
 	r, _ := e.rateAndEffSamples()
 	return r
+}
+
+// burstExcess estimates excess loss variability beyond stationary i.i.d. Bernoulli (BEC)
+// by combining two zero-allocation overdispersion statistics across sealed windows:
+//  1. Macro window-to-window excess standard deviation:
+//     std_macro = sqrt(max(0, s^2 - 1.15 * p*(1-p)/n_bar))
+//  2. Micro lag-1 adjacent-loss overdispersion:
+//     p_adj = #{pn : pn-1 also lost} / totalLost
+//     micro = 0.50 * p * max(0, p_adj - p - 0.03)
+//
+// Both terms vanish on stationary i.i.d. BEC and lossless channels while rising cleanly
+// on Gilbert-Elliott / Markov fades and periodic consecutive-drop bursts.
+func (e *wireLossEstimator) burstExcess() float64 {
+	var (
+		rates     [16]float64
+		count     int
+		sumRate   float64
+		sumN      float64
+		totalLost int
+		adjLost   int
+	)
+	for i := range e.windows {
+		w := &e.windows[i]
+		if !w.sealed || w.resolved == 0 {
+			continue
+		}
+		r := float64(len(w.lost)) / float64(w.resolved)
+		rates[count] = r
+		count++
+		sumRate += r
+		sumN += float64(w.resolved)
+		totalLost += len(w.lost)
+		for j := 1; j < len(w.lost); j++ {
+			if w.lost[j] == w.lost[j-1]+1 {
+				adjLost++
+			}
+		}
+	}
+	if count < 3 {
+		return 0
+	}
+	meanP := sumRate / float64(count)
+	if meanP <= 0.005 || meanP >= 0.995 {
+		return 0
+	}
+	meanN := sumN / float64(count)
+	var sumSq float64
+	for i := range count {
+		d := rates[i] - meanP
+		sumSq += d * d
+	}
+	sampleVar := sumSq / float64(count-1)
+	becVar := meanP * (1.0 - meanP) / meanN
+	var stdMacro float64
+	if excessVar := sampleVar - 1.15*becVar; excessVar > 0 {
+		stdMacro = math.Sqrt(excessVar)
+	}
+	var micro float64
+	if totalLost >= 8 {
+		pAdj := float64(adjLost) / float64(totalLost)
+		if diff := pAdj - meanP - 0.03; diff > 0 {
+			micro = 0.50 * meanP * diff
+		}
+	}
+	return stdMacro + micro
 }

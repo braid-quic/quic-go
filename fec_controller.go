@@ -25,12 +25,12 @@ const (
 	// packets return from the wire (OptimalRedundancy(0.08) ~ 16% startup overhead; drops
 	// to the 3% floor immediately on the first lossless ACK batch).
 	initialAdaptiveLoss = 0.08
-	// lossEstConfidenceZ adds a 1.0-sigma one-sided upper confidence margin
-	// z_est * sqrt(p*(1-p)/N_eff) when sizing FEC from a noisy wire-loss sample, so
-	// finite-sample estimation dips below true loss do not starve the sliding window
-	// while remaining strictly 0 when p == 0 (lossless / congestion-only links) and
-	// keeping high-loss steady-state wire overhead tight near Formula 2's Shannon target.
-	lossEstConfidenceZ = 1.0
+	// lossEstConfidenceZ adds a 0.5-sigma one-sided upper confidence margin
+	// z_est * sqrt(p*(1-p)/N_eff) when sizing FEC from a noisy wire-loss sample, paired
+	// with excess burst variability estimation so finite-sample estimation dips and
+	// Gilbert-Elliott fades do not starve the sliding window while remaining strictly 0
+	// on lossless links and tight near Formula 2's Shannon target on stationary BEC.
+	lossEstConfidenceZ = 0.5
 	// seqToPNRingSize must exceed 1.5 * BDP in source packets so FECRecoveredFrame can
 	// still resolve the QUIC packet number on high-BDP links (e.g. 1 Gbps / 200 ms RTT).
 	seqToPNRingSize = 32768
@@ -61,6 +61,11 @@ type fecController struct {
 	idleDebounce     time.Duration // RTT-adaptive: clamp(0.04 * minRTT, 2ms, 10ms)
 	recentMaxQ       time.Duration // 2-RTT peak queuing delay (phase-aligned with WireLossRate EWMA)
 	recentMaxQAt     time.Time
+	randLossEst      float64 // queue- & policer-decoupled baseline random erasure estimate
+	burstExcessEst   float64 // queue- & policer-decoupled excess burst variability beyond i.i.d. BEC
+	hasRandLoss      bool
+	lastLossUpdateAt time.Time
+	clock            func() time.Time // time.Now, replaceable in tests
 	idleTimer        *time.Timer
 	idleArmed        bool      // idleTimer is pending and will call onIdleBurstEdge
 	lastSourceAt     time.Time // when the most recent non-FIN source packet was packed
@@ -78,6 +83,7 @@ func newFECController(hasData func()) *fecController {
 	// a connection costs nothing.
 	return &fecController{
 		hasData: hasData,
+		clock:   time.Now,
 	}
 }
 
@@ -152,18 +158,27 @@ func (fc *fecController) LookupPN(seq uint32) (protocol.PacketNumber, bool) {
 
 // UpdateObservedLoss dynamically adjusts Braid-QUIC redundancy using closed-form
 // analytical equations (zero step-bucket presets!):
-//  1. One-sided estimation confidence bound (when effSamples > 0 and wireLoss > 0):
-//     eps_ucb = min(0.72, wireLoss + 1.25 * sqrt(wireLoss*(1-wireLoss)/N_eff))
-//  2. Smooth logistic queuing-delay confidence:
+//  1. Smooth logistic queuing-delay confidence:
 //     r_q = (max(latestRTT, smoothedRTT) - minRTT) / max(20ms, 0.10 * minRTT)
 //     w_rand = 1 / (1 + exp(6 * (r_q - 0.85)))
-//  3. Direct loss-driven geometry & finite-window CLT redundancy:
-//     ConfigForLoss(eps_ucb * w_rand)
+//  2. Queue- & policer-decoupled continuous random-loss & burst-variability estimators:
+//     - Because eps_total >= eps_rand always holds, downward moves (wireLoss < randLossEst)
+//       track unconditionally with time constant 0.35 * RTT.
+//     - Upward moves (wireLoss >= randLossEst) are gated by w_rand^2 (and frozen while
+//       freezeUp is true during policer hold or ProbeBW-Up overshooting), so transient queues
+//       hold the learned random-loss baseline instead of zeroing out FEC, while congestion
+//       tail-drops and policer bursts never inflate redundancy.
+//     - burstExcessEst tracks excess burst variability beyond i.i.d. BEC with the same
+//       queue/policer decoupling (and resets to 0 whenever policerActive is true).
+//  3. Finite-sample confidence bound + excess burst headroom + loss-driven geometry:
+//     eps_design = min(0.72, eps_rand + z_est*sqrt(eps_rand*(1-eps_rand)/N_eff) + min(burstExcess, eps_rand))
+//     ConfigForLoss(eps_design)
 //
+// Returns the active redundancy ratio (or -1 if unchanged).
 // Also updates the RTT-adaptive burst-tail debounce T_debounce = clamp(0.04*minRTT, 2ms, 10ms).
-func (fc *fecController) UpdateObservedLoss(wireLoss float64, effSamples float64, latestRTT, smoothedRTT, minRTT time.Duration) {
+func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess float64, latestRTT, smoothedRTT, minRTT time.Duration, policerActive, freezeUp bool, policerLossCap float64) float64 {
 	if !fc.IsActive() {
-		return
+		return -1
 	}
 	if minRTT > 0 {
 		deb := time.Duration(float64(minRTT) * 0.04)
@@ -178,15 +193,9 @@ func (fc *fecController) UpdateObservedLoss(wireLoss float64, effSamples float64
 		fc.mu.Unlock()
 	}
 	if wireLoss < 0 {
-		return
+		return -1
 	}
-	lossEst := wireLoss
-	if lossEst > 0 && lossEst < 1 && effSamples > 0 {
-		lossEst += lossEstConfidenceZ * math.Sqrt(lossEst*(1.0-lossEst)/effSamples)
-		if lossEst > 0.72 {
-			lossEst = 0.72
-		}
-	}
+	now := fc.clock()
 	wRand := 1.0
 	if minRTT > 0 {
 		refRTT := latestRTT
@@ -197,7 +206,6 @@ func (fc *fecController) UpdateObservedLoss(wireLoss float64, effSamples float64
 		if refRTT > minRTT {
 			qNow = refRTT - minRTT
 		}
-		now := time.Now()
 		holdWin := 2 * minRTT
 		if holdWin < 200*time.Millisecond {
 			holdWin = 200 * time.Millisecond
@@ -215,8 +223,85 @@ func (fc *fecController) UpdateObservedLoss(wireLoss float64, effSamples float64
 			wRand = 1.0 / (1.0 + math.Exp(6.0*(rq-0.85)))
 		}
 	}
-	effRandLoss := lossEst * wRand
-	fc.enc.SetLossRate(effRandLoss)
+
+	rtt := minRTT
+	if rtt < 50*time.Millisecond {
+		rtt = 50 * time.Millisecond
+	}
+
+	fc.mu.Lock()
+	if !fc.hasRandLoss {
+		if !policerActive && !freezeUp {
+			fc.randLossEst = wireLoss * wRand
+			fc.burstExcessEst = burstExcess * wRand
+			fc.hasRandLoss = true
+			fc.lastLossUpdateAt = now
+		}
+	} else {
+		dt := now.Sub(fc.lastLossUpdateAt)
+		if dt < 0 {
+			dt = 0
+		}
+		fc.lastLossUpdateAt = now
+		if policerActive {
+			fc.burstExcessEst = 0
+			if policerLossCap >= 0 && fc.randLossEst > policerLossCap {
+				fc.randLossEst = policerLossCap
+			}
+		}
+		if wireLoss < fc.randLossEst {
+			// Total wire loss is always an upper bound on physical random erasure.
+			tau := 0.35 * rtt.Seconds()
+			alpha := 1.0 - math.Exp(-dt.Seconds()/tau)
+			fc.randLossEst += alpha * (wireLoss - fc.randLossEst)
+		} else if !policerActive && !freezeUp {
+			// Gate upward moves by wRand^2 so queuing tail-drops never inflate FEC,
+			// while preserving the learned random-loss baseline across transient queues.
+			wEff := wRand * wRand
+			tau := 0.50 * rtt.Seconds()
+			alpha := 1.0 - math.Exp(-dt.Seconds()*wEff/tau)
+			fc.randLossEst += alpha * (wireLoss - fc.randLossEst)
+		}
+		// Track excess burst variability with the same queue & policer decoupling:
+		// decay downward when burstiness subsides, gate upward by wRand^2.
+		if burstExcess < fc.burstExcessEst {
+			tau := 0.50 * rtt.Seconds()
+			alpha := 1.0 - math.Exp(-dt.Seconds()/tau)
+			fc.burstExcessEst += alpha * (burstExcess - fc.burstExcessEst)
+		} else if !policerActive && !freezeUp {
+			wEff := wRand * wRand
+			tau := 0.50 * rtt.Seconds()
+			alpha := 1.0 - math.Exp(-dt.Seconds()*wEff/tau)
+			fc.burstExcessEst += alpha * (burstExcess - fc.burstExcessEst)
+		}
+	}
+	effRandLoss := fc.randLossEst
+	effBurst := fc.burstExcessEst
+	hasEst := fc.hasRandLoss
+	fc.mu.Unlock()
+
+	if !hasEst {
+		return -1
+	}
+	designLoss := effRandLoss
+	if designLoss > 0.005 && designLoss < 0.72 {
+		nEff := effSamples
+		if nEff < 12 {
+			nEff = 12
+		} else if nEff > 256 {
+			// Cap at the wire-loss EWMA effective sample size so transient 2-window
+			// good-state dips on bursty channels do not strip away burst headroom.
+			nEff = 256
+		}
+		ucb := lossEstConfidenceZ * math.Sqrt(designLoss*(1.0-designLoss)/nEff)
+		burst := min(effBurst, effRandLoss)
+		designLoss += ucb + burst
+	}
+	if designLoss > 0.72 {
+		designLoss = 0.72
+	}
+	fc.enc.SetLossRate(designLoss)
+	return fec.OptimalRedundancy(designLoss)
 }
 
 // Close stops any active burst-tail flush timer cleanly on connection teardown.
