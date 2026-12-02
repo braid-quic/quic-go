@@ -10,12 +10,11 @@
 
 ## 技术白皮书与交互式说明网页
 
-完整技术白皮书已作为零外部依赖的静态网页内置在仓库中，包含 **9 个连续解析公式的逐步推导与手算示例**、**实时参数计算器**、**冗余流量全账本**、**6 种网络丢包模型说明**以及全部实测图表：
+完整技术白皮书已部署上线，并作为零外部依赖的静态网页内置在仓库中，包含 **9 个连续解析公式的逐步推导与手算示例**、**实时参数计算器**、**冗余流量全账本**、**6 种网络丢包模型说明**以及全部实测图表：
 
-- **中文版说明网页（默认）**：[`docs/index.html`](docs/index.html)
-- **English Whitepaper**：[`docs/en.html`](docs/en.html)
-- **本地查看**：直接在浏览器中打开 `docs/index.html`（完全离线可用，可直接打印为 PDF）。
-- **通过 GitHub Pages 公开**：在仓库 `Settings → Pages` 中将 `Source` 设为从默认分支的 `/docs` 目录部署，GitHub Pages 会自动以 `docs/index.html` 作为中文首页上线，右上角支持一键切换英文版。
+- **在线阅读（中文默认）**：<https://newfec.github.io/quic-go/>
+- **Online Whitepaper (English)**：<https://newfec.github.io/quic-go/en.html>
+- **本地离线查看**：直接在浏览器中打开 [`docs/index.html`](docs/index.html) 或 [`docs/en.html`](docs/en.html)（完全离线可用，可直接打印为 PDF）。
 
 ---
 
