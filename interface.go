@@ -199,6 +199,25 @@ type Config struct {
 	// Enable QUIC Stream Resets with Partial Delivery.
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
+	// EnableFEC enables Braid-QUIC encrypted 1-RTT FEC with dynamic repair length,
+	// TLS 1.3 key-derived seeds, and native QUIC pacing.
+	// When ChromeParrot or OmitFECTransportParam is also enabled, the 0xff0f transport
+	// parameter is omitted on the wire to preserve the handshake fingerprint, and FEC
+	// can be activated post-handshake via Conn.ActivateFEC once negotiated over the
+	// 1-RTT application control channel.
+	EnableFEC bool
+	// OmitFECTransportParam omits the 0xff0f enable_fec transport parameter even when
+	// EnableFEC is true, so FEC can be negotiated inside an encrypted 1-RTT control
+	// channel and activated via Conn.ActivateFEC without leaving a handshake fingerprint.
+	OmitFECTransportParam bool
+	// FECRedundancy sets the proactive repair-to-source ratio when EnableFEC is true.
+	// Non-positive values select automatic adaptation. The ratio must be finite
+	// and cannot exceed the repair queue's capacity (2048 repairs per source).
+	FECRedundancy float64
+	// EnableBBRv2 selects the BBRv2 congestion controller instead of NewReno.
+	// When combined with EnableFEC, BBRv2 uses RTT inflation & ECN so random link losses
+	// recovered by FEC do not collapse cwnd.
+	EnableBBRv2 bool
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
 
@@ -245,6 +264,12 @@ type ConnectionState struct {
 	SupportsStreamResetPartialDelivery struct {
 		// Remote is true if the peer advertised support.
 		// Local is true if support was enabled via Config.EnableStreamResetPartialDelivery.
+		Remote, Local bool
+	}
+	// SupportsFEC indicates support for Braid-QUIC encrypted 1-RTT FEC.
+	SupportsFEC struct {
+		// Remote is true if the peer negotiated FEC via transport parameters or Conn.ActivateFEC.
+		// Local is true if FEC was enabled via Config.EnableFEC.
 		Remote, Local bool
 	}
 	// RequireStreamCreditRelease is true if Config.RequireStreamCreditRelease was set.

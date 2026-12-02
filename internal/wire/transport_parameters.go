@@ -54,6 +54,8 @@ const (
 	legacyResetStreamAtParameterID transportParameterID = 0x17f7586d2cb571
 	// https://datatracker.ietf.org/doc/draft-ietf-quic-ack-frequency/11/
 	minAckDelayParameterID transportParameterID = 0xff04de1b
+	// Braid-QUIC encrypted 1-RTT FEC extension
+	enableFECParameterID transportParameterID = 0xff0f
 )
 
 // PreferredAddress is the value encoding in the preferred_address transport parameter
@@ -94,6 +96,7 @@ type TransportParameters struct {
 	MaxDatagramFrameSize protocol.ByteCount // RFC 9221
 	EnableResetStreamAt  bool               // https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/09/
 	MinAckDelay          *time.Duration
+	EnableFEC            bool // Braid-QUIC encrypted 1-RTT FEC
 
 	// ChromeFingerprint makes Marshal encode the parameters the way Google
 	// Chrome does. Client side only; see marshalChrome.
@@ -217,6 +220,11 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 				return fmt.Errorf("wrong length for reset_stream_at: %d (expected empty)", paramLen)
 			}
 			p.EnableResetStreamAt = true
+		case enableFECParameterID:
+			if paramLen != 0 {
+				return fmt.Errorf("wrong length for enable_fec: %d (expected empty)", paramLen)
+			}
+			p.EnableFEC = true
 		default:
 			if fromSessionTicket {
 				// A ticket might contain a parameter for an extension supported by an older
@@ -470,6 +478,10 @@ func (p *TransportParameters) Marshal(pers protocol.Perspective) []byte {
 	}
 	if p.MinAckDelay != nil {
 		b = p.marshalVarintParam(b, minAckDelayParameterID, uint64(*p.MinAckDelay/time.Microsecond))
+	}
+	if p.EnableFEC {
+		b = quicvarint.Append(b, uint64(enableFECParameterID))
+		b = quicvarint.Append(b, 0)
 	}
 
 	if pers == protocol.PerspectiveClient && len(AdditionalTransportParametersClient) > 0 {

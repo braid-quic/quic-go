@@ -92,6 +92,18 @@ func (m *connIDGenerator) SetMaxActiveConnIDs(limit uint64) error {
 }
 
 func (m *connIDGenerator) Retire(seq uint64, sentWithDestConnID protocol.ConnectionID, expiry monotime.Time) error {
+	return m.retire(seq, sentWithDestConnID, true, expiry)
+}
+
+// RetireRecovered handles a RETIRE_CONNECTION_ID frame recovered by encrypted 1-RTT FEC.
+// Because FEC protects plaintext frames across packets, the packet triggering FEC recovery
+// may carry a different Destination Connection ID (e.g., before/after CID rotation) than the
+// original source packet that carried this RETIRE_CONNECTION_ID frame.
+func (m *connIDGenerator) RetireRecovered(seq uint64, expiry monotime.Time) error {
+	return m.retire(seq, protocol.ConnectionID{}, false, expiry)
+}
+
+func (m *connIDGenerator) retire(seq uint64, sentWithDestConnID protocol.ConnectionID, checkDestConnID bool, expiry monotime.Time) error {
 	if seq > m.highestSeq {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
@@ -103,7 +115,7 @@ func (m *connIDGenerator) Retire(seq uint64, sentWithDestConnID protocol.Connect
 	if !ok {
 		return nil
 	}
-	if connID == sentWithDestConnID {
+	if (checkDestConnID && connID == sentWithDestConnID) || (m.generator.ConnectionIDLen() == 0 && connID.Len() == 0) {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
 			ErrorMessage: fmt.Sprintf("retired connection ID %d (%s), which was used as the Destination Connection ID on this packet", seq, connID),

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	congestionExt "github.com/apernet/quic-go/congestion"
@@ -139,6 +140,8 @@ type sentPacketHandler struct {
 
 	enableECN  bool
 	ecnTracker ecnHandler
+	fecEnabled atomic.Bool
+	wireLoss   *wireLossEstimator
 
 	perspective protocol.Perspective
 
@@ -534,6 +537,9 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 			h.detectLostPathProbes(rcvTime)
 		}
 	}
+	if encLevel == protocol.Encryption1RTT {
+		h.flushWireLossRate()
+	}
 	// report spurious losses after any new congestion events from this ACK
 	for _, pn := range spuriousLosses {
 		cc.OnSpuriousLoss(pn)
@@ -726,7 +732,15 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 		h.logger.Debugf("\tnewly acked packets (%d): %d", len(pns), pns)
 	}
 
+	if encLevel == protocol.Encryption1RTT {
+		if wl := h.ensureWireLoss(); wl != nil {
+			wl.acknowledge(ack)
+		}
+	}
 	for _, p := range h.ackedPackets {
+		if wl := h.ensureWireLoss(); wl != nil && p.EncryptionLevel == protocol.Encryption1RTT && p.Outstanding() {
+			wl.record(p.PacketNumber, false)
+		}
 		if p.LargestAcked != protocol.InvalidPacketNumber && encLevel == protocol.Encryption1RTT && h.ignorePacketsBelow != nil {
 			h.ignorePacketsBelow(p.LargestAcked + 1)
 		}
@@ -939,6 +953,10 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	timeThresholdEighths := uint8(defaultTimeThresholdEighths)
 	if space == protocol.PacketNumberSpaceAppData {
 		timeThresholdEighths = h.timeThresholdEighths
+		if h.fecEnabled.Load() && timeThresholdEighths < 3 {
+			// Give FECRecoveredFrame (8+3)/8 = 1.375x RTT grace to arrive through transient queues
+			timeThresholdEighths = 3
+		}
 	}
 
 	lossDelay := max(
@@ -948,6 +966,13 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 
 	// Packets sent before this time are deemed lost.
 	lostSendTime := now.Add(-lossDelay)
+
+	// When encrypted 1-RTT FEC is active, disable packetThreshold (which fires in ~7ms at 250 Mbps,
+	// long before FECRecoveredFrame can travel 1 RTT back) and rely on RFC 9002 time threshold
+	// (1.375 * RTT) so FECRecoveredFrame cancels ~99% of premature QUIC retransmissions.
+	if h.fecEnabled.Load() && encLevel == protocol.Encryption1RTT {
+		usePacketThreshold = false
+	}
 
 	cc := h.getCongestionControl()
 
@@ -1026,6 +1051,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 				h.removeFromBytesInFlight(p)
 				h.queueFramesForRetransmission(p)
 				if !p.IsPathMTUProbePacket {
+					if wl := h.ensureWireLoss(); wl != nil && p.EncryptionLevel == protocol.Encryption1RTT {
+						wl.record(pn, true)
+					}
 					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
 				}
 				h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
@@ -1069,6 +1097,9 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		}
 		// Early retransmit or time loss detection
 		h.detectLostPackets(now, encLevel)
+		if encLevel == protocol.Encryption1RTT {
+			h.flushWireLossRate()
+		}
 
 		if cex, ok := h.getCongestionControl().(congestion.SendAlgorithmEx); ok &&
 			len(h.lostPacketsInfo) != 0 {
@@ -1328,6 +1359,9 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	h.timeThresholdEighths = defaultTimeThresholdEighths
 	h.minPNToRelaxReordering = protocol.InvalidPacketNumber
 	h.lostPackets.Reset()
+	if h.wireLoss != nil {
+		*h.wireLoss = wireLossEstimator{}
+	}
 	for pn, p := range h.hist.Packets() {
 		if p.EncryptionLevel.PacketNumberSpace() != protocol.PacketNumberSpaceAppData {
 			continue
@@ -1343,14 +1377,20 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewCubicSender(
-		congestion.DefaultClock{},
-		h.rttStats,
-		h.connStats,
-		initialMaxDatagramSize,
-		true, // use Reno
-		h.qlogger,
-	)
+	h.congestionMutex.Lock()
+	if bbr, ok := h.congestion.(*congestion.BBRv2Sender); ok {
+		h.congestion = congestion.NewBBRv2Sender(h.rttStats, initialMaxDatagramSize, bbr.FECMode(), h.qlogger)
+	} else {
+		h.congestion = congestion.NewCubicSender(
+			congestion.DefaultClock{},
+			h.rttStats,
+			h.connStats,
+			initialMaxDatagramSize,
+			true, // use Reno
+			h.qlogger,
+		)
+	}
+	h.congestionMutex.Unlock()
 	h.qlogRecoveryParametersSet(true)
 	h.setLossDetectionTimer(now)
 }
@@ -1371,4 +1411,151 @@ func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionCont
 		h.congestion = &ccAdapter{cc}
 	}
 	h.congestionMutex.Unlock()
+}
+
+// SetInternalCongestionControl replaces the congestion controller with an internal
+// quic-go implementation (e.g. BBRv2Sender). Safe for concurrent use.
+func (h *sentPacketHandler) SetInternalCongestionControl(cc congestion.SendAlgorithmWithDebugInfos) {
+	if cc == nil {
+		return
+	}
+	h.congestionMutex.Lock()
+	h.congestion = cc
+	if h.fecEnabled.Load() {
+		if fecCC, ok := h.congestion.(interface{ SetFECMode(bool) }); ok {
+			fecCC.SetFECMode(true)
+		}
+	}
+	h.congestionMutex.Unlock()
+}
+
+// UseBBRv2 installs BBRv2Sender (or updates its FEC mode if already installed).
+// Safe for concurrent use from outside the connection run loop.
+func (h *sentPacketHandler) UseBBRv2(initialMaxDatagramSize protocol.ByteCount, fecMode bool) {
+	h.congestionMutex.Lock()
+	if bbr, ok := h.congestion.(*congestion.BBRv2Sender); ok {
+		bbr.SetFECMode(fecMode)
+		h.congestionMutex.Unlock()
+		return
+	}
+	if initialMaxDatagramSize == 0 {
+		initialMaxDatagramSize = h.maxDatagramSize
+	}
+	if initialMaxDatagramSize == 0 {
+		initialMaxDatagramSize = protocol.InitialPacketSize
+	}
+	h.congestion = congestion.NewBBRv2Sender(h.rttStats, initialMaxDatagramSize, fecMode, h.qlogger)
+	h.congestionMutex.Unlock()
+}
+
+// ensureWireLoss lazily initializes h.wireLoss on the connection run loop
+// whenever FEC is enabled, avoiding any data race with concurrent SetFECEnabled calls.
+func (h *sentPacketHandler) ensureWireLoss() *wireLossEstimator {
+	if !h.fecEnabled.Load() {
+		return nil
+	}
+	if h.wireLoss == nil {
+		h.wireLoss = new(wireLossEstimator)
+	}
+	return h.wireLoss
+}
+
+// SetFECEnabled raises the RFC 9002 packetThreshold for 1-RTT loss detection so QUIC
+// does not prematurely retransmit lost packets before the peer's encrypted FEC decoder
+// recovers them and returns FECRecoveredFrame, and synchronizes the congestion controller's
+// FEC mode once both peers have negotiated FEC. Safe for concurrent use.
+func (h *sentPacketHandler) SetFECEnabled(v bool) {
+	h.fecEnabled.Store(v)
+	cc := h.getCongestionControl()
+	if fecCC, ok := cc.(interface{ SetFECMode(bool) }); ok {
+		fecCC.SetFECMode(v)
+	}
+}
+
+// CongestionFECMode reports whether the underlying congestion controller has FEC mode enabled.
+func (h *sentPacketHandler) CongestionFECMode() bool {
+	if fecCC, ok := h.getCongestionControl().(interface{ FECMode() bool }); ok {
+		return fecCC.FECMode()
+	}
+	return false
+}
+
+func (h *sentPacketHandler) flushWireLossRate() {
+	wl := h.ensureWireLoss()
+	if wl == nil {
+		return
+	}
+	wl.flush()
+	if h.fecEnabled.Load() {
+		if wlCC, ok := h.getCongestionControl().(interface{ SetWireLossRate(float64) }); ok {
+			if r := wl.rate(); r >= 0 {
+				wlCC.SetWireLossRate(r)
+			}
+		}
+	}
+}
+
+// MarkFECRecovered marks a 1-RTT packet as recovered by the peer's encrypted FEC decoder.
+// It removes the packet from bytes-in-flight, acknowledges all contained STREAM/control
+// frames (preventing spurious QUIC retransmissions), and removes it from sent history so
+// detectLostPackets never declares it lost or triggers a false congestion event.
+// It returns true when the packet still had frames pending retransmission on loss.
+func (h *sentPacketHandler) MarkFECRecovered(pn protocol.PacketNumber, now monotime.Time) bool {
+	cc := h.getCongestionControl()
+	p := h.hist.Get(pn)
+	if p == nil {
+		// The packet is no longer outstanding: it was either acknowledged normally or
+		// declared lost. Only the second case means the congestion controller reacted to
+		// a loss that FEC has since repaired. An ACK that merely overtook this
+		// notification must not undo unrelated congestion state.
+		if h.lostPackets.Delete(pn) > 0 {
+			cc.OnSpuriousLoss(pn)
+		}
+		return false
+	}
+	if p.EncryptionLevel != protocol.Encryption1RTT || p.isPathProbePacket {
+		return false
+	}
+	if wl := h.ensureWireLoss(); wl != nil {
+		wl.record(pn, true)
+		h.flushWireLossRate()
+	}
+	if p.LargestAcked != protocol.InvalidPacketNumber && h.ignorePacketsBelow != nil {
+		h.ignorePacketsBelow(p.LargestAcked + 1)
+	}
+	priorInFlight := h.bytesInFlight
+	if p.includedInBytesInFlight {
+		h.removeFromBytesInFlight(p)
+	}
+	if fecCC, ok := cc.(interface {
+		OnFECRecovered(protocol.ByteCount, protocol.ByteCount)
+	}); ok {
+		fecCC.OnFECRecovered(p.Length, priorInFlight)
+	}
+	var savedRetransmission bool
+	for _, f := range p.Frames {
+		if f.Handler != nil {
+			savedRetransmission = true
+			f.Handler.OnAcked(f.Frame)
+		}
+	}
+	for _, f := range p.StreamFrames {
+		if f.Handler != nil {
+			savedRetransmission = true
+			f.Handler.OnAcked(f.Frame)
+		}
+	}
+	_ = h.hist.Remove(pn)
+	putPacket(p)
+	h.setLossDetectionTimer(now)
+	return savedRetransmission
+}
+
+// WireLossRate estimates physical loss over resolved 1-RTT packets. An ordinary
+// ACK can correct either a QUIC loss declaration or an earlier FEC recovery.
+func (h *sentPacketHandler) WireLossRate() float64 {
+	if !h.fecEnabled.Load() || h.wireLoss == nil {
+		return -1
+	}
+	return h.wireLoss.rate()
 }

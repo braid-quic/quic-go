@@ -2,6 +2,7 @@ package quic
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/apernet/quic-go/internal/protocol"
@@ -32,6 +33,9 @@ func (c *Config) initialPacketSize() protocol.ByteCount {
 func validateConfig(config *Config) error {
 	if config == nil {
 		return nil
+	}
+	if math.IsNaN(config.FECRedundancy) || math.IsInf(config.FECRedundancy, 0) || config.FECRedundancy > maxFECRepairQueueLen {
+		return fmt.Errorf("invalid FECRedundancy %g: must be finite and at most %d", config.FECRedundancy, maxFECRepairQueueLen)
 	}
 	const maxStreams = 1 << 60
 	if config.MaxIncomingStreams > maxStreams {
@@ -151,6 +155,10 @@ func populateConfig(config *Config) *Config {
 		InitialPacketSize:                initialPacketSize,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
+		EnableFEC:                        config.EnableFEC,
+		OmitFECTransportParam:            config.OmitFECTransportParam,
+		FECRedundancy:                    config.FECRedundancy,
+		EnableBBRv2:                      config.EnableBBRv2,
 		Allow0RTT:                        config.Allow0RTT,
 		Tracer:                           config.Tracer,
 		MaxDatagramFrameSize:             config.MaxDatagramFrameSize,

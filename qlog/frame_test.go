@@ -475,3 +475,37 @@ func TestDatagramFrame(t *testing.T) {
 		}`,
 	)
 }
+
+func TestFECFrames(t *testing.T) {
+	check(t,
+		&FECSourceFrame{FECSeq: 42},
+		`{
+			"frame_type": "fec_source",
+			"fec_seq": 42
+		}`,
+	)
+	check(t,
+		&FECRepairFrame{
+			WinR:     100,
+			WinLen:   64,
+			FlagsDeg: 0x90,
+			Seed16:   0x1234,
+			Length:   1180,
+		},
+		`{
+			"frame_type": "fec_repair",
+			"win_r": 100,
+			"win_len": 64,
+			"flags_deg": 144,
+			"seed": 4660,
+			"length": 1180
+		}`,
+	)
+	check(t,
+		&FECRecoveredFrame{Seqs: []uint32{7, 9, 12}},
+		`{
+			"frame_type": "fec_recovered",
+			"seqs": [7, 9, 12]
+		}`,
+	)
+}

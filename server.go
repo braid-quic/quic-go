@@ -786,6 +786,11 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 			return nil
 		}
 		config = populateConfig(conf)
+		if err := validateConfig(config); err != nil {
+			s.logger.Debugf("Rejecting new connection due to invalid GetConfigForClient configuration: %s", err)
+			s.refuseNewConn(p, hdr)
+			return nil
+		}
 	}
 
 	var conn *wrappedConn

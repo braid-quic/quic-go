@@ -131,6 +131,15 @@ func (h *sentPacketHistory) NumOutstanding() int {
 	return h.numOutstanding
 }
 
+// Get returns the packet for pn if still present in history, or nil otherwise.
+func (h *sentPacketHistory) Get(pn protocol.PacketNumber) *packet {
+	idx, ok := h.getIndex(pn)
+	if !ok {
+		return nil
+	}
+	return h.packets[idx]
+}
+
 // Remove removes a packet from the sent packet history.
 // It must not be used for skipped packet numbers.
 func (h *sentPacketHistory) Remove(pn protocol.PacketNumber) error {

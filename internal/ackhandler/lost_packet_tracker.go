@@ -37,13 +37,15 @@ func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time)
 	})
 }
 
-// Delete deletes a packet from the lost packet tracker.
+// Delete deletes a packet from the lost packet tracker and returns how many entries were removed.
 // This function is not optimized for performance if many packets are lost,
 // but it is only used when a spurious loss is detected, which is rare.
-func (t *lostPacketTracker) Delete(pn protocol.PacketNumber) {
+func (t *lostPacketTracker) Delete(pn protocol.PacketNumber) int {
+	before := len(t.lostPackets)
 	t.lostPackets = slices.DeleteFunc(t.lostPackets, func(p lostPacket) bool {
 		return p.PacketNumber == pn
 	})
+	return before - len(t.lostPackets)
 }
 
 func (t *lostPacketTracker) All() iter.Seq2[protocol.PacketNumber, monotime.Time] {
