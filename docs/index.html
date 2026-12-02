@@ -1,0 +1,1454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Braid-QUIC 技术白皮书 — 原生集成在 QUIC 加密层内的前向纠错与拥塞协同方案</title>
+  <style>
+    :root {
+      --bg: #0c111d;
+      --surface: #131b2e;
+      --surface-2: #19243c;
+      --border: #283754;
+      --text: #e8eef8;
+      --muted: #98a9c4;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --code-bg: #0e1626;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --surface-2: #f1f5f9;
+        --border: #d8e1ee;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --accent-2: #4f46e5;
+        --green: #059669;
+        --amber: #d97706;
+        --rose: #e11d48;
+        --code-bg: #f1f5f9;
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", Roboto, sans-serif;
+      line-height: 1.8;
+      font-size: 15.5px;
+    }
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 36px 24px 88px;
+    }
+    header.hero {
+      background: linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 34px 36px;
+      margin-bottom: 30px;
+    }
+    .hero-top {
+      display: flex;
+      justify-content: flex-end;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .lang-switch {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--surface);
+      font-size: 12.5px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .lang-switch span, .lang-switch a {
+      padding: 4px 12px;
+      text-decoration: none;
+      color: var(--muted);
+    }
+    .lang-switch .active {
+      background: var(--accent);
+      color: #0b101b;
+    }
+    .lang-switch a:hover { color: var(--text); }
+    h1 { margin: 0 0 12px; font-size: 30px; line-height: 1.3; letter-spacing: -0.02em; }
+    h2 {
+      margin: 48px 0 18px;
+      font-size: 22px;
+      padding-bottom: 9px;
+      border-bottom: 2px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    h2 .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    h3 { margin: 28px 0 10px; font-size: 17px; color: var(--accent); }
+    h4 { margin: 18px 0 8px; font-size: 15px; color: var(--text); }
+    p { margin: 10px 0 14px; }
+    ul, ol { margin: 8px 0 14px; padding-left: 22px; }
+    li { margin: 6px 0; }
+    .subtitle { color: var(--muted); font-size: 15.5px; max-width: 940px; }
+    nav.toc {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 22px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+    nav.toc a {
+      text-decoration: none;
+      color: var(--accent);
+      font-size: 13px;
+      padding: 5px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      transition: all 0.15s ease;
+    }
+    nav.toc a:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin: 22px 0 8px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .kpi .label { font-size: 12px; color: var(--muted); }
+    .kpi .value { font-size: 24px; font-weight: 700; margin: 4px 0; font-variant-numeric: tabular-nums; }
+    .kpi .value.cyan { color: var(--accent); }
+    .kpi .value.green { color: var(--green); }
+    .kpi .value.purple { color: var(--accent-2); }
+    .kpi .value.amber { color: var(--amber); }
+    .kpi .desc { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 24px;
+      margin: 16px 0;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 16px;
+      margin: 16px 0;
+    }
+    .formula-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 12px;
+      padding: 18px 22px;
+      margin: 18px 0;
+    }
+    .formula-card .f-title {
+      font-weight: 700;
+      font-size: 16px;
+      color: var(--text);
+      margin-bottom: 8px;
+    }
+    .math-display {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      margin: 10px 0 12px;
+      font-family: ui-serif, Georgia, Cambria, "Times New Roman", serif;
+      font-size: 17px;
+      overflow-x: auto;
+      line-height: 1.9;
+    }
+    .math-display .step {
+      display: block;
+      margin: 4px 0;
+    }
+    .frac {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      vertical-align: middle;
+      margin: 0 3px;
+      font-size: 0.92em;
+      line-height: 1.15;
+    }
+    .frac .top { border-bottom: 1px solid currentColor; padding: 0 5px 2px; text-align: center; }
+    .frac .bot { padding: 2px 5px 0; text-align: center; }
+    .example-box {
+      background: var(--surface-2);
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin-top: 10px;
+      font-size: 14px;
+      border: 1px dashed var(--border);
+    }
+    .example-box strong { color: var(--green); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.87em;
+      background: var(--code-bg);
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+      margin: 14px 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+    th {
+      background: var(--surface-2);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 12.5px;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(56, 189, 248, 0.05); }
+    td.wrap { white-space: normal; line-height: 1.6; }
+    .num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; text-align: right; }
+    th.num { text-align: right; }
+    .hi-green { color: var(--green); font-weight: 700; }
+    .hi-cyan { color: var(--accent); font-weight: 700; }
+    .hi-amber { color: var(--amber); font-weight: 600; }
+    .hi-rose { color: var(--rose); font-weight: 600; }
+    .callout {
+      border-radius: 10px;
+      padding: 16px 20px;
+      margin: 16px 0;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .callout.warn { border-left: 4px solid var(--amber); }
+    .callout.good { border-left: 4px solid var(--green); }
+    .callout.info { border-left: 4px solid var(--accent); }
+    .svg-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin: 18px 0;
+      overflow-x: auto;
+      text-align: center;
+    }
+    .bug-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin: 12px 0;
+    }
+    .bug-card h4 { margin: 0 0 8px; color: var(--amber); }
+    .calc-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin: 10px 0 0;
+    }
+    .slider-row { margin: 12px 0; }
+    .slider-row label { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 4px; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    .calc-out {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 14px;
+    }
+    .calc-out .k { font-size: 12px; color: var(--muted); }
+    .calc-out .v { font-size: 19px; font-weight: 700; color: var(--accent); font-family: ui-monospace, monospace; }
+    footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    @media print {
+      body { background: #fff; color: #0f172a; font-size: 12px; }
+      header.hero, .card, .formula-card, .bug-card, .kpi, .svg-box, .table-wrap { break-inside: avoid; }
+      nav.toc, #sec-calc { display: none; }
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+
+  <!-- HERO -->
+  <header class="hero">
+    <div class="hero-top">
+      <div class="lang-switch" aria-label="Language switcher">
+        <span class="active">中文</span>
+        <a href="en.html">English</a>
+      </div>
+    </div>
+    <h1>Braid-QUIC：把前向纠错直接写进 QUIC 加密层的高速低延迟传输方案</h1>
+    <p class="subtitle">
+      <strong>Braid-QUIC</strong>（“Braid”意为编织：把原始数据包与长、短两种修复包编织在同一条加密 QUIC 数据流中）是一套面向高丢包、高延迟网络（如跨洋专线、无线弱网、卫星链路）的传输协议增强方案。它在 <code>quic-go</code> 内部把<strong>滑动窗口前向纠错（FEC）</strong>、<strong>RFC 9002 丢包重传</strong>和 <strong>BBRv2 拥塞控制</strong>完整打通，全部编码信息藏在 QUIC 1-RTT 加密载荷里面，外部抓包与普通 QUIC 流量一致；所有运行参数均由数学公式直接算出，不写死分段档位。
+    </p>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="label">6 秒持续大流吞吐 (250M / 200ms)</div>
+        <div class="value cyan">80.5% - 97.8%</div>
+        <div class="desc">0% 到 60% 丢包全部跑过香农理论上限的 80.5%（60% 丢包跑出 91.0%）</div>
+      </div>
+      <div class="kpi">
+        <div class="label">50ms 路由器队列测试 (0% 随机丢包)</div>
+        <div class="value green">244.3 Mbps (97.7%)</div>
+        <div class="desc">能识别拥塞丢包，不会瞎加冗余；总发包倍率仅 <code>1.06×</code></div>
+      </div>
+      <div class="kpi">
+        <div class="label">1,000 条消息 P99 延迟 (1%-20% / 突发)</div>
+        <div class="value purple">172 - 180 ms</div>
+        <div class="desc">单程物理延迟 100 ms，100% 不触发重传；60fps 视频 @ 40% 丢包 P99 仅 <code>117.5 ms</code></div>
+      </div>
+      <div class="kpi">
+        <div class="label">隐蔽性 &amp; 稳定性压测</div>
+        <div class="value amber">0 字节明文 / 100% 恢复</div>
+        <div class="desc">动态包长不填充；200 万包连续测试 0 漏包、0 字节错误，一对编解码器常驻内存约 <code>2 MB</code></div>
+      </div>
+    </div>
+
+    <nav class="toc">
+      <a href="#sec1">1. 我们在解决什么问题？</a>
+      <a href="#sec2">2. 怎么藏进 QUIC 加密包里？</a>
+      <a href="#sec3">3. 编码与解码到底怎么干活？</a>
+      <a href="#sec4">4. 全部 9 个公式逐条推导与手算</a>
+      <a href="#sec-calc">4.10 交互式公式计算器</a>
+      <a href="#sec5">5. 怎么和 BBRv2、重传配合不打架？</a>
+      <a href="#sec6">6. 到底多发了多少额外流量？</a>
+      <a href="#sec7">7. 测试模型说明与全量实测数据</a>
+      <a href="#sec8">8. 压测中踩过的 8 个真实大坑</a>
+      <a href="#sec9">9. 代码位置、用法与真实局限</a>
+    </nav>
+  </header>
+
+  <!-- SECTION 1 -->
+  <section id="sec1">
+    <h2><span class="sec-num">1</span>我们在解决什么问题？</h2>
+    <p>
+      假设你有一条跨洋链路：物理带宽是 <strong>250 Mbps</strong>，往返延迟（RTT）是 <strong>200 ms</strong>（单程光速传输需要 100 ms）。先把这条链路上的数据量具象化：
+    </p>
+    <div class="example-box">
+      <strong>这条链路在途能装多少数据（BDP）？</strong><br/>
+      250 Mbps = 31.25 MB/s。乘以 0.2 秒的 RTT，意味着任意时刻在线路上“飘着”的数据高达 <strong>6.25 MB</strong>，按每包 1,400 字节算，大约是 <strong>4,464 个数据包</strong>。
+    </div>
+    <p>
+      在这样的链路上，一旦出现 <strong>10%–60% 的丢包</strong>（比如国际出口抖动、Wi-Fi/蜂窝弱网、卫星链路），现有方案会遇到四个非常实际的问题：
+    </p>
+
+    <div class="card">
+      <h3>问题一：纯靠丢包重传（ARQ），吞吐崩盘、延迟暴涨</h3>
+      <p>
+        普通 QUIC 依靠“发现丢包 → 等对方通知 → 重新发一遍”（即 ARQ 重传机制）来保证数据完整，且默认使用 NewReno 拥塞控制。每丢一个包，不仅要多等至少 1 个往返时间（RTT = 200 ms，流里的后续数据全被卡住），发送端看到丢包还会立刻把发送窗口砍半。我们的实测数据显示：在 250 Mbps / 200 ms RTT、20% 随机丢包下，不开 FEC 的 QUIC 吞吐会跌到 <strong>3.5 Mbps</strong>（还不到理论上限 200 Mbps 的 2%），交互消息的 P99 延迟（即 99% 的消息都在该时间以内送达）飙升到 <strong>1,540–5,388 ms</strong>。
+      </p>
+
+      <h3>问题二：在 QUIC 外面套一层独立 UDP FEC 代理，特征太明显</h3>
+      <p>
+        很多现成做法是在 QUIC 外面再包一层 UDP 转发程序做 FEC。这样做有三个直接暴露的特征：
+      </p>
+      <ul>
+        <li><strong>明文协议头</strong>：转发器在 UDP 包头后面明文写入魔数、序号、窗口大小、校验标志，抓包一眼就能看出来。</li>
+        <li><strong>包长被统一填满</strong>：许多 FEC 实现为了方便做异或，会把 100 字节的小包也补零填成单个网络包的最大长度（MTU，通常约 1,380 字节）再算修复包，导致网上飘着大量整齐划一的满包。</li>
+        <li><strong>发包节奏异常</strong>：每发几个数据包就紧跟着瞬间突发甩出一串修复包，包与包之间的时间间隔和正常上网完全不同。</li>
+      </ul>
+
+      <h3>问题三：FEC 和 QUIC 互相不知道对方干了什么，导致“反复重传”</h3>
+      <p>
+        就算你在 QUIC 外面把丢掉的包用 FEC 恢复了，如果 QUIC 协议栈不知道，或者即使写进了 QUIC 却没改丢包检测规则：按照 QUIC 丢包检测标准（RFC 9002），只要后面有 <strong>3 个包</strong>先到达对端，发送端就立刻判定前面的包丢了。在 250 Mbps 链路上，发 3 个包只需要 <strong>0.15 毫秒</strong>——而对端把包解出来再把通知传回来需要整整 <strong>200 毫秒</strong>！结果就是：对端其实已经用 FEC 把包解出来了，发送端却早已重发了一遍，白白浪费一大半带宽。
+      </p>
+
+      <h3>问题四：遇到普通路由器堵车（有限队列丢包），盲目加 FEC 会越加越堵</h3>
+      <p>
+        现实网络里的丢包分两种：一种是<strong>链路随机丢包</strong>（比如无线干扰，路由器队列是空的，多发修复包就能救回来）；另一种是<strong>路由器队列满了造成的尾丢弃</strong>（比如瓶颈路由器只有 50 ms 缓存，发太快把队列撑爆了，新来的包直接被扔掉）。如果自适应 FEC 分不清这两种丢包，把堵车丢包当成随机丢包，就会拼命加大冗余率，把本来就堵的路由器彻底塞死。我们在压测里亲眼见过没做区分时总发包量膨胀到有效数据的 <strong>2.59 倍</strong>。
+      </p>
+    </div>
+
+    <p>
+      <strong>Braid-QUIC 的思路非常直接</strong>：不再做外挂代理，而是把 FEC 编解码器、QUIC 丢包检测、BBRv2 拥塞控制三部分直接放进 <code>quic-go</code> 内部，让它们共享同一个加密层、同一个发包节奏器（Pacer，负责把数据包按均匀时间间隔发出去，避免一股脑全甩上网线）、同一份 RTT 与丢包观测数据。
+    </p>
+
+    <!-- Plain-Language Architecture SVG -->
+    <div class="svg-box">
+      <div style="font-size:13.5px;font-weight:700;margin-bottom:10px;">图 1：Braid-QUIC 发送端与接收端完整工作流程</div>
+      <svg viewBox="0 0 1020 390" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+          </marker>
+          <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+          </marker>
+          <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+          </marker>
+        </defs>
+        <!-- Sender -->
+        <rect x="14" y="14" width="446" height="360" rx="12" fill="#182236" stroke="#2d4063" stroke-width="1.5"/>
+        <text x="32" y="39" fill="#38bdf8" font-size="13" font-weight="700">发送端（所有数据都在 QUIC 1-RTT 加密内打包）</text>
+
+        <rect x="30" y="56" width="192" height="66" rx="8" fill="#121929" stroke="#38bdf8" stroke-width="1.2"/>
+        <text x="126" y="79" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">1. QUIC 打包器</text>
+        <text x="126" y="97" text-anchor="middle" fill="#98a9c4" font-size="11">给源包贴上 0xfe01 序号</text>
+        <text x="126" y="112" text-anchor="middle" fill="#98a9c4" font-size="11">把明文帧交给编码器</text>
+
+        <rect x="246" y="56" width="198" height="66" rx="8" fill="#121929" stroke="#818cf8" stroke-width="1.2"/>
+        <text x="345" y="79" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">2. Braid 编码器</text>
+        <text x="345" y="97" text-anchor="middle" fill="#98a9c4" font-size="11">长窗+短窗混合 XOR / GF(2^8)</text>
+        <text x="345" y="112" text-anchor="middle" fill="#98a9c4" font-size="11">动态包长 + 突发结束补发</text>
+
+        <rect x="30" y="152" width="192" height="84" rx="8" fill="#121929" stroke="#34d399" stroke-width="1.2"/>
+        <text x="126" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">3. 丢包检测与重传</text>
+        <text x="126" y="193" text-anchor="middle" fill="#98a9c4" font-size="10.5">收到 0xfe03 就取消重传</text>
+        <text x="126" y="208" text-anchor="middle" fill="#98a9c4" font-size="10.5">关掉 3 包判丢, 改 1.375×RTT</text>
+        <text x="126" y="223" text-anchor="middle" fill="#98a9c4" font-size="10.5">每 64 包滑窗统计真实丢包率</text>
+
+        <rect x="246" y="152" width="198" height="84" rx="8" fill="#121929" stroke="#fbbf24" stroke-width="1.2"/>
+        <text x="345" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">4. BBRv2 + 原生 Pacer</text>
+        <text x="345" y="193" text-anchor="middle" fill="#98a9c4" font-size="10.5">按 RTT 轮次记录 10 轮最大带宽</text>
+        <text x="345" y="208" text-anchor="middle" fill="#98a9c4" font-size="10.5">用排队延迟区分堵车和随机丢包</text>
+        <text x="345" y="223" text-anchor="middle" fill="#98a9c4" font-size="10.5">所有修复包都走 Pacer 平滑发出</text>
+
+        <rect x="30" y="264" width="414" height="92" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-dasharray="5 3" stroke-width="1.2"/>
+        <text x="237" y="287" text-anchor="middle" fill="#38bdf8" font-size="12" font-weight="700">5. 连续解析公式控制面（无任何写死的分段档位）</text>
+        <text x="237" y="308" text-anchor="middle" fill="#e8eef8" font-size="11">根据实时丢包率、minRTT 和排队延迟，直接算出：</text>
+        <text x="237" y="327" text-anchor="middle" fill="#98a9c4" font-size="11">冗余率 c · 窗宽 W · GF/XOR 度数 · 短窗占比 · 尾包个数 · 拥塞权重 w_rand</text>
+        <text x="237" y="345" text-anchor="middle" fill="#34d399" font-size="10.5">每条连接用 TLS 1.3 密钥派生独立编码系数，外部无法推导关联关系</text>
+
+        <!-- Network -->
+        <rect x="480" y="96" width="106" height="190" rx="10" fill="#0d1524" stroke="#475569" stroke-width="1.4"/>
+        <text x="533" y="126" text-anchor="middle" fill="#e8eef8" font-size="12" font-weight="700">公网 UDP 链路</text>
+        <text x="533" y="146" text-anchor="middle" fill="#38bdf8" font-size="11">全标准 1-RTT 密文</text>
+        <text x="533" y="176" text-anchor="middle" fill="#98a9c4" font-size="10.5">丢包 0%-70%</text>
+        <text x="533" y="193" text-anchor="middle" fill="#98a9c4" font-size="10.5">RTT 200-600ms</text>
+        <text x="533" y="210" text-anchor="middle" fill="#98a9c4" font-size="10.5">乱序 / 突发 / 堵车</text>
+        <text x="533" y="242" text-anchor="middle" fill="#34d399" font-size="10.5">0 字节明文头部</text>
+        <text x="533" y="259" text-anchor="middle" fill="#34d399" font-size="10.5">不填充固定包长</text>
+
+        <!-- Receiver -->
+        <rect x="606" y="14" width="400" height="360" rx="12" fill="#182236" stroke="#2d4063" stroke-width="1.5"/>
+        <text x="624" y="39" fill="#34d399" font-size="13" font-weight="700">接收端（解密 → 实时消元还原 → 通知发送端）</text>
+
+        <rect x="624" y="56" width="364" height="66" rx="8" fill="#121929" stroke="#38bdf8" stroke-width="1.2"/>
+        <text x="806" y="79" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">1. QUIC AEAD 解密与帧解析</text>
+        <text x="806" y="97" text-anchor="middle" fill="#98a9c4" font-size="11">源包 (0xfe01) 立刻交付应用，零等待</text>
+        <text x="806" y="112" text-anchor="middle" fill="#98a9c4" font-size="11">修复包 (0xfe02) 送入解码器</text>
+
+        <rect x="624" y="152" width="364" height="92" rx="8" fill="#121929" stroke="#818cf8" stroke-width="1.2"/>
+        <text x="806" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">2. Braid 解码器（恒定内存）</text>
+        <text x="806" y="194" text-anchor="middle" fill="#98a9c4" font-size="10.5">8192 槽环形缓存 + 512 行高斯消元（每行上限 256 列，绝不截断）</text>
+        <text x="806" y="210" text-anchor="middle" fill="#98a9c4" font-size="10.5">支持 32 位序号回绕；按历史最大窗宽保留旧包</text>
+        <text x="806" y="228" text-anchor="middle" fill="#34d399" font-size="10.5">解出的原始帧直接喂回 handleFrames()，应用层完全无感</text>
+
+        <rect x="624" y="272" width="364" height="84" rx="8" fill="#121929" stroke="#34d399" stroke-width="1.2"/>
+        <text x="806" y="295" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">3. 加密恢复通知（0xfe03）</text>
+        <text x="806" y="314" text-anchor="middle" fill="#98a9c4" font-size="10.5">把解出来的源包序号攒进队列（单帧最多带 96 个）</text>
+        <text x="806" y="332" text-anchor="middle" fill="#34d399" font-size="10.5">顺路搭在下一个 1-RTT ACK 包里发回发送端</text>
+
+        <!-- Arrows -->
+        <line x1="222" y1="89" x2="244" y2="89" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr-b)"/>
+        <line x1="222" y1="194" x2="244" y2="194" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#arr-a)"/>
+        <line x1="460" y1="138" x2="478" y2="138" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-b)"/>
+        <line x1="586" y1="138" x2="604" y2="138" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-b)"/>
+        <line x1="604" y1="248" x2="586" y2="248" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+        <line x1="478" y1="248" x2="460" y2="248" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+        <line x1="806" y1="122" x2="806" y2="150" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr-b)"/>
+        <line x1="806" y1="244" x2="806" y2="270" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-g)"/>
+      </svg>
+    </div>
+  </section>
+
+  <!-- SECTION 2 -->
+  <section id="sec2">
+    <h2><span class="sec-num">2</span>协议怎么藏进 QUIC 的加密包里？</h2>
+    <p>
+      标准 QUIC 在握手完成后，每个 1-RTT 数据包只有极短的包头（连接 ID 和经过头部保护的包号）在外面，里面的所有帧全部经过 AES-GCM / ChaCha20-Poly1305 加密。Braid-QUIC 把自己需要的所有信息都做成 QUIC 内部扩展帧，放在加密层里面：
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>组件</th>
+            <th>编号</th>
+            <th>加密后的帧内容</th>
+            <th>通俗解释</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>能力协商参数</strong></td>
+            <td class="num"><code>0xff0f</code></td>
+            <td>TLS 握手扩展里的 <code>enable_fec</code></td>
+            <td class="wrap">客户端和服务端握手时互相打招呼：“我支持 Braid-QUIC”。对方不支持就自动退回普通 QUIC，不会报错。</td>
+          </tr>
+          <tr>
+            <td><strong>源包标记帧</strong><br/><code>FEC_SOURCE</code></td>
+            <td class="num"><code>0xfe01</code></td>
+            <td><code>[varint 0xfe01][varint FECSeq]</code></td>
+            <td class="wrap">插在每个 1-RTT 源包载荷的最前面，占 3–5 字节，给这个包分配一个连续的 32 位 FEC 序号（注意不是 QUIC 的 PacketNumber，因为重传包和修复包会占用 PacketNumber，但不会占用 FECSeq）。</td>
+          </tr>
+          <tr>
+            <td><strong>修复包帧</strong><br/><code>FEC_REPAIR</code></td>
+            <td class="num"><code>0xfe02</code></td>
+            <td><code>[0xfe02][WinR:4B][WinLen:1B][FlagsDeg:1B][Seed16:2B][Len][Data]</code></td>
+            <td class="wrap">头部只占 <strong>8 字节</strong>：<code>WinR</code> 是窗口右边界序号，<code>WinLen</code> 是窗口长度（1–255），<code>FlagsDeg</code> 最高位表示 XOR 还是 GF(2<sup>8</sup>)、低 7 位是采样包数，<code>Seed16</code> 是 16 位短种子。后面跟着动态长度的修复载荷。</td>
+          </tr>
+          <tr>
+            <td><strong>恢复通知帧</strong><br/><code>FEC_RECOVERED</code></td>
+            <td class="num"><code>0xfe03</code></td>
+            <td><code>[0xfe03][Count][Seq_0 ... Seq_{n-1}]</code></td>
+            <td class="wrap">接收端用 FEC 解出丢失的源包后，把它们的序号装进这个帧（一次最多带 96 个），顺路塞进下一个 1-RTT ACK 包里发回发送端。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>细节 1：为什么修复包长度是动态的？</h3>
+        <p>
+          编码器把每个源包存成 <code>[2字节真实长度][原始明文帧]</code>。当需要生成一个引用了 <code>k</code> 个源包的修复包时，我们只扫描这 <code>k</code> 个包里的最大长度 <code>maxLen</code>，修复包就只分配 <code>maxLen</code> 字节，较短的包只在自己长度范围内做异或或乘加。
+        </p>
+        <p>
+          <strong>实测效果</strong>：当应用发送 100 字节的短消息时，包含 QUIC 包头、8 字节元数据与 AEAD 认证标签在内，修复包在网线上的真实总长只有 <strong>146 字节</strong>（而不是 1,380 字节的满包），既省流量又不会暴露“固定包长”特征。
+        </p>
+      </div>
+      <div class="card">
+        <h3>细节 2：编码系数为什么用 TLS 1.3 密钥派生？</h3>
+        <p>
+          握手一确认，两端立刻调用标准 RFC 8446 的 <code>ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)</code> 导出 32 字节连接专属密钥 <code>secret</code>。每个修复包的实际随机种子由 <code>SplitMix64(secret ^ (WinR &lt;&lt; 16) ^ Seed16)</code> 算出来。
+        </p>
+        <p>
+          这样做有两个好处：一是不需要把选了哪些包、用了哪些系数写进包头（省下几十字节元数据）；二是每条连接的编码图完全独立且外人无法推测。同时，所有修复包都排进 QUIC 自己的 Pacer 按均匀时间间隔发出去，不制造突发发包特征。
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3 -->
+  <section id="sec3">
+    <h2><span class="sec-num">3</span>编码和解码到底是怎么干活的？</h2>
+
+    <h3>3.1 编码器：滑动窗口里同时用 XOR 和 GF(2<sup>8</sup>)</h3>
+    <p>
+      每发一个带数据（STREAM / DATAGRAM 等）的 1-RTT 源包，打包器在加密前把它的完整明文帧（紧跟在 <code>FEC_SOURCE</code> 后面的所有字节）交给编码器存进一个 4,096 槽的环形数组。然后累加器加上当前冗余率 <code>c</code>，每满 <code>1.0</code> 就生成一个修复包：
+    </p>
+    <ol>
+      <li><strong>永远把最新的 4 个包选进来</strong>：在窗口 <code>[WinR - WinLen + 1, WinR]</code> 里，先把最新的 4 个源包（<code>WinR, WinR-1, WinR-2, WinR-3</code>）无条件放进采样集合，剩下的名额再从窗口更早的包里随机不重复抽取。这样做能保证任何一个新发出的包，立刻被后面紧接着的修复包覆盖，不会出现“运气差连续几十个修复包都没抽到它”的孤立情况。</li>
+      <li><strong>一部分用 XOR，一部分用 GF(2<sup>8</sup>)</strong>：如果全部用 XOR，虽然速度极快，但高丢包下多个 XOR 方程很容易线性相关（两个方程撞车解不出来）；如果全部用 GF(2<sup>8</sup>)，在低丢包时 CPU 开销又偏高。所以我们让一部分修复包做纯 64 位展开异或（迅速剥离单个丢包），另一部分做 GF(2<sup>8</sup>) 随机系数乘加（负责解决多包连丢的方程组）。</li>
+    </ol>
+
+    <h3>3.2 为什么要同时发“长窗口修复包”和“短窗口修复包”？</h3>
+    <p>
+      这是我们在大量压测中总结出的核心经验。看一个直白的对比就能明白：
+    </p>
+    <ul>
+      <li><strong>如果只发长窗口修复包（比如窗宽 100 包）</strong>：大文件吞吐非常高（85%–95% 香农效率），但在交互流（例如每 4 ms 发 1 个包）里，100 个包横跨 400 ms。一旦有 3 个包连丢，它们会和前后几十个包纠缠成一个大方程组，往往要等 200–350 ms 才能凑齐方程一起解开，导致 P99 延迟偏高。</li>
+      <li><strong>如果短窗口修复包发得太多（比如一半都是短窗 24 包）</strong>：我们实际测过 50/50 分配，P99 确实降下来了，但大文件吞吐在 10%–40% 丢包下从 85%–92% 掉到了 57%–70%。原因很简单：在只有 24 包的小窗口里，如果刚好只丢了 1 个包却来了 4 个短窗修复包，多出来的 3 个修复包<strong>完全帮不上 30 个包以前丢掉的数据</strong>，等于白白浪费了宝贵的冗余名额！</li>
+      <li><strong>正确做法：把 16%–32% 的修复包分给短窗口（且全部用 GF(2<sup>8</sup>)），把 68%–84% 留给长窗口</strong>：遇到 1–3 个孤立丢包时，短窗口修复包几毫秒内一步解完，把 P50 钉在单程光速附近；遇到连续突发丢包时，占比 70%–84% 的长窗口修复包拥有充足的全局方程把整段突发兜底解出来。</li>
+    </ul>
+
+    <h3>3.3 正常上网既要“大文件快”，又要“小请求不卡”怎么做？</h3>
+    <p>
+      正常上网的流量非常混合：你一边在下载大图片或视频流（包间隔不到 0.1 ms），一边还在发微信消息、API JSON、网页 HTML、60fps 实时视频帧（每次发 1–16 个包，然后停顿几十到几百毫秒）。
+    </p>
+    <p>
+      如果一个长连接（如 WebSocket、gRPC、60fps 视频流）每 16.6 ms 发 3 个包并且<strong>不关闭流（没有 <code>STREAM FIN</code>）</strong>，在 10% 丢包、冗余率 <code>c = 0.24</code> 时，发 3 个包累加器只涨到 <code>0.72 &lt; 1.0</code>，<strong>一个修复包都没发出去！</strong>这 3 个包里只要丢了 1 个，就只能干等 275 ms 超时重传。
+    </p>
+    <div class="callout good">
+      <strong>Braid-QUIC 的解决办法（突发结束后的尾部补发）</strong>：
+      <ul style="margin:6px 0 0;">
+        <li><strong>如果流带了 <code>STREAM FIN</code>（比如 HTTP/3 请求/响应结束）</strong>：立刻在当前包后面补发 <i>k</i><sub>tail</sub> 个只覆盖尾部少量包（最多 <code>W_loc</code> 个）的稠密 GF(2<sup>8</sup>) 修复包，零等待。</li>
+        <li><strong>如果不带 <code>STREAM FIN</code></strong>：每发一个源包，就把一个定时器重置为 <i>T</i><sub>debounce</sub>（200 ms RTT 下是 8 ms）。只要你还在持续下载大文件，下一个包 0.05 ms 就来了，定时器被不停重置，<strong>永远不会触发，对大文件吞吐是 0% 额外开销</strong>；一旦这波短突发发完了、沉默满 8 ms，定时器触发一次，补发 <i>k</i><sub>tail</sub> 个只覆盖这波短突发（<code>min(burstPkts, W_loc)</code>）的紧凑 GF(2<sup>8</sup>) 修复包。</li>
+      </ul>
+      <p style="margin:8px 0 0;">
+        <strong>实测立竿见影</strong>：60fps 实时视频（每 16.6 ms 发 4 KB）在 40% 丢包下，P99 从纯 ARQ 的 <strong>4,497 ms</strong>、加这项机制前的 <strong>327.7 ms</strong>，直接压到了 <strong>117.5 ms</strong>（只比 100 ms 物理光速多 17.5 ms）；同时 6 秒大文件下载的香农效率丝毫未降！
+      </p>
+    </div>
+
+    <h3>3.4 解码器：怎么做到百万包不崩、不漏、不占内存？</h3>
+    <p>
+      接收端收到源包（<code>0xfe01</code>）时，<strong>立刻把数据交给上层应用（0 等待延迟）</strong>，顺手存一份进 8,192 槽的解码环，并代入已有的未解方程里消元；收到修复包（<code>0xfe02</code>）时，先把已知的源包从方程里减掉：
+    </p>
+    <ul>
+      <li>如果方程里只剩 <strong>1 个未知源包</strong>：立刻乘以系数的 GF(2<sup>8</sup>) 逆元解出来，提取前 2 字节真实长度还原原始 QUIC 帧，直接送进 <code>connection.handleFrames()</code> 处理，并引发连锁剥离。</li>
+      <li>如果还剩 <strong>≥ 2 个未知源包</strong>：进入稀疏高斯消元表（最多 512 个主元槽，每行固定上限 256 个非零列）。做行消元时如果结果超过 256 列，函数返回 <code>false</code> 直接丢弃这条冗余方程，绝不截断列数据（因此全程 0 字节错误）。</li>
+      <li><strong>内存清理守卫</strong>：清理过老的源包和主元时，保留视野按 <code>3 × maxWinLen + 128</code> 计算（<code>maxWinLen</code> 是连接上见过的最大窗口宽度），保证短窗口修复包不会把正在解算的长窗口主元误删掉。</li>
+    </ul>
+  </section>
+
+  <!-- SECTION 4 -->
+  <section id="sec4">
+    <h2><span class="sec-num">4</span>为什么废除“预置档位”？全部 9 个公式逐条推导与手算</h2>
+
+    <div class="callout warn">
+      <strong>先看一个真实教训：写死档位为什么会翻车？</strong><br/>
+      早期版本里，我们在代码里写死了 4 个档位：低丢包用 <code>W=96</code>，中丢包用 <code>W=128</code>，40% 丢包用 <code>W=96</code>，60% 丢包用 <code>W=64</code>。压测 1,000 条交互消息（每 4 ms 发 1 包，RTT 200 ms）时出现了诡异现象：<strong>40% 丢包的 P99（364 ms）居然比 60% 丢包（274 ms）还慢了 90 ms！</strong><br/>
+      算一下账就真相大白：40% 丢包落在了 <code>W=96</code> 档，96 个包的时间跨度是 <code>96 × 4 = 384 ms</code>，超过了 QUIC 的 <code>1.375 × RTT = 275 ms</code> 重传红线，导致 6.7% 的包没等解出来就超时重传了；而 60% 丢包跨过档位门槛变成了 <code>W=64</code>（<code>256 ms &lt; 275 ms</code>），反而在重传前就解完了。<br/>
+      因此我们决定：<strong>把代码里所有分段 if-else 档位和拍脑袋常数全部删掉，先做数学推导，再用连续解析公式直接求值</strong>。
+    </div>
+
+    <!-- Formula 1 -->
+    <div class="formula-card">
+      <div class="f-title">公式 1：香农效率占比（衡量我们有没有浪费带宽的尺子）</div>
+      <p>
+        在总物理带宽为 <i>B</i>、丢包率为 <i>ε</i> 的链路上，信息论告诉我们无论怎么编码，有效吞吐的物理天花板（香农极限）就是 <i>B</i> · (1 − <i>ε</i>)。如果我们每发 1 个源包额外发 <i>c</i> 个修复包（即总发包是源包的 1 + <i>c</i> 倍），且编码能把丢包全部救回来，那么有效数据吞吐就是 <i>B</i> / (1 + <i>c</i>)。用它除以香农极限，得到<strong>香农效率占比</strong>：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <i>η</i><sub>Shannon</sub>(<i>ε</i>, <i>c</i>) =
+          <span class="frac"><span class="top"><i>B</i> / (1 + <i>c</i>)</span><span class="bot"><i>B</i> · (1 − <i>ε</i>)</span></span>
+          = <span class="frac"><span class="top">1</span><span class="bot">(1 + <i>c</i>)(1 − <i>ε</i>)</span></span>
+        </span>
+      </div>
+      <p>
+        <strong>为什么这个公式很关键？</strong>它立刻堵死了“狂加冗余来作弊”的路子：比如 20% 丢包时，理论最小冗余是 <i>c</i><sub>min</sub> = 0.2 / 0.8 = 0.25（此时 <i>η</i> = 100%）。如果你瞎加到 <i>c</i> = 0.80，虽然丢包全救回来了，但 <i>η</i> = 1 / (1.8 × 0.8) = <strong>69.4%</strong>，达不到 80% 目标。要达到 ≥ 80% 香农极限，冗余率必须卡在非常紧的甜点区。
+      </p>
+    </div>
+
+    <!-- Formula 2 -->
+    <div class="formula-card">
+      <div class="f-title">公式 2：有限窗口所需最优冗余率 <i>c</i>(<i>ε</i>, <i>W</i>)（从二项分布方差一步步推导）</div>
+      <p>
+        香农理论假设窗口无限长（<i>W</i> → ∞），此时只要 <i>c</i> = <i>ε</i> / (1 − <i>ε</i>) 就够了。但在真实网络里窗口 <i>W</i> 是有限的（比如 64–116 个包），丢包数会上下随机波动，必须留出刚好抵抗随机波动的余量。我们来精确算这个余量：
+      </p>
+      <ul>
+        <li>在一个包含 <i>W</i> 个源包的窗口里，丢失的源包数 <i>L</i> 服从二项分布 Bin(<i>W</i>, <i>ε</i>)，均值 <i>μ</i><sub>L</sub> = <i>Wε</i>，方差 <i>σ</i><sub>L</sub><sup>2</sup> = <i>Wε</i>(1 − <i>ε</i>)。</li>
+        <li>同期发出 <i>cW</i> 个修复包，每个修复包以 1 − <i>ε</i> 的概率活着到达对端，所以存活修复包数 <i>R</i> 服从 Bin(<i>cW</i>, 1 − <i>ε</i>)，均值 <i>μ</i><sub>R</sub> = <i>cW</i>(1 − <i>ε</i>)，方差 <i>σ</i><sub>R</sub><sup>2</sup> = <i>cWε</i>(1 − <i>ε</i>)。</li>
+        <li>要解出所有丢包，必须满足 <i>R</i> ≥ <i>L</i>，即 <i>R</i> − <i>L</i> ≥ 0。把两者在香农临界点 <i>c</i> ≈ <i>ε</i> / (1 − <i>ε</i>) 处的方差相加，会出现一个非常漂亮的化简：</li>
+      </ul>
+      <div class="math-display">
+        <span class="step">
+          <i>σ</i><sub>L</sub><sup>2</sup> + <i>σ</i><sub>R</sub><sup>2</sup>
+          = <i>Wε</i>(1 − <i>ε</i>) + <span class="frac"><span class="top"><i>ε</i></span><span class="bot">1 − <i>ε</i></span></span> · <i>Wε</i>(1 − <i>ε</i>)
+          = <i>Wε</i>(1 − <i>ε</i>) + <i>Wε</i><sup>2</sup>
+          = <strong><i>Wε</i></strong>
+        </span>
+        <span class="step">
+          要求均值差至少留出 <i>z</i> 倍标准差余量：&nbsp; <i>cW</i>(1 − <i>ε</i>) − <i>Wε</i> ≥ <i>z</i> · √(<i>Wε</i>)
+        </span>
+        <span class="step">
+          两边同除以 <i>W</i>(1 − <i>ε</i>)，再加上极低丢包保底常数 0.015（防止 1% 丢包时突发连丢 2 包），取 <i>z</i> = 1.85（单窗成功率 96.8%，滑动重叠后 &gt; 99.9%）：
+        </span>
+        <span class="step">
+          <strong><i>c</i>(<i>ε</i>, <i>W</i>) = <span class="frac"><span class="top"><i>ε</i> + 1.85 · √(<i>ε</i> / <i>W</i>)</span><span class="bot">1 − <i>ε</i></span></span> + 0.015</strong> &nbsp;&nbsp;（<i>ε</i> &lt; 0.5% 时取保底 3%，上限 280%）
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>手算代入检验（完全无需调表，一条公式打穿 1% 到 60%）：</strong><br/>
+        • <i>ε</i> = 1%，<i>W</i> = 114：<i>c</i> = (0.01 + 1.85×√(0.01/114)) / 0.99 + 0.015 = <strong>4.3%</strong> → 理论香农效率 <strong>96.8%</strong><br/>
+        • <i>ε</i> = 10%，<i>W</i> = 102：<i>c</i> = (0.10 + 1.85×√(0.10/102)) / 0.90 + 0.015 = <strong>19.1%</strong> → 理论香农效率 <strong>93.3%</strong><br/>
+        • <i>ε</i> = 20%，<i>W</i> = 91：<i>c</i> = (0.20 + 1.85×√(0.20/91)) / 0.80 + 0.015 = <strong>37.3%</strong> → 理论香农效率 <strong>91.0%</strong><br/>
+        • <i>ε</i> = 40%，<i>W</i> = 75：<i>c</i> = (0.40 + 1.85×√(0.40/75)) / 0.60 + 0.015 = <strong>90.7%</strong> → 理论香农效率 <strong>87.4%</strong><br/>
+        • <i>ε</i> = 60%，<i>W</i> = 64：<i>c</i> = (0.60 + 1.85×√(0.60/64)) / 0.40 + 0.015 = <strong>196.3%</strong> → 理论香农效率 <strong>84.4%</strong>
+      </div>
+    </div>
+
+    <!-- Formula 3 -->
+    <div class="formula-card">
+      <div class="f-title">公式 3：从冗余率反推等效丢包率 <i>ε̂</i>(<i>c</i>)</div>
+      <p>
+        如果用户没有开自动模式，而是手动指定了一个固定冗余率 <i>c</i>（比如 <code>FECRedundancy: 0.36</code>），编码器需要反过来估算当前大概对应多高的丢包率，才能继续算出窗宽和度数。注意到实际工作区间内 <i>c</i> ≈ 1.25 · <i>ε</i> / (1 − <i>ε</i>)，直接解出 <i>ε</i>：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>ε̂</i>(<i>c</i>) = min(<span class="frac"><span class="top"><i>c</i></span><span class="bot"><i>c</i> + 1.25</span></span>,&nbsp; 0.72)</strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>代入检查</strong>：<i>c</i> = 0.08 → <i>ε̂</i> = 6.0%；<i>c</i> = 0.24 → <i>ε̂</i> = 16.1%；<i>c</i> = 0.40 → <i>ε̂</i> = 24.2%；<i>c</i> = 0.92 → <i>ε̂</i> = 42.4%；<i>c</i> = 1.95 → <i>ε̂</i> = 60.9%。平滑单调，完全吻合。
+      </div>
+    </div>
+
+    <!-- Formula 4 -->
+    <div class="formula-card">
+      <div class="f-title">公式 4：滑动窗口宽度 <i>W</i>(<i>ε̂</i>)（消除 40% vs 60% 的 P99 倒挂）</div>
+      <p>
+        窗口 <i>W</i> 太大或太小都有代价：由公式 2 可见，增大 <i>W</i> 带来的香农效率收益只按 1 / √<i>W</i> 缓慢递减（从 64 涨到 128 收益已很小）；但窗口内同时待解的未知包数 <i>U</i> = <i>Wε̂</i> 随 <i>W</i> 线性上升，高斯消元计算量按 <i>O</i>(<i>U</i><sup>2</sup>) 飙升，交互流上的耦合解包等待时间也随 <i>W</i> 线性变长。因此窗口宽度应随丢包率 <i>ε̂</i> <strong>平滑单调收窄</strong>：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>W</i>(<i>ε̂</i>) = clamp(round(<span class="frac"><span class="top">116</span><span class="bot">1 + 1.35 · <i>ε̂</i></span></span>),&nbsp; 52,&nbsp; 128)</strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>手算各丢包率下的窗口与同时待解包数 <i>U</i> = <i>Wε̂</i></strong>：<br/>
+        • 1%：<i>W</i> = <strong>114</strong>（待解 1.1 包） &nbsp;|&nbsp; 10%：<i>W</i> = <strong>102</strong>（待解 10.2 包） &nbsp;|&nbsp; 20%：<i>W</i> = <strong>91</strong>（待解 18.2 包）<br/>
+        • 40%：<i>W</i> = <strong>75</strong>（待解 30.0 包，较旧写死档 96 缩窄 22%） &nbsp;|&nbsp; 60%：<i>W</i> = <strong>64</strong>（待解 38.4 包）。全程平滑无跳变。
+      </div>
+    </div>
+
+    <!-- Formula 5 -->
+    <div class="formula-card">
+      <div class="f-title">公式 5：GF(2<sup>8</sup>) 度数、稀疏 XOR 度数与 XOR 占比（从单步剥离概率求导）</div>
+      <p>
+        一个采样了 <i>d</i> 个包的稀疏 XOR 修复包，什么时候能“一步直接解出丢包”？当且仅当这 <i>d</i> 个包里<strong>恰好只有 1 个包丢了，其余 <i>d</i> − 1 个都到了</strong>。这个概率是：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <i>P</i>(恰好缺 1 个包) = <i>d</i> · <i>ε̂</i> · (1 − <i>ε̂</i>)<sup><i>d</i>−1</sup>
+        </span>
+        <span class="step">
+          对 <i>d</i> 求导并令导数为 0，得到单步剥离概率最高的最优度数：&nbsp; <i>d</i><sup>*</sup> = <span class="frac"><span class="top">1</span><span class="bot">−ln(1 − <i>ε̂</i>)</span></span> ≈ <span class="frac"><span class="top">1</span><span class="bot"><i>ε̂</i></span></span>
+        </span>
+      </div>
+      <p>
+        这个结论非常反直觉但极其重要：<strong>丢包越低，XOR 度数反而应该越大！</strong>比如 1% 丢包时，窗口 114 个包里平均只丢 1 个包，如果你只抽 20 个包（命中率 17%），83% 的概率压根没抽中那个丢掉的包；如果你抽半个窗口（57 个包），命中率立刻翻 3 倍，且极少同时撞到 2 个丢包！反之，60% 丢包时如果抽太多包，每个方程里都混着几十个未知数，完全剥不动，必须把 XOR 度数压小。由此写出三条连续公式：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          1. <strong>稀疏 XOR 度数</strong>：&nbsp; <i>d</i><sub>XOR</sub> = clamp(round(<span class="frac"><span class="top"><i>W</i></span><span class="bot">2 + 3.5 · <i>ε̂</i></span></span>),&nbsp; 12,&nbsp; <i>W</i> / 2)
+        </span>
+        <span class="step">
+          2. <strong>GF(2<sup>8</sup>) 稠密度与度数</strong>：&nbsp; <i>ρ</i><sub>GF</sub> = min(0.85,&nbsp; 0.72 + 0.16 · <i>ε̂</i>), &nbsp;&nbsp; <i>d</i><sub>GF</sub> = round(<i>ρ</i><sub>GF</sub> · <i>W</i>)
+        </span>
+        <span class="step">
+          3. <strong>XOR 修复包占比</strong>：&nbsp; <i>f</i><sub>XOR</sub> = clamp(0.65 − 0.35 · <i>ε̂</i>,&nbsp; 0.35,&nbsp; 0.65)
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>手算代入</strong>：<br/>
+        • 1% (<i>W</i>=114)：<i>d</i><sub>XOR</sub> = <strong>56</strong>（覆盖 49% 窗口，1%-10% P99 直接砍半），<i>d</i><sub>GF</sub> = 82，XOR 占 65%；<br/>
+        • 20% (<i>W</i>=91)：<i>d</i><sub>XOR</sub> = <strong>34</strong>，<i>d</i><sub>GF</sub> = 68（75% 密度），XOR 占 58%；<br/>
+        • 40% (<i>W</i>=75)：<i>d</i><sub>XOR</sub> = <strong>22</strong>，<i>d</i><sub>GF</sub> = 59（78% 密度），XOR 占 51%；<br/>
+        • 60% (<i>W</i>=64)：<i>d</i><sub>XOR</sub> = <strong>16</strong>，<i>d</i><sub>GF</sub> = 52（82% 密度），XOR 占 44%。
+      </div>
+    </div>
+
+    <!-- Formula 6 -->
+    <div class="formula-card">
+      <div class="f-title">公式 6：短窗口修复包占比 <i>f</i><sub>loc</sub> 与宽度 <i>W</i><sub>loc</sub>（小数累加器平滑调度）</div>
+      <p>
+        低丢包时，全局冗余余量相对充裕，可以把约 30% 的修复包做成短窗口来压低交互延迟；高丢包时，全局大窗口吃紧，短窗口占比必须平滑降到 16%–20%，把超过 80% 的修复包留给长窗口保吞吐。短窗口宽度同步收缩，确保每个短窗口里大约包含 3–5 个丢包以便快速闭环：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>f</i><sub>loc</sub>(<i>ε̂</i>) = clamp(<span class="frac"><span class="top">0.32</span><span class="bot">1 + 1.65 · <i>ε̂</i></span></span>,&nbsp; 0.16,&nbsp; 0.32)</strong>, &nbsp;&nbsp;
+          <strong><i>W</i><sub>loc</sub>(<i>ε̂</i>, <i>W</i>) = clamp(round(<span class="frac"><span class="top"><i>W</i></span><span class="bot">3 + 1.5 · <i>ε̂</i></span></span>),&nbsp; 16,&nbsp; 32)</strong>
+        </span>
+      </div>
+      <p>
+        <strong>调度不用取模，改用小数累加器</strong>：以前用 <code>repIdx % 3 == 0</code> 或 <code>% 4</code>，比例只能在 33%、25%、20% 之间硬跳。现在每生成一个修复包就执行 <code>localAcc += f_loc</code>，一旦 <code>localAcc ≥ 1.0</code> 就减去 1.0 并发一个短窗 GF(2<sup>8</sup>) 修复包（<code>xorAcc</code> 同理）。这样任意连续实数比例都能被最均匀地铺开，没有任何跳变。
+      </p>
+    </div>
+
+    <!-- Formula 7 -->
+    <div class="formula-card">
+      <div class="f-title">公式 7：流结束 / 突发结束的尾部补发个数 <i>k</i><sub>tail</sub></div>
+      <p>
+        当一个网页请求结束（<code>STREAM FIN</code>）或一帧视频发完进入静默时，需要补发几个尾修复包？如果只固定发 2 个，在 40% 丢包下 2 个包同时丢掉的概率高达 0.4<sup>2</sup> = 16%，意味着每 6 次请求就有 1 次卡死等重传！我们反过来设定目标：<strong>让全部 <i>k</i> 个尾包同时丢掉的概率不超过 0.5%（即 99.5% 的尾部存活率）</strong>：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <i>ε̂</i><sup><i>k</i></sup> ≤ 0.005 &nbsp;⇒&nbsp; <i>k</i> · ln(<i>ε̂</i>) ≤ ln(0.005) ≈ −5.298
+        </span>
+        <span class="step">
+          <strong><i>k</i><sub>tail</sub>(<i>ε̂</i>) = clamp(⌈ <span class="frac"><span class="top">ln(0.005)</span><span class="bot">ln(max(<i>ε̂</i>, 0.05))</span></span> ⌉,&nbsp; 2,&nbsp; 12)</strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>手算代入</strong>：5% 丢包发 <strong>2 个</strong>（同丢率 0.25%）；20% 丢包发 <strong>4 个</strong>（0.2<sup>4</sup> = 0.16%）；40% 丢包发 <strong>6 个</strong>（0.4<sup>6</sup> = 0.41%）；60% 丢包发 <strong>11 个</strong>（0.6<sup>11</sup> = 0.36%）。既不浪费，又稳保 99.5% 尾部不卡。
+      </div>
+    </div>
+
+    <!-- Formula 8 -->
+    <div class="formula-card">
+      <div class="f-title">公式 8：用排队延迟区分“堵车丢包”与“随机丢包”的平滑权重 <i>w</i><sub>rand</sub></div>
+      <p>
+        怎么分辨路由器堵车丢包和无线随机丢包？看排队延迟 <i>q</i> = max(0, refRTT − minRTT)（其中 refRTT 取 LatestRTT 和 SmoothedRTT 的较大值），并对 <i>q</i> 维护一个 <strong>2 个 RTT 的峰值保持窗口</strong>（<code>recentMaxQ</code>）——确保路由器队列刚排空时，不会因为 <code>WireLossRate()</code> 滑窗还残留着上一轮拥塞丢包而误判成随机丢包。
+      </p>
+      <ul>
+        <li>链路发生<strong>随机丢包</strong>时，路由器队列几乎是空的，<i>q</i> 通常在 0–8 ms 以内；</li>
+        <li>路由器<strong>有限队列（如 50 ms 缓存）快被填满并开始尾丢弃</strong>时，排队延迟 <i>q</i> 会明显抬升到 20–50 ms。</li>
+      </ul>
+      <p>
+        我们把排队延迟按物理尺度 <i>q</i><sub>scale</sub> = max(20 ms, 0.10 · minRTT) 归一化成无量纲比值 <i>r</i><sub>q</sub> = <i>q</i> / <i>q</i><sub>scale</sub>，套进一条平滑的 Logistic 曲线，算出“当前丢包属于随机丢包的置信权重” <i>w</i><sub>rand</sub> ∈ (0, 1)：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <i>q</i><sub>scale</sub> = max(20 ms,&nbsp; 0.10 · minRTT), &nbsp;&nbsp; <i>r</i><sub>q</sub> = <span class="frac"><span class="top"><i>q</i></span><span class="bot"><i>q</i><sub>scale</sub></span></span>
+        </span>
+        <span class="step">
+          <strong><i>w</i><sub>rand</sub>(<i>q</i>, minRTT) = <span class="frac"><span class="top">1</span><span class="bot">1 + exp(6 · (<i>r</i><sub>q</sub> − 0.85))</span></span></strong>, &nbsp;&nbsp;
+          <strong><i>ε</i><sub>随机有效</sub> = <i>ε</i><sub>wire</sub> · <i>w</i><sub>rand</sub></strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>手算 200 ms RTT（<i>q</i><sub>scale</sub> = 20 ms）下的完整衰减曲线</strong>：<br/>
+        • <i>q</i> = 0 ms (<i>r</i><sub>q</sub> = 0.00)：<i>w</i><sub>rand</sub> = <strong>0.994</strong>（队列空 → 100% 认定随机丢包，全额发 FEC）<br/>
+        • <i>q</i> = 5 ms (<i>r</i><sub>q</sub> = 0.25)：<i>w</i><sub>rand</sub> = <strong>0.973</strong>（轻微抖动 → 不误杀 FEC）<br/>
+        • <i>q</i> = 10 ms (<i>r</i><sub>q</sub> = 0.50)：<i>w</i><sub>rand</sub> = <strong>0.891</strong><br/>
+        • <i>q</i> = 17 ms (<i>r</i><sub>q</sub> = 0.85)：<i>w</i><sub>rand</sub> = <strong>0.500</strong>（队列明显积压，冗余减半）<br/>
+        • <i>q</i> = 25 ms (<i>r</i><sub>q</sub> = 1.25)：<i>w</i><sub>rand</sub> = <strong>0.083</strong>（快堵车了，冗余快速收手）<br/>
+        • <i>q</i> = 35 ms (<i>r</i><sub>q</sub> = 1.75)：<i>w</i><sub>rand</sub> = <strong>0.004</strong>（确认拥塞 → 冗余降回 3% 保底，彻底消除拥塞雪崩！）
+      </div>
+    </div>
+
+    <!-- Formula 9 -->
+    <div class="formula-card">
+      <div class="f-title">公式 9：非 FIN 突发结束的等待时间 <i>T</i><sub>debounce</sub></div>
+      <p>
+        对于不关闭流的长连接突发，要静默多久才触发尾部补发？如果写死 8 ms，在 20 ms 的局域网上会白白多等 40% 个 RTT；写成 RTT 的固定比例 4% 并限制在 2–10 ms 之间，既远大于大文件下载的包间隔（0.05 ms），又在任何 RTT 下只占极小延迟比例：
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>T</i><sub>debounce</sub>(minRTT) = clamp(0.04 · minRTT,&nbsp; 2 ms,&nbsp; 10 ms)</strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>代入检查</strong>：20 ms 局域网 → <strong>2 ms</strong>；200 ms 跨洋链路 → <strong>8 ms</strong>；600 ms 同步卫星 → <strong>10 ms</strong>（仅 1.7% RTT）。
+      </div>
+    </div>
+
+    <!-- Interactive Calculator -->
+    <div id="sec-calc" class="card">
+      <h3>4.10 交互式公式计算器（拖动滑块实时查看所有参数）</h3>
+      <p style="font-size:13.5px;color:var(--muted);margin-top:0;">
+        试着把丢包率设为 30%、再把排队延迟从 4 ms 拖到 35 ms，观察系统如何自动识别出“堵车”并把冗余率收回到 3%。
+      </p>
+      <div class="grid-2" style="margin-top:8px;">
+        <div>
+          <div class="slider-row">
+            <label><span>观测总丢包率 <i>ε</i><sub>wire</sub></span><strong id="lbl-eps">20%</strong></label>
+            <input id="sl-eps" type="range" min="0" max="70" step="1" value="20" />
+          </div>
+          <div class="slider-row">
+            <label><span>链路基准 minRTT (ms)</span><strong id="lbl-rtt">200 ms</strong></label>
+            <input id="sl-rtt" type="range" min="20" max="600" step="10" value="200" />
+          </div>
+          <div class="slider-row">
+            <label><span>当前排队延迟 <i>q</i> = RTT − minRTT (ms)</span><strong id="lbl-qd">4 ms</strong></label>
+            <input id="sl-qd" type="range" min="0" max="60" step="1" value="4" />
+          </div>
+        </div>
+        <div class="calc-grid">
+          <div class="calc-out"><div class="k">随机丢包权重 w_rand</div><div class="v" id="out-wrand">-</div></div>
+          <div class="calc-out"><div class="k">公式 2 冗余率 c</div><div class="v" id="out-c">-</div></div>
+          <div class="calc-out"><div class="k">长窗 W / 短窗 W_loc</div><div class="v" id="out-w">-</div></div>
+          <div class="calc-out"><div class="k">GF 度 / XOR 度 / XOR 比</div><div class="v" id="out-deg">-</div></div>
+          <div class="calc-out"><div class="k">短窗占比 / 尾补发个数</div><div class="v" id="out-loc">-</div></div>
+          <div class="calc-out"><div class="k">理论香农效率 / 突发等待</div><div class="v" id="out-sh">-</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5 -->
+  <section id="sec5">
+    <h2><span class="sec-num">5</span>怎么和 BBRv2、QUIC 重传配合不打架？</h2>
+    <p>
+      光把编解码器写好远远不够。真正让加密 QUIC 在 60% 丢包下还能跑到 91% 香农极限、在 50 ms 有限队列下还能跑到 97.7% 带宽的，是下面四个直接改在 <code>quic-go</code> 核心里的协同机制：
+    </p>
+    <div class="grid-2">
+      <div class="card">
+        <h3>1. 收到 <code>0xfe03</code> 后立刻取消重传</h3>
+        <p>
+          发送端维护了一张 <code>FECSeq → PacketNumber</code> 映射环（32,768 槽）。一旦收到对端发回的加密 <code>FEC_RECOVERED</code> 帧，立刻调用 <code>sentPacketHandler.MarkFECRecovered(pn, now)</code> 干三件事：
+        </p>
+        <ol>
+          <li>把这个包从 <code>bytesInFlight</code> 里扣掉（腾出发送窗口）；</li>
+          <li>对该包里的每个 <code>STREAM</code> 帧回调 <code>OnAcked()</code>（彻底取消重传）；</li>
+          <li>把它从待确认历史表里删掉（避免后续被误判丢包）。</li>
+        </ol>
+        <h3>2. 关掉“乱序 3 包判丢”，改用时间判丢</h3>
+        <p>
+          1-RTT FEC 启用后，关掉 RFC 9002 的 <code>packetThreshold=3</code>，只保留时间阈值，并把宽限系数从标准 <code>1.125× RTT</code> 放宽到 <strong><code>1.375× RTT</code></strong>，刚好留够 1 个 RTT 让 <code>0xfe03</code> 飞回来。只有极少数 FEC 真没救回来的包，才会在 1.375× RTT 后由 QUIC 兜底重传。
+        </p>
+      </div>
+      <div class="card">
+        <h3>3. BBRv2 带宽估计：按 RTT 轮次记 10 轮 + 按排队延迟开关的带宽补偿</h3>
+        <p>
+          在随机丢包 40% 的 250 Mbps 链路上，直接活着到达的 ACK 速率只有 <code>250 × 0.6 = 150 Mbps</code>。如果不补偿，BBRv2 会以为链路带宽只有 150 Mbps，进而主动把发包速率降到 150 Mbps，接着 ACK 又只剩 90 Mbps——陷入螺旋下降。
+        </p>
+        <p>
+          我们的做法是：对投递速率乘以补偿因子 <strong><code>1 / (1 − wireLoss · w_rand)</code></strong>。注意这里乘了公式 8 的 <code>w_rand</code>：
+        </p>
+        <ul>
+          <li>链路空队列随机丢包时（<code>w_rand ≈ 1</code>）：正确还原 250 Mbps 真实物理带宽；</li>
+          <li>路由器 50 ms 队列积压时（<code>w_rand → 0</code>）：自动停止补偿，并在排队延迟超过 <code>max(24 ms, 12% minRTT)</code> 时主动退回 <code>ProbeBWDown</code> 泄压。</li>
+        </ul>
+        <h3>4. 每 64 个包更新一次的指数滑动平均（EWMA）丢包率</h3>
+        <p>
+          原先用从连接建立起累计的总丢包率，一旦启动期堵过一次车或遇到丢包率突然下降（比如 <code>50% → 1%</code>），老数据会拖慢响应。改成每 64 个已确认结果的数据包（<code>Δ已确认 + Δ已判丢 + ΔFEC救回</code>）更新一次指数滑动平均（新窗口权重 <code>α = 0.35</code>，旧值权重 <code>0.65</code>），半衰期为 <code>ln(2) / ln(1/0.65) ≈ 1.6</code> 个窗口（约 100 个包），1 个 RTT 内就能跟上丢包剧变。
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 6: OVERHEAD & EXTRA TRAFFIC ACCOUNTING -->
+  <section id="sec6">
+    <h2><span class="sec-num">6</span>到底多发了多少额外流量？冗余与带宽开销全账本</h2>
+    <p>
+      评估前向纠错（FEC）方案时，最实际的问题就是：<strong>为了抗丢包，在网线上到底多发了多少流量？</strong>下面把每一字节的去向摊开算清楚。
+    </p>
+
+    <h3>6.1 线上发出去的总字节由哪 4 块组成？</h3>
+    <div class="card">
+      <ol>
+        <li><strong>原始业务数据（1.00×）</strong>：应用层真正想传输的文件、网页、视频或消息字节。</li>
+        <li><strong>协议头与加密标签开销（大包约 +2.5%–3.5%，小包偏高）</strong>：每个 QUIC 1-RTT 数据包有短包头 + 16 字节 AEAD 认证标签，Braid-QUIC 仅额外给源包增加 3–5 字节的 <code>0xfe01</code> 序号，给修复包增加 8 字节元数据头。传输 1,350 字节大包时，这项固定开销大约只占 <strong>+3%</strong>；但如果业务本身只发 100 字节小包，固定头占比会到 +46%（其中普通 QUIC 本身已占 ~38%）。</li>
+        <li><strong>主动发出的修复包（占大流额外流量的主体）</strong>：连续传输期间，每发 1 个源包按公式 2 多发 <i>c</i> 个修复包。因为修复包长度是动态取所引用包的最大长度，小包不会白白填成 1,380 字节。</li>
+        <li><strong>尾部补发包 + 残余重传</strong>：大文件下载期间几乎不触发尾部补发（趋近 <strong>0%</strong>），残余重传也被压到极低；但短突发请求（如 1–16 个包）会在末尾补发 <i>k</i><sub>tail</sub> 个包来保证不卡顿，这部分下文单独算账。</li>
+      </ol>
+    </div>
+
+    <h3>6.2 大流传输的真实账本：对比“物理最低下限”多花了多少？</h3>
+    <p>
+      算账之前必须明确一个基本物理常识：<strong>在丢包率为 <i>ε</i> 的链路上，任何协议（包括最普通的 TCP / QUIC 重传！）想把 100 MB 有效数据送到对端，在网线上至少要发出 1 / (1 − <i>ε</i>) × 100 MB 的流量</strong>——因为有 <i>ε</i> 的包在半路就没了，你至少得把丢掉的那部分补发出去。
+    </p>
+    <p>
+      例如 20% 丢包时，哪怕用纯重传（不发任何 FEC 修复包），线上发包倍率也至少是 <code>1 / 0.8 = 1.25×</code>（多发 25% 流量）。真正的“FEC 额外开销”，应该是<strong>实际总发包倍率减去物理最低下限 1 / (1 − <i>ε</i>)</strong>：
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>链路丢包场景（250 Mbps / 200 ms RTT）</th>
+            <th class="num">纯传输物理下限<br/>1 / (1 − ε)</th>
+            <th class="num">公式 2 设定<br/>主动冗余率 c</th>
+            <th class="num">Braid-QUIC 实测<br/>总发包倍率</th>
+            <th class="num">相对物理下限<br/>多发的额外流量</th>
+            <th class="wrap">换来的收益（对比无 FEC）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>0% 无损链路</strong>（不开启冗余 / 自动保底）</td>
+            <td class="num">1.00×</td>
+            <td class="num">0% / 3%</td>
+            <td class="num hi-green">0.95–1.05×</td>
+            <td class="num hi-green">约 +0% 到 +5%</td>
+            <td class="wrap">吞吐 244.6M（97.8%），延迟完全无增加</td>
+          </tr>
+          <tr>
+            <td><strong>1% 独立随机丢包</strong></td>
+            <td class="num">1.01×</td>
+            <td class="num">6%</td>
+            <td class="num hi-cyan">1.13×</td>
+            <td class="num">+12%</td>
+            <td class="wrap">吞吐 218.7M（88.3% 香农），P99 从 312→180ms</td>
+          </tr>
+          <tr>
+            <td><strong>10% 独立随机丢包</strong></td>
+            <td class="num">1.11×</td>
+            <td class="num">22%</td>
+            <td class="num hi-cyan">1.29×</td>
+            <td class="num">+16%</td>
+            <td class="wrap">吞吐 196.3M（87.2% 香农），P99 从 970→176ms</td>
+          </tr>
+          <tr>
+            <td><strong>20% 独立随机丢包</strong></td>
+            <td class="num">1.25×</td>
+            <td class="num">38%</td>
+            <td class="num hi-cyan">1.43×</td>
+            <td class="num">+14%</td>
+            <td class="wrap">吞吐 169.9M（无 FEC 仅 3.5M，快 48×），P99 降 8.9×</td>
+          </tr>
+          <tr>
+            <td><strong>40% 独立随机丢包</strong></td>
+            <td class="num">1.67×</td>
+            <td class="num">90%</td>
+            <td class="num hi-cyan">1.91×</td>
+            <td class="num">+14%</td>
+            <td class="wrap">吞吐 120.7M（80.5% 香农），P99 从 4,345→344ms</td>
+          </tr>
+          <tr>
+            <td><strong>60% 独立随机丢包</strong></td>
+            <td class="num">2.50×</td>
+            <td class="num">190%</td>
+            <td class="num hi-cyan">2.58–2.93×</td>
+            <td class="num">+3% 到 +17%</td>
+            <td class="wrap">吞吐 91.0M（91.0% 香农），纯重传此时已彻底断流</td>
+          </tr>
+          <tr>
+            <td><strong>50 ms 有限路由器队列堵车</strong>（0% 随机丢包）</td>
+            <td class="num">1.00×</td>
+            <td class="num">自动降至 3%</td>
+            <td class="num hi-green">1.06×</td>
+            <td class="num hi-green">仅 +6%</td>
+            <td class="wrap">吞吐 244.3M（97.7% 带宽），绝不因堵车乱发修复包</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout info">
+      <strong>附注：为什么下文的测试表里偶尔会出现 <code>0.95×</code> 或 <code>0.82×</code> 这种小于 1.00× 的实测倍率？</strong><br/>
+      这并不是协议“压缩了数据”，而是 6 秒定时窗口测量的管道边界效应：200 ms RTT 的链路管道里常驻着约 6.25 MB 正在飞行的数据包，当 2 秒预热结束、开始计时的那一刻，管道里已经有一批预热期发出的包在接下来 100 ms 到达接收端（计入了稳态接收字节，但它们的发送字节发生在计时开始之前），因此单次 4–6 秒切片统计会出现约 ±5%–10% 的边界波动。按完整文件总字节统计，0% 丢包下实际倍率稳定在 <code>1.03–1.05×</code>。
+    </div>
+
+    <h3>6.3 坦诚算一笔“短突发 / 小消息”的流量成本账</h3>
+    <p>
+      大文件下载只比物理下限多花 <strong>12%–16%</strong> 的流量。但如果是<strong>小包短突发</strong>（触发了第 3.3 节的尾部补发），相对流量倍率会明显更高，具体数据如下：
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>业务形态（以 20% 随机丢包为例，公式 7 尾补发 4 包）</th>
+            <th class="num">单次业务量</th>
+            <th class="num">额外发出的修复流量</th>
+            <th class="num">单次总发包倍率</th>
+            <th class="wrap">值不值？直观感受</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>单包聊天 / API 请求</strong>（1 个源包）</td>
+            <td class="num">1 KB</td>
+            <td class="num hi-amber">+4 KB</td>
+            <td class="num hi-amber">约 5.0×</td>
+            <td class="wrap">比例看起来高，但绝对值只多发了 4 KB（250M 链路只占 0.13 ms），换来 P99 从 604 ms 压到 109.7 ms（0 重传）。</td>
+          </tr>
+          <tr>
+            <td><strong>60fps 实时视频帧</strong>（每帧 3 个源包）</td>
+            <td class="num">4 KB / 帧</td>
+            <td class="num hi-amber">+4.5 KB / 帧</td>
+            <td class="num hi-amber">约 2.1×</td>
+            <td class="wrap">视频码率从 2 Mbps 涨到 ~4.2 Mbps，但 40% 丢包下视频 P99 从 4,497 ms 降到 117.5 ms，画面丝滑不花屏。</td>
+          </tr>
+          <tr>
+            <td><strong>中等网页图片 / JS 资源</strong>（~50 个源包）</td>
+            <td class="num">64 KB</td>
+            <td class="num hi-cyan">+28 KB</td>
+            <td class="num hi-cyan">约 1.44×</td>
+            <td class="wrap">尾部 4 包摊薄到 50 个源包里仅占 +8%，总体开销已经和大文件传输几乎持平。</td>
+          </tr>
+          <tr>
+            <td><strong>大文件下载 / 点播流</strong>（&gt;1,000 个源包）</td>
+            <td class="num">100 MB</td>
+            <td class="num hi-green">+43 MB（含物理下限 25M）</td>
+            <td class="num hi-green">约 1.43×</td>
+            <td class="wrap">相对物理最低重传量（125 MB）仅多花 14%，换来 48 倍吞吐提升。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      <strong>给实际部署的选型建议</strong>：如果是正常上网、视频会议、远程桌面、游戏加速、跨洋代理或大文件分发，这套策略用极小的绝对流量换掉了数百到数千毫秒卡顿，非常划算；只有当你的业务是<strong>按每 KB 计费的极窄带物联网设备</strong>且能接受 1–2 秒重传延迟时，才需要调低尾部补发目标（例如把公式 7 的 0.005 放宽到 0.05）或关闭非 FIN 定时补发。
+    </p>
+  </section>
+
+  <!-- SECTION 7: BENCHMARKS -->
+  <section id="sec7">
+    <h2><span class="sec-num">7</span>测试网络模型说明与全量实测数据</h2>
+
+    <div class="card">
+      <h3>测试所用的 6 种网络丢包模型</h3>
+      <p style="margin-top:4px;">下文所有表格都基于真实本地 UDP 套接字传输完整的 TLS 1.3 加密 QUIC 流量，并在中间串联精确的链路模拟器（严格先按设定带宽排队序列化，再施加单程光速传播延迟和丢包）：</p>
+      <ul>
+        <li><strong>1. 独立随机丢包（0%–70%）</strong>：每个数据包在网线上以固定概率独立决定是否丢失，用来测试协议在各种平均丢包率下的基本盘。</li>
+        <li><strong>2. 好/坏两态突发丢包（Gilbert-Elliott 无线干扰模型）</strong>：真实 Wi-Fi 和蜂窝网络很少“均匀丢包”，往往是平时好好的，突然进入一阵干扰期连丢一堆包。我们模拟了四种典型场景：
+          <ul>
+            <li><strong>语音通话轻突发</strong>：平时丢包 1%，偶尔进入坏态连续全丢约 5 个包，总体平均丢包 <code>1.25%</code>；</li>
+            <li><strong>视频会议重突发</strong>：平时丢包 5%，进入坏态时丢包率暴涨到 50%，总体平均丢包 <code>7.81%</code>；</li>
+            <li><strong>无线长衰落</strong>：平时丢包 1%，偶尔进入持续约 100 个包的弱信号期（期间 10% 丢包），总体平均 <code>1.82%</code>；</li>
+            <li><strong>重尾突发</strong>：在 5% 背景随机丢包之上，随机穿插平均 15 包、尖峰最高 120 包的高强度连丢（坏态丢包 85%）。</li>
+          </ul>
+        </li>
+        <li><strong>3. 周期性连续丢包</strong>：每隔固定包数直接抹掉一段连续数据包（例如每 120 包连丢 6 包 = 5%，每 150 包连丢 12 包 = 8%），专治普通块码（一旦连丢超过一块的校验数就整块报废）。</li>
+        <li><strong>4. 短时断网（黑洞）</strong>：模拟 Wi-Fi 漫游切换或基站切换——例如每 1.2 秒彻底断网 30 ms（期间 100% 丢包），或在编解码压测中直接连续抹掉 150 个包。</li>
+        <li><strong>5. 丢包率剧烈跳变 + 反向 ACK 丢包</strong>：在 7.5 秒内把正向丢包按 <code>2% → 30% → 5% → 50% → 1%</code> 五段剧烈切换，同时把反向传 ACK 的链路也设置成 0% / 50% / 70% 丢包，考验自动模式会不会失控。</li>
+        <li><strong>6. 有限缓存路由器拥塞（50 ms 尾丢弃队列）</strong>：链路本身 <strong>0% 随机丢包</strong>，但瓶颈路由器只给 50 ms 缓冲空间，发太快导致排队超过 50 ms 时新包直接被丢弃。专门用来检验 Braid-QUIC 会不会误把堵车当随机丢包。</li>
+      </ul>
+    </div>
+
+    <p>
+      所有大吞吐测试均采用 <strong>2 秒预热 + 6 秒持续稳态计时</strong>（约 30 个 RTT，单档传输 58–175 MB），避免短传输启动期失真；所有延迟测试均采用 <strong>300–1,000 条独立带时间戳的消息</strong>，确保 P99 / P99.9 具备统计意义。
+    </p>
+
+    <!-- SVG Charts -->
+    <div class="grid-2">
+      <div class="svg-box">
+        <div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">图 2：6 秒持续大流吞吐 vs 香农极限（250 Mbps / 200 ms RTT）</div>
+        <svg viewBox="0 0 480 250" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+          <line x1="48" y1="205" x2="460" y2="205" stroke="#475569" stroke-width="1"/>
+          <line x1="48" y1="25" x2="48" y2="205" stroke="#475569" stroke-width="1"/>
+          <line x1="48" y1="169" x2="460" y2="169" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="133" x2="460" y2="133" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="97" x2="460" y2="97" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="61" x2="460" y2="61" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="25" x2="460" y2="25" stroke="#25334d" stroke-dasharray="3 3"/>
+          <text x="42" y="208" text-anchor="end" fill="#98a9c4" font-size="10">0</text>
+          <text x="42" y="172" text-anchor="end" fill="#98a9c4" font-size="10">50</text>
+          <text x="42" y="136" text-anchor="end" fill="#98a9c4" font-size="10">100</text>
+          <text x="42" y="100" text-anchor="end" fill="#98a9c4" font-size="10">150</text>
+          <text x="42" y="64" text-anchor="end" fill="#98a9c4" font-size="10">200</text>
+          <text x="42" y="28" text-anchor="end" fill="#98a9c4" font-size="10">250M</text>
+          <rect x="64" y="25" width="22" height="180" rx="3" fill="#334155"/>
+          <rect x="88" y="28.9" width="22" height="176.1" rx="3" fill="#38bdf8"/>
+          <text x="87" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">0%</text>
+          <text x="99" y="23" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">97.8%</text>
+          <rect x="130" y="26.8" width="22" height="178.2" rx="3" fill="#334155"/>
+          <rect x="154" y="47.6" width="22" height="157.4" rx="3" fill="#38bdf8"/>
+          <text x="153" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">1%</text>
+          <text x="165" y="42" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">88.3%</text>
+          <rect x="196" y="43" width="22" height="162" rx="3" fill="#334155"/>
+          <rect x="220" y="63.7" width="22" height="141.3" rx="3" fill="#38bdf8"/>
+          <text x="219" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">10%</text>
+          <text x="231" y="58" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">87.2%</text>
+          <rect x="262" y="61" width="22" height="144" rx="3" fill="#334155"/>
+          <rect x="286" y="82.7" width="22" height="122.3" rx="3" fill="#38bdf8"/>
+          <text x="285" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">20%</text>
+          <text x="297" y="77" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">85.0%</text>
+          <rect x="328" y="97" width="22" height="108" rx="3" fill="#334155"/>
+          <rect x="352" y="118.1" width="22" height="86.9" rx="3" fill="#38bdf8"/>
+          <text x="351" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">40%</text>
+          <text x="363" y="112" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">80.5%</text>
+          <rect x="394" y="133" width="22" height="72" rx="3" fill="#334155"/>
+          <rect x="418" y="139.5" width="22" height="65.5" rx="3" fill="#38bdf8"/>
+          <text x="417" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">60%</text>
+          <text x="429" y="133" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">91.0%</text>
+          <rect x="125" y="232" width="12" height="8" rx="2" fill="#334155"/>
+          <text x="142" y="240" fill="#98a9c4" font-size="10">香农理论上限</text>
+          <rect x="242" y="232" width="12" height="8" rx="2" fill="#38bdf8"/>
+          <text x="259" y="240" fill="#98a9c4" font-size="10">Braid-QUIC 6 秒实测有效吞吐</text>
+        </svg>
+      </div>
+
+      <div class="svg-box">
+        <div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">图 3：P99 端到端延迟对比（对数刻度，单程物理光速 = 100 ms）</div>
+        <svg viewBox="0 0 480 250" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+          <line x1="48" y1="205" x2="460" y2="205" stroke="#475569" stroke-width="1"/>
+          <line x1="48" y1="25" x2="48" y2="205" stroke="#475569" stroke-width="1"/>
+          <line x1="48" y1="187" x2="460" y2="187" stroke="#34d399" stroke-dasharray="4 3" stroke-opacity="0.7"/>
+          <line x1="48" y1="144" x2="460" y2="144" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="97" x2="460" y2="97" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="34" x2="460" y2="34" stroke="#25334d" stroke-dasharray="3 3"/>
+          <text x="42" y="190" text-anchor="end" fill="#34d399" font-size="9.5">100ms</text>
+          <text x="42" y="147" text-anchor="end" fill="#98a9c4" font-size="9.5">300ms</text>
+          <text x="42" y="100" text-anchor="end" fill="#98a9c4" font-size="9.5">1000</text>
+          <text x="42" y="37" text-anchor="end" fill="#98a9c4" font-size="9.5">5000</text>
+          <rect x="64" y="142.5" width="22" height="62.5" rx="3" fill="#fb7185"/>
+          <rect x="88" y="164" width="22" height="41" rx="3" fill="#34d399"/>
+          <text x="87" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">1%</text>
+          <text x="99" y="159" text-anchor="middle" fill="#34d399" font-size="9">180</text>
+          <rect x="130" y="98.2" width="22" height="106.8" rx="3" fill="#fb7185"/>
+          <rect x="154" y="164.9" width="22" height="40.1" rx="3" fill="#34d399"/>
+          <text x="153" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">10%</text>
+          <text x="165" y="160" text-anchor="middle" fill="#34d399" font-size="9">176</text>
+          <rect x="196" y="80.1" width="22" height="124.9" rx="3" fill="#fb7185"/>
+          <rect x="220" y="165.6" width="22" height="39.4" rx="3" fill="#34d399"/>
+          <text x="219" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">20%</text>
+          <text x="231" y="160" text-anchor="middle" fill="#34d399" font-size="9">173</text>
+          <rect x="262" y="39.6" width="22" height="165.4" rx="3" fill="#fb7185"/>
+          <rect x="286" y="138.7" width="22" height="66.3" rx="3" fill="#34d399"/>
+          <text x="285" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">40%</text>
+          <text x="297" y="134" text-anchor="middle" fill="#34d399" font-size="9">344</text>
+          <rect x="328" y="100.3" width="22" height="104.7" rx="3" fill="#fb7185"/>
+          <rect x="352" y="164.9" width="22" height="40.1" rx="3" fill="#34d399"/>
+          <text x="351" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">视频重突发</text>
+          <text x="363" y="160" text-anchor="middle" fill="#34d399" font-size="9">176</text>
+          <rect x="394" y="38.2" width="22" height="166.8" rx="3" fill="#fb7185"/>
+          <rect x="418" y="180.7" width="22" height="24.3" rx="3" fill="#34d399"/>
+          <text x="417" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">60fps@40%</text>
+          <text x="429" y="176" text-anchor="middle" fill="#34d399" font-size="9">118</text>
+          <rect x="115" y="232" width="12" height="8" rx="2" fill="#fb7185"/>
+          <text x="132" y="240" fill="#98a9c4" font-size="10">普通 QUIC (仅 BBRv2, 无 FEC)</text>
+          <rect x="290" y="232" width="12" height="8" rx="2" fill="#34d399"/>
+          <text x="307" y="240" fill="#98a9c4" font-size="10">Braid-QUIC (ms)</text>
+        </svg>
+      </div>
+    </div>
+
+    <h3>7.1 大吞吐、无线突发、动态跳变与路由器有限队列测试</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>测试场景</th>
+            <th class="num">香农上限</th>
+            <th class="num">无 FEC 对照</th>
+            <th class="num">Braid-QUIC 稳态</th>
+            <th class="num">香农占比</th>
+            <th class="num">总发包倍率</th>
+            <th class="num">稳态传输量 / 备注</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>250M/200ms · 0% 无损链路 (6秒持续)</td><td class="num">250.0M</td><td class="num">-</td><td class="num hi-cyan">244.60 Mbps</td><td class="num hi-green">97.8%</td><td class="num">0.95×</td><td class="num">175.0 MB</td></tr>
+          <tr><td>250M/200ms · 1% 随机丢包 (6秒持续)</td><td class="num">247.5M</td><td class="num">-</td><td class="num hi-cyan">218.66 Mbps</td><td class="num hi-green">88.3%</td><td class="num">1.13×</td><td class="num">156.4 MB · 省重传 1,340 包</td></tr>
+          <tr><td>250M/200ms · 10% 随机丢包 (6秒持续)</td><td class="num">225.0M</td><td class="num">-</td><td class="num hi-cyan">196.31 Mbps</td><td class="num hi-green">87.2%</td><td class="num">1.29×</td><td class="num">140.4 MB · 省重传 11,961 包</td></tr>
+          <tr><td>250M/200ms · 20% 随机丢包 (6秒持续)</td><td class="num">200.0M</td><td class="num">3.5M</td><td class="num hi-cyan">169.93 Mbps</td><td class="num hi-green">85.0%</td><td class="num">1.43×</td><td class="num">121.5 MB · 省重传 21,904 包</td></tr>
+          <tr><td>250M/200ms · 40% 随机丢包 (6秒持续)</td><td class="num">150.0M</td><td class="num">-</td><td class="num hi-cyan">120.69 Mbps</td><td class="num hi-green">80.5%</td><td class="num">1.91×</td><td class="num">86.3 MB · 省重传 32,270 包</td></tr>
+          <tr><td>250M/200ms · 60% 随机丢包 (6秒持续)</td><td class="num">100.0M</td><td class="num">-</td><td class="num hi-cyan">91.04 Mbps</td><td class="num hi-green">91.0%</td><td class="num">2.58×</td><td class="num">65.1 MB · 省重传 32,993 包</td></tr>
+          <tr><td>120M/200ms · 语音通话轻突发 (1.25%, 连丢 5) + 2% 乱序</td><td class="num">118.5M</td><td class="num">46.33M</td><td class="num hi-cyan">112.45 Mbps</td><td class="num hi-green">94.9%</td><td class="num">0.82×</td><td class="num">比无 FEC 快 2.4×</td></tr>
+          <tr><td>120M/200ms · 视频会议重突发 (均 7.81%, 坏态 50%)</td><td class="num">110.6M</td><td class="num">5.39M</td><td class="num hi-cyan">91.53 Mbps</td><td class="num hi-green">82.7%</td><td class="num">0.99×</td><td class="num">比无 FEC 快 17.0×</td></tr>
+          <tr><td>120M/200ms · 周期连丢 (每 120 包连丢 6 包) + 2% 乱序</td><td class="num">114.0M</td><td class="num">3.40M</td><td class="num hi-cyan">108.79 Mbps</td><td class="num hi-green">95.4%</td><td class="num">0.81×</td><td class="num">比无 FEC 快 32.0×</td></tr>
+          <tr><td>120M/200ms · 无线长衰落 (弱信号持续约 100 包)</td><td class="num">117.8M</td><td class="num">51.16M</td><td class="num hi-cyan">96.71 Mbps</td><td class="num hi-green">82.1%</td><td class="num">0.92×</td><td class="num">比无 FEC 快 1.9×</td></tr>
+          <tr><td>250M/200ms · 5 阶段丢包跳变 + 反向 ACK 丢包 0/50/70%</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">156 / 164 / 150M</td><td class="num hi-green">全自动</td><td class="num">1.20-1.34×</td><td class="num">116–127 MB 全程无中断</td></tr>
+          <tr><td>250M/200ms · 50ms 有限尾丢弃路由器队列 (0% 随机丢包)</td><td class="num">250.0M</td><td class="num">141.30M</td><td class="num hi-cyan">244.34 Mbps</td><td class="num hi-green">97.7%</td><td class="num hi-green">1.06×</td><td class="num">成功识别堵车，不乱加冗余</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.2 高样本延迟（P50 / P95 / P99 / P99.9）、正常上网短突发与模拟多流瀑布流测试</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>测试场景（除注明外均为 250 Mbps / 200 ms RTT，单程光速 = 100 ms）</th>
+            <th class="num">无 FEC P99</th>
+            <th class="num">Braid P50</th>
+            <th class="num">Braid 均值</th>
+            <th class="num">Braid P95</th>
+            <th class="num">Braid P99</th>
+            <th class="num">P99.9 / Max</th>
+            <th class="num">免重传率 / 降幅</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 0% 无损</td><td class="num">100.6 ms</td><td class="num">100.1</td><td class="num">100.2</td><td class="num">100.2</td><td class="num hi-green">100.6 ms</td><td class="num">124.2 / 128.2</td><td class="num hi-green">100.0% · 0 延迟代价</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 1% 随机丢包</td><td class="num">312.3 ms</td><td class="num">100.1</td><td class="num">103.1</td><td class="num">116.8</td><td class="num hi-green">180.2 ms</td><td class="num">196.6 / 201.1</td><td class="num hi-green">100.0% · 降 1.7×</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 5% 随机丢包</td><td class="num">-</td><td class="num">100.2</td><td class="num">111.0</td><td class="num">168.3</td><td class="num hi-green">228.2 ms</td><td class="num">264.2 / 268.4</td><td class="num hi-green">99.5% 免重传</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 10% 随机丢包</td><td class="num">969.9 ms</td><td class="num">100.2</td><td class="num">106.2</td><td class="num">144.1</td><td class="num hi-green">176.4 ms</td><td class="num">208.5 / 212.2</td><td class="num hi-green">100.0% · 降 5.5×</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 20% 随机丢包</td><td class="num">1539.6 ms</td><td class="num">100.2</td><td class="num">107.6</td><td class="num">140.9</td><td class="num hi-green">172.8 ms</td><td class="num">184.1 / 184.9</td><td class="num hi-green">100.0% · 降 8.9×</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 40% 随机丢包</td><td class="num">4344.5 ms</td><td class="num">104.2</td><td class="num">128.3</td><td class="num">236.1</td><td class="num hi-cyan">344.2 ms</td><td class="num">376.5 / 376.5</td><td class="num">96.5% · 降 12.6×</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 60% 随机丢包</td><td class="num">-</td><td class="num">108.3</td><td class="num">123.1</td><td class="num">197.6</td><td class="num hi-cyan">273.2 ms</td><td class="num">309.1 / 313.6</td><td class="num">98.2% 免重传</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 视频会议重突发 (7.81%)</td><td class="num">919.2 ms</td><td class="num">100.2</td><td class="num">105.8</td><td class="num">140.2</td><td class="num hi-green">176.4 ms</td><td class="num">212.2 / 216.4</td><td class="num hi-green">100.0% · 降 5.2×</td></tr>
+          <tr><td>长连接非 FIN 单包 (1KB) · 1% / 20% 随机丢包</td><td class="num">363 / 604</td><td class="num">101.2</td><td class="num">101.4 / 102.3</td><td class="num">101.5 / 109.6</td><td class="num hi-green">109.5 / 109.7</td><td class="num">Max 110.2 ms</td><td class="num hi-green">100.0% · 降 5.5×</td></tr>
+          <tr><td>长连接非 FIN 16 包突发 (20KB) @ 20% 随机丢包</td><td class="num">1799.9 ms</td><td class="num">112.9</td><td class="num">116.9</td><td class="num">128.4</td><td class="num hi-green">143.8 ms</td><td class="num">Max 274.1 ms</td><td class="num hi-green">98.3% · 降 12.5×</td></tr>
+          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 20% 随机丢包</td><td class="num">1332.0 ms</td><td class="num">100.3</td><td class="num">103.8</td><td class="num">109.3</td><td class="num hi-green">110.1 ms</td><td class="num">Max 244.3 ms</td><td class="num hi-green">100.0% · 降 12.1×</td></tr>
+          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 40% 随机丢包</td><td class="num">4497.2 ms</td><td class="num">100.5</td><td class="num">104.7</td><td class="num">109.5</td><td class="num hi-green">117.5 ms</td><td class="num">Max 280.0 ms</td><td class="num hi-green">99.7% · 降 38.3×</td></tr>
+          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 视频会议重突发</td><td class="num">673.2 ms</td><td class="num">100.3</td><td class="num">102.3</td><td class="num">109.2</td><td class="num hi-green">109.9 ms</td><td class="num">Max 244.1 ms</td><td class="num hi-green">100.0% · 降 6.1×</td></tr>
+          <tr><td>饱和大流与交互流并发 @ 20% 丢包（大流 147M vs 3.5M）</td><td class="num">5387.6 ms</td><td class="num">140.1</td><td class="num">146.7</td><td class="num">234.9</td><td class="num hi-cyan">315.5 ms</td><td class="num">Max 351.5 ms</td><td class="num hi-green">P99 降 17× · 大流快 42×</td></tr>
+          <tr><td>模拟 3 阶段网页瀑布流（QUIC 多流）@ 20% (N=100, 下限 600ms)</td><td class="num">1903.1 ms</td><td class="num">633.3</td><td class="num">657.9</td><td class="num">738.6</td><td class="num hi-green">926.8 ms</td><td class="num">Max 1372 ms</td><td class="num hi-green">P99 提速 2.05×</td></tr>
+          <tr><td>无线重突发 12/150 · Wi-Fi 30ms 黑洞 · 重尾突发</td><td class="num">451-599</td><td class="num">100.3</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">350-377 ms</td><td class="num">吞吐 190-208M</td><td class="num hi-green">79.5%-91.2% 香农</td></tr>
+          <tr><td>跨洋 100M / 350ms RTT / 20% 丢包（单程 175ms）</td><td class="num">-</td><td class="num">175.8</td><td class="num">199.0</td><td class="num">303.7</td><td class="num hi-cyan">403.7 ms</td><td class="num">431.7 / 435.7</td><td class="num hi-green">100.0% 免重传</td></tr>
+          <tr><td>同步卫星 50M / 600ms RTT / 15% 丢包（单程 300ms）</td><td class="num">-</td><td class="num">300.7</td><td class="num">322.3</td><td class="num">392.8</td><td class="num hi-amber">808.4 ms</td><td class="num">836.7 / 840.4</td><td class="num">98.4% 免重传</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.3 编解码引擎专项极限耐力与稳定性压测（全程 0 字节损坏）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>压测维度</th>
+            <th>具体测试内容</th>
+            <th class="num">实测结果（纯 Go 实现）</th>
+            <th>结论</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>10 种常见丢包模型</strong></td><td class="wrap">1%/3%/10% 独立随机丢包、语音/视频轻重突发、WiMAX 无线、长衰落、每 120 包连丢 6 包、20 包连续全抹除</td><td class="num hi-green">99.70% - 100.000%</td><td>通过</td></tr>
+          <tr><td><strong>变长载荷 + 乱序重复</strong></td><td class="wrap">1–1400B 任意变长混合载荷 + 40% 丢包 + 15% 重度乱序（跨度 200 包）+ 5% 重复包</td><td class="num hi-green">98.73% - 99.83%（0 错误）</td><td>通过</td></tr>
+          <tr><td><strong>极限连续断网</strong></td><td class="wrap">150 包连续全丢 / 双连黑洞 (80+300间隔+80) / 重尾尖峰突发 (最高 120 包) / 随机+黑洞复合</td><td class="num hi-green">100.0% / 100.0% / 99.88% / 99.52%</td><td>通过</td></tr>
+          <tr><td><strong>恶意针对性丢包</strong></td><td class="wrap">按窗口宽度 10%/25%/45% 周期精确打击的脉冲丢包 + 尾部连续丢包攻击</td><td class="num hi-green">99.92% - 100.000%</td><td>通过</td></tr>
+          <tr><td><strong>极端 70% 丢包</strong></td><td class="wrap">70% 丢包 + 15% 乱序(200) + 5% 重复包（连续 20,000 个源包）</td><td class="num hi-green">100.000%（20,000 / 20,000）</td><td>通过</td></tr>
+          <tr><td><strong>200 万包长跑耐力</strong></td><td class="wrap">100 万包 @ 15% 丢包 + 100 万包 @ 40% 丢包，监测常驻堆内存</td><td class="num hi-green">100.000% &amp; 100.000% · 常驻堆约 2 MB（1200 字节载荷）</td><td>通过</td></tr>
+          <tr><td><strong>边界与异常安全</strong></td><td class="wrap">32 位序号溢出回绕（跨越 2<sup>32</sup>）/ 畸形包与 ±50,000 乱序野包攻击 / 超预算 35% 丢包平滑降级</td><td class="num hi-green">100.0% 回绕 · 0 崩溃 · 64.4% 直达</td><td>通过</td></tr>
+          <tr><td><strong>纯 Go 编解码速度</strong></td><td class="wrap">1,400B 载荷 @ 10% 丢包，不依赖任何 C 代码或汇编指令（1 / 4 / 8 核）</td><td class="num hi-cyan">单核解码 2.36-3.14G · 8 核 7.65-9.71 Gbps</td><td>通过</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 8: BUGS -->
+  <section id="sec8">
+    <h2><span class="sec-num">8</span>压测中踩过并修掉的 8 个真实大坑</h2>
+    <p>
+      这套系统之所以能跑稳 6 秒长时长测试和 200 万包耐力测试，不是一次写对的，而是在持续加压测试中一个个抓出了隐藏极深的 Bug：
+    </p>
+
+    <div class="bug-card">
+      <h4>坑 1：刚接好 FEC 时，开 FEC 吞吐反而比不开还慢</h4>
+      <p><strong>原因</strong>：<code>quic-go</code> 默认拥塞控制是 NewReno，只要丢包就把拥塞窗口砍半，发了修复包等于发得更多、碰到的丢包更多、窗口被砍得更惨。<br/>
+      <strong>解决</strong>：完整实现适配 FEC 的 BBRv2，并与 <code>MarkFECRecovered</code> 打通。</p>
+    </div>
+
+    <div class="bug-card">
+      <h4>坑 2：20% 丢包 6 秒长跑时，偶发锁死在 15 Mbps 不动</h4>
+      <p><strong>原因</strong>：早期写的 BBRv2 10 槽最大带宽滤波器 <code>bwWindow[10]</code> 每隔 <code>10 ms</code> 就往后挪一格，而不是每过 1 个 RTT 挪一格！在 200 ms RTT 下，10 格只够存 <code>100 ms</code>（半个 RTT）。只要路上稍微卡顿 100 ms，10 个槽全被低速样本覆盖，把 <code>maxBW</code> 永久锁死在 15 Mbps。<br/>
+      <strong>解决</strong>：改为严格按 <code>roundCount % 10</code> 索引，同一 RTT 轮次内只保留最大值。修完后同一个曾经停滞的随机测试样本吞吐直接从 <strong>15.4 Mbps 跳到 168–172 Mbps（85% 香农）</strong>。</p>
+    </div>
+
+    <div class="bug-card">
+      <h4>坑 3：50 ms 有限路由器队列（0% 随机丢包）下，总发包量膨胀到 2.59 倍</h4>
+      <p><strong>原因</strong>：三件事撞到了一起——① 原 BBRv2 的 RTT 膨胀阈值设在 <code>1.6× minRTT</code>（200 ms 下要排队 +120 ms 才报警，50 ms 队列早就满溢丢包了根本触发不了）；② 自动 FEC 把队列满溢丢包当成了无线随机丢包拼命加冗余；③ 丢包率是全局累计均值，启动期堵一次车就一直忘不掉。<br/>
+      <strong>解决</strong>：引入公式 8 的平滑 Logistic 权重 <code>w_rand</code> + 每 64 包滑窗 EWMA 丢包率。改完后同一测试吞吐从 164M 升到 <strong>244.3 Mbps（97.7% 带宽）</strong>，发包倍率从 <strong>2.59× 降到 1.06×</strong>。</p>
+    </div>
+
+    <div class="bug-card">
+      <h4>坑 4：40% 丢包的 P99 延迟反而比 60% 丢包高 90 ms</h4>
+      <p><strong>原因</strong>：早期代码写死了分段档位，40% 落在 <code>W=96</code>（4 ms/包下跨度 384 ms，超过 275 ms 重传红线），60% 跳到了 <code>W=64</code>（256 ms &lt; 275 ms）。<br/>
+      <strong>解决</strong>：删掉全部写死档位，替换为第 4 章的 9 个连续解析公式。</p>
+    </div>
+
+    <div class="bug-card">
+      <h4>坑 5：150 包黑洞、70% 丢包与百万包压测偶发漏掉 1%–2% 的包</h4>
+      <p><strong>原因</strong>：解码器的内存清理函数 <code>adaptiveEvict(sym.WinLen)</code> 直接拿刚收到的这个修复包的 <code>WinLen</code> 算清理界线 <code>3*WinLen + 128</code>。当一个短窗口修复包（<code>WinLen = 19</code>）或单包尾修复包（<code>WinLen = 1</code>）到达时，清理界线瞬间缩成 131–185 包，直接把正在解算的长窗口（<code>W = 240</code>）源包和消元主元给删掉了！<br/>
+      <strong>解决</strong>：在解码器里记录见过的最大窗口 <code>d.maxWinLen</code>，清理视野永远按最大窗口算。修完后 150 包黑洞、双连黑洞、70% 丢包和 200 万包耐力测试全部变成 <strong>100.000% 零漏包</strong>。</p>
+    </div>
+
+    <div class="bug-card">
+      <h4>坑 6–8：测试与协议细节上的三个坑</h4>
+      <ul>
+        <li><strong>握手期跳过延迟污染 MinRTT</strong>：测试链路早期为了加速握手跳过了单程延迟，结果 BBRv2 把 <code>MinRTT</code> 记成了 <code>0.2 ms</code>。改为握手期只免丢包、始终保留真实单程延迟。</li>
+        <li><strong>RFC 9002 乱序 3 包阈值导致 99% 虚假重传</strong>：250 Mbps 下 3 个包只要 0.15 ms，远早于 1-RTT 恢复通知。改为禁用包数阈值并给 <code>1.375× RTT</code> 时间宽限。</li>
+        <li><strong>链路模拟器计费顺序 Bug</strong>：曾一度在新建测试模拟器中误把丢掉的包跳过 250 Mbps 序列化计费，导致高丢包下测出 &gt;100% 香农的假象；发现后立刻修正为先上物理线缆计费再经历丢包，全部重跑核验。</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- SECTION 9: CODE & LIMITS -->
+  <section id="sec9">
+    <h2><span class="sec-num">9</span>代码位置、启用方式与当前的真实局限</h2>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>代码文件索引（<code>quic-go/</code> 目录内相对路径）</h3>
+        <ul>
+          <li><code>internal/fec/gf256.go</code> — GF(2<sup>8</sup>) 查表与 64 位展开异或/乘加核心</li>
+          <li><code>internal/fec/engine.go</code> — Braid 编解码器、全部连续解析公式、长短窗调度与突发尾补发</li>
+          <li><code>internal/wire/fec_frame.go</code>, <code>frame_type.go</code>, <code>frame_parser.go</code>, <code>transport_parameters.go</code> — <code>0xff0f</code> 握手协商与 <code>0xfe01/0xfe02/0xfe03</code> 加密帧</li>
+          <li><code>internal/congestion/bbrv2_sender.go</code> — BBRv2 拥塞控制（按 RTT 轮次记录 10 轮带宽 + 按排队延迟识别拥塞）</li>
+          <li><code>internal/ackhandler/sent_packet_handler.go</code>, <code>sent_packet_history.go</code> — <code>MarkFECRecovered</code>、64 包滑窗 EWMA 丢包率与 1.375× RTT 判丢</li>
+          <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 密钥导出、突发定时器、Pacer 接入与统计计数</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Go 接入示例</h3>
+        <pre><code>cfg := &amp;quic.Config{
+    EnableBBRv2:   true, // 启用 BBRv2 拥塞控制
+    EnableFEC:     true, // 握手协商加密 1-RTT FEC
+    FECRedundancy: 0.0,  // 0 = 全自动模式（公式 2 + 公式 8）
+                        // &gt;0 = 固定冗余率（如 0.25）
+
+    // 高带宽高延迟链路建议把收发窗口开到 >= 2.5 倍 BDP
+    InitialStreamReceiveWindow:     32 &lt;&lt; 20,
+    MaxStreamReceiveWindow:         64 &lt;&lt; 20,
+    InitialConnectionReceiveWindow: 48 &lt;&lt; 20,
+    MaxConnectionReceiveWindow:     96 &lt;&lt; 20,
+}</code></pre>
+      </div>
+    </div>
+
+    <div class="callout warn">
+      <strong>目前的 3 个边界与局限</strong>：
+      <ol style="margin:6px 0 0;">
+        <li><strong>600 ms 卫星链路（15% 丢包）与 300 ms / 50% 极高丢包的最后 1%–5% 尾部</strong>：虽然 P50 已经紧贴单程物理延迟（只多 0.7–4.4 ms），且 95%–98.4% 的消息不需要重传，但最极端的 1.6%–4.9% 连续丢包簇还是会落到 QUIC 的时间重传上（表现为 P99 ≈ 单程 + 1.375× RTT）。如果业务对 50% 丢包下的 P99 有硬指标，需要手动再多留约 10% 的冗余。</li>
+        <li><strong>纯 Go 算力上限</strong>：目前为了零依赖和跨平台，<code>gf256.go</code> 全是纯 Go 写的，10% 丢包下实测单核解码约 2.4–3.1 Gbps、8 核约 7.7–9.7 Gbps，应付客户端和万兆以内服务器完全富余；如果要跑单核 30–100 Gbps 的数据中心网关，只需把底层的 <code>xorRegion</code> 和 <code>gfMacRegion</code> 换成汇编向量指令，上层协议和公式一行不用动。</li>
+        <li><strong>超过 255 个包的秒级大断网</strong>：修复包头里的窗口长度 <code>WinLen</code> 只占 1 个字节（最大 255），因此单靠 FEC 零重传最多能扛住约 150 个包的连续全丢；如果线路直接断网几秒钟，就交回底层 QUIC 重传兜底，不会丢数据也不会断连。</li>
+      </ol>
+    </div>
+  </section>
+
+  <footer>
+    <span>Braid-QUIC Technical Whitepaper · Built natively in <code>quic-go</code></span>
+    <span>所有实测数据均可由仓库测试套件复现（0 字节损坏）</span>
+  </footer>
+</div>
+
+<script>
+(function() {
+  const slEps = document.getElementById('sl-eps');
+  const slRtt = document.getElementById('sl-rtt');
+  const slQd  = document.getElementById('sl-qd');
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function update() {
+    const epsWire = Number(slEps.value) / 100.0;
+    const minRtt  = Number(slRtt.value);
+    const qDelay  = Number(slQd.value);
+
+    document.getElementById('lbl-eps').textContent = slEps.value + '%';
+    document.getElementById('lbl-rtt').textContent = minRtt + ' ms';
+    document.getElementById('lbl-qd').textContent  = qDelay + ' ms';
+
+    const qScale = Math.max(20.0, 0.10 * minRtt);
+    const rq = qDelay / qScale;
+    const wRand = qDelay <= 0 ? 1.0 : 1.0 / (1.0 + Math.exp(6.0 * (rq - 0.85)));
+
+    const epsEff = Math.min(0.72, epsWire * wRand);
+    const W = clamp(Math.round(116.0 / (1.0 + 1.35 * epsEff)), 52, 128);
+
+    let c = 0.03;
+    if (epsEff >= 0.005) {
+      c = Math.min(2.80, (epsEff + 1.85 * Math.sqrt(epsEff / W)) / (1.0 - epsEff) + 0.015);
+    }
+
+    const epsHat = Math.min(0.72, c / (c + 1.25));
+    const We = clamp(Math.round(116.0 / (1.0 + 1.35 * epsHat)), 52, 128);
+
+    const rhoGF = Math.min(0.85, 0.72 + 0.16 * epsHat);
+    const dGF = clamp(Math.round(rhoGF * We), 16, We);
+    const dXOR = clamp(Math.round(We / (2.0 + 3.5 * epsHat)), 12, Math.floor(We / 2));
+    const fXOR = clamp(0.65 - 0.35 * epsHat, 0.35, 0.65);
+
+    const fLoc = clamp(0.32 / (1.0 + 1.65 * epsHat), 0.16, 0.32);
+    const wLoc = clamp(Math.round(We / (3.0 + 1.5 * epsHat)), 16, 32);
+    const kTail = clamp(Math.ceil(Math.log(0.005) / Math.log(Math.max(epsHat, 0.05))), 2, 12);
+    const tDeb = clamp(0.04 * minRtt, 2.0, 10.0);
+    const shCeil = Math.min(100.0, (100.0 / ((1.0 + c) * (1.0 - epsEff))));
+
+    document.getElementById('out-wrand').textContent = wRand.toFixed(3);
+    document.getElementById('out-c').textContent     = (c * 100).toFixed(1) + '%';
+    document.getElementById('out-w').textContent     = We + ' / ' + wLoc;
+    document.getElementById('out-deg').textContent   = dGF + ' / ' + dXOR + ' / ' + Math.round(fXOR * 100) + '%';
+    document.getElementById('out-loc').textContent   = (fLoc * 100).toFixed(1) + '% / ' + kTail + ' 包';
+    document.getElementById('out-sh').textContent    = shCeil.toFixed(1) + '% / ' + tDeb.toFixed(1) + 'ms';
+  }
+
+  slEps.addEventListener('input', update);
+  slRtt.addEventListener('input', update);
+  slQd.addEventListener('input', update);
+  update();
+})();
+</script>
+</body>
+</html>

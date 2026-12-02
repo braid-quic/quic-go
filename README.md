@@ -1,87 +1,147 @@
-<div align="center" style="margin-bottom: 15px;">
-  <img src="./assets/quic-go-logo.png" width="700" height="auto">
-</div>
+# Braid-QUIC (Hysteria 2 / `apernet/quic-go` Edition)
 
-# A QUIC implementation in pure Go
+**中文** | [English](README_EN.md)
 
+**Braid-QUIC** 是一个基于 [`apernet/quic-go`](UPSTREAM_README.md)（`v0.65.0-mod-rename`，Hysteria 2 定制分支）的开源分支，在完整保留 Hysteria 2 全部反审查与扩展能力（`ChromeParrot` / uTLS、`OmitMaxDatagramFrameSize`、`StreamDispatcher`、外部拥塞控制接口、`DisablePathManager` 等）的基础上，将**滑动窗口前向纠错（FEC）**、**QUIC 丢包重传**与 **BBRv2 拥塞控制**原生集成在 QUIC 加密传输层内部。
 
-[![Documentation](https://img.shields.io/badge/docs-quic--go.net-red?style=flat)](https://quic-go.net/docs/)
-[![PkgGoDev](https://pkg.go.dev/badge/github.com/apernet/quic-go)](https://pkg.go.dev/github.com/apernet/quic-go)
-[![Code Coverage](https://img.shields.io/codecov/c/github/quic-go/quic-go/master.svg?style=flat-square)](https://codecov.io/gh/quic-go/quic-go/)
-[![Fuzzing Status](https://oss-fuzz-build-logs.storage.googleapis.com/badges/quic-go.svg)](https://introspector.oss-fuzz.com/project-profile?project=quic-go)
+所有 FEC 源包序号、修复载荷与恢复通知都严格放在 QUIC 1-RTT AEAD 加密帧内。在网线上呈现标准 RFC 9000 短包头、按真实包长动态决定修复包大小（不做固定 MTU 补零填充）、用 TLS 1.3 密钥派生编码系数，并统一经由 QUIC 原生 Pacer 平滑发包。
 
-quic-go is an implementation of the QUIC protocol ([RFC 9000](https://datatracker.ietf.org/doc/html/rfc9000), [RFC 9001](https://datatracker.ietf.org/doc/html/rfc9001), [RFC 9002](https://datatracker.ietf.org/doc/html/rfc9002)) in Go.
+---
 
-Other QUIC specifications:
+## 技术白皮书与交互式说明网页
 
-* Unreliable Datagram Extension ([RFC 9221](https://datatracker.ietf.org/doc/html/rfc9221))
-* Datagram Packetization Layer Path MTU Discovery (DPLPMTUD, [RFC 8899](https://datatracker.ietf.org/doc/html/rfc8899))
-* QUIC Version 2 ([RFC 9369](https://datatracker.ietf.org/doc/html/rfc9369))
-* QUIC Event Logging using qlog ([draft-ietf-quic-qlog-main-schema](https://datatracker.ietf.org/doc/draft-ietf-quic-qlog-main-schema/) and [draft-ietf-quic-qlog-quic-events](https://datatracker.ietf.org/doc/draft-ietf-quic-qlog-quic-events/))
-* QUIC Stream Resets with Partial Delivery ([draft-ietf-quic-reliable-stream-reset-07](https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-07) and [draft-ietf-quic-reliable-stream-reset-09](https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09))
+完整技术白皮书已作为零外部依赖的静态网页内置在仓库中，包含 **9 个连续解析公式的逐步推导与手算示例**、**实时参数计算器**、**冗余流量全账本**、**6 种网络丢包模型说明**以及全部实测图表：
 
-quic-go also supports HTTP/3 ([RFC 9114](https://datatracker.ietf.org/doc/html/rfc9114)).
+- **中文版说明网页（默认）**：[`docs/index.html`](docs/index.html)
+- **English Whitepaper**：[`docs/en.html`](docs/en.html)
+- **本地查看**：直接在浏览器中打开 `docs/index.html`（完全离线可用，可直接打印为 PDF）。
+- **通过 GitHub Pages 公开**：在仓库 `Settings → Pages` 中将 `Source` 设为从默认分支的 `/docs` 目录部署，GitHub Pages 会自动以 `docs/index.html` 作为中文首页上线，右上角支持一键切换英文版。
 
-Other HTTP/3 specifications:
+---
 
-* QPACK: Field Compression for HTTP/3 ([RFC 9204](https://datatracker.ietf.org/doc/html/rfc9204))
-* Extensible Prioritization Scheme for HTTP ([RFC 9218](https://datatracker.ietf.org/doc/html/rfc9218))
-* HTTP Datagrams and the Capsule Protocol ([RFC 9297](https://datatracker.ietf.org/doc/html/rfc9297))
+## 核心特性
 
-Related projects:
+- **原生 1-RTT 加密扩展协议 & 零指纹握手模式**：
+  - **标准协商模式**：通过传输参数 `0xff0f`（`enable_fec`）在 TLS 1.3 握手期间自动协商，对普通 QUIC 节点完全向后兼容。
+  - **隐蔽 / Hysteria 2 零指纹模式**：当启用 `ChromeParrot` 或 `Config.OmitFECTransportParam` 时，握手期间（包括客户端 Initial ClientHello 与服务端 EncryptedExtensions）**完全不发送 `0xff0f`**；待应用层 1-RTT 控制信道（如 Hysteria 2 HTTP/3 `/auth` 的 `Hysteria-FEC: 1`）完成协商后，双方调用 `conn.ActivateFEC(redundancy)` 即可在 1-RTT 内无缝激活。
+  - 新增 3 种 1-RTT 加密扩展帧：`0xfe01`（源包序号 `FEC_SOURCE`）、`0xfe02`（8 字节紧凑头 + 动态长度载荷的修复包 `FEC_REPAIR`）、`0xfe03`（单帧最多捎带 96 个已恢复序号的通知帧 `FEC_RECOVERED`）。
+  - 同时兼容标准库 `crypto/tls` 与 uTLS（`ChromeParrot`）的 TLS 1.3 `ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)`，为每条连接派生字节级一致的独立编码密钥。
+- **全解析公式驱动的滑动窗口编解码（`internal/fec`）**：
+  - 滑动窗口内同时使用稀疏异或（`crypto/subtle.XORBytes`）与 GF(2^8) 向量编码（ARM64 NEON / AMD64 SSSE3+AVX2 查表乘加汇编 + 纯 Go 回退），并用小数累加器平滑交替发送**长窗口修复包**（保吞吐与抗突发）和**短窗口修复包**（压低交互延迟）。
+  - 所有运行参数（冗余率、窗宽、XOR/GF 采样度数、短窗占比、尾部补发个数、突发静默等待时间）全部由闭式数学公式连续求值，不写死分段档位。
+  - 解码器加固：固定 256 列溢出安全的高斯消元行（零截断）、RFC 1982 32 位序号回绕安全、恒定内存（满 MTU 1200 字节载荷下，一对编码器 + 解码器常驻堆约 `2 MB`，仅在确认激活 FEC 后分配）及按历史最大窗宽保护的内存清理。
+- **与丢包恢复、BBRv2 拥塞控制打通**：
+  - 收到 `0xfe03` 恢复通知后调用 `sentPacketHandler.MarkFECRecovered(pn)` 立即释放 `bytesInFlight`、确认对应流帧以取消虚假重传，避免触发误判拥塞。
+  - BBRv2（`internal/congestion/bbrv2_sender.go`）采用按 RTT 轮次记录的 10 轮最大带宽滤波器，并结合平滑 Logistic 排队延迟权重 `w_rand`（带 2-RTT 峰值保持）区分随机丢包和路由器有限队列拥塞，防止堵车时误加冗余。
+  - 正常上网短突发保护：流带 `STREAM FIN` 时零等待补发尾部修复包；不带 `FIN` 的长连接突发（WebSocket、RPC、60fps 视频帧）在静默 `2–10 ms`（随 RTT 自适应）后单次补发紧凑尾包，持续大文件下载期间零额外开销。
 
-* [webtransport-go](https://github.com/quic-go/webtransport-go) implements WebTransport over HTTP/3 ([draft-ietf-webtrans-http3](https://datatracker.ietf.org/doc/draft-ietf-webtrans-http3/)).
-* [masque-go](https://github.com/quic-go/masque-go) implements CONNECT-UDP ([RFC 9298](https://datatracker.ietf.org/doc/html/rfc9298)).
-* [connect-ip-go](https://github.com/quic-go/connect-ip-go) implements CONNECT-IP ([RFC 9484](https://datatracker.ietf.org/doc/html/rfc9484)).
+---
 
-Detailed documentation can be found on [quic-go.net](https://quic-go.net/docs/).
+## 快速上手
 
-## FIPS 140-3
+### 1. 标准 QUIC 握手协商模式（`0xff0f`）
 
-Starting with v0.60, quic-go supports use in FIPS 140-3 environments when built with Go 1.26 or newer, using Go standard library cryptography for the QUIC code paths relevant in FIPS mode; see [FIPS140.md](FIPS140.md) for details.
+```go
+cfg := &quic.Config{
+	EnableBBRv2:   true, // 启用 BBRv2 拥塞控制
+	EnableFEC:     true, // 握手协商 1-RTT 加密 FEC (0xff0f)
+	FECRedundancy: 0.0,  // 0 = 全自动模式（有限窗公式 + 排队延迟识别拥塞）
+	                    // >0 = 固定主动冗余率（例如 0.25）
 
-## Projects using quic-go
+	// 高带宽高延迟链路（如 250 Mbps / 200 ms RTT，BDP = 6.25 MB）建议放大收发窗口：
+	InitialStreamReceiveWindow:     32 << 20,
+	MaxStreamReceiveWindow:         64 << 20,
+	InitialConnectionReceiveWindow: 48 << 20,
+	MaxConnectionReceiveWindow:     96 << 20,
+}
+```
 
-| Project                                                   | Description                                                                                                                                                       | Stars                                                                                               |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| [AdGuardHome](https://github.com/AdguardTeam/AdGuardHome) | Free and open source, powerful network-wide ads & trackers blocking DNS server.                                                                                   | ![GitHub Repo stars](https://img.shields.io/github/stars/AdguardTeam/AdGuardHome?style=flat-square) |
-| [algernon](https://github.com/xyproto/algernon)           | Small self-contained pure-Go web server with Lua, Markdown, HTTP/2, QUIC, Redis and PostgreSQL support                                                            | ![GitHub Repo stars](https://img.shields.io/github/stars/xyproto/algernon?style=flat-square)        |
-| [caddy](https://github.com/caddyserver/caddy/)            | Fast, multi-platform web server with automatic HTTPS                                                                                                              | ![GitHub Repo stars](https://img.shields.io/github/stars/caddyserver/caddy?style=flat-square)       |
-| [cloudflared](https://github.com/cloudflare/cloudflared)  | A tunneling daemon that proxies traffic from the Cloudflare network to your origins                                                                               | ![GitHub Repo stars](https://img.shields.io/github/stars/cloudflare/cloudflared?style=flat-square)  |
-| [frp](https://github.com/fatedier/frp)                    | A fast reverse proxy to help you expose a local server behind a NAT or firewall to the internet                                                                   | ![GitHub Repo stars](https://img.shields.io/github/stars/fatedier/frp?style=flat-square)            |
-| [go-libp2p](https://github.com/libp2p/go-libp2p)          | libp2p implementation in Go, powering [Kubo](https://github.com/ipfs/kubo) (IPFS) and [Lotus](https://github.com/filecoin-project/lotus) (Filecoin), among others | ![GitHub Repo stars](https://img.shields.io/github/stars/libp2p/go-libp2p?style=flat-square)     |
-| [gost](https://github.com/go-gost/gost)                   | A simple security tunnel written in Go                                                                                                                        | ![GitHub Repo stars](https://img.shields.io/github/stars/go-gost/gost?style=flat-square)            |
-| [Hysteria](https://github.com/apernet/hysteria)           | A powerful, lightning fast and censorship resistant proxy                                                                                                         | ![GitHub Repo stars](https://img.shields.io/github/stars/apernet/hysteria?style=flat-square)        |
-| [Mercure](https://github.com/dunglas/mercure)             | An open, easy, fast, reliable and battery-efficient solution for real-time communications                                                                         | ![GitHub Repo stars](https://img.shields.io/github/stars/dunglas/mercure?style=flat-square)         |
-| [nodepass](https://github.com/NodePassProject/nodepass) | A secure, efficient TCP/UDP tunneling solution that delivers fast, reliable access across network restrictions using pre-established TCP/QUIC/WebSocket or HTTP/2 connections. | ![GitHub Repo stars](https://img.shields.io/github/stars/NodePassProject/nodepass?style=flat-square)  |
-| [OONI Probe](https://github.com/ooni/probe-cli)           | Next generation OONI Probe. Library and CLI tool.                                                                                                                 | ![GitHub Repo stars](https://img.shields.io/github/stars/ooni/probe-cli?style=flat-square)          |
-| [reverst](https://github.com/flipt-io/reverst)            | Reverse Tunnels in Go over HTTP/3 and QUIC                                                                                                                        | ![GitHub Repo stars](https://img.shields.io/github/stars/flipt-io/reverst?style=flat-square) |
-| [RoadRunner](https://github.com/roadrunner-server/roadrunner) | High-performance PHP application server, process manager written in Go and powered with plugins | ![GitHub Repo stars](https://img.shields.io/github/stars/roadrunner-server/roadrunner?style=flat-square) |
-| [syncthing](https://github.com/syncthing/syncthing/)      | Open Source Continuous File Synchronization                                                                                                                       | ![GitHub Repo stars](https://img.shields.io/github/stars/syncthing/syncthing?style=flat-square)     |
-| [traefik](https://github.com/traefik/traefik)             | The Cloud Native Application Proxy                                                                                                                                | ![GitHub Repo stars](https://img.shields.io/github/stars/traefik/traefik?style=flat-square)         |
-| [v2ray-core](https://github.com/v2fly/v2ray-core)         | A platform for building proxies to bypass network restrictions                                                                                                    | ![GitHub Repo stars](https://img.shields.io/github/stars/v2fly/v2ray-core?style=flat-square)        |
-| [YoMo](https://github.com/yomorun/yomo)                   | Streaming Serverless Framework for Geo-distributed System                                                                                                         | ![GitHub Repo stars](https://img.shields.io/github/stars/yomorun/yomo?style=flat-square)            |
+### 2. 零指纹 / `ChromeParrot` + 握手后 1-RTT 激活模式（Hysteria 2）
 
-If you'd like to see your project added to this list, please send us a PR.
+```go
+// 客户端（ChromeParrot 默认省略 0xff0f）
+cliCfg := &quic.Config{
+	ChromeParrot:          true,
+	EnableFEC:             true,
+	OmitFECTransportParam: true,
+	FECRedundancy:         0.0,
+	EnableBBRv2:           true,
+}
 
-## Release Policy
+// 服务端（不向主动探测者暴露 0xff0f）
+srvCfg := &quic.Config{
+	EnableFEC:             true,
+	OmitFECTransportParam: true,
+	FECRedundancy:         0.0,
+	EnableBBRv2:           true,
+}
 
-quic-go always aims to support the latest two Go releases.
+// 在应用层 1-RTT 鉴权协商确认双方均启用 FEC 后调用：
+if err := conn.ActivateFEC(0); err != nil {
+	// 处理激活错误
+}
+```
 
-## Contributing
+也可以在未开启 FEC 时单独切换到内置 BBRv2：
+```go
+conn.UseBBRv2(false)
+```
 
-We are always happy to welcome new contributors! We have a number of self-contained issues that are suitable for first-time contributors, they are tagged with [help wanted](https://github.com/apernet/quic-go/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). If you have any questions, please feel free to reach out by opening an issue or leaving a comment.
+可通过 `conn.ConnectionStats()` 实时查看运行统计：
+- `FECRepairsSent`（已发修复包数）
+- `FECRepairsReceived`（已收修复包数）
+- `FECRecoveredPackets`（FEC 恢复的丢失源包数）
+- `FECRetransmissionsSaved`（成功拦截的虚假重传数）
 
-## Supported by
+---
 
-We are very grateful to the following organizations for supporting quic-go with free access to their tools:
+## 核心实测数据（`250 Mbps / 200 ms RTT`）
 
-* [Codecov](https://app.codecov.io/gh/quic-go/quic-go): code coverage
-* [CodeRabbit](https://www.coderabbit.ai/): AI code review
-* [CodSpeed](https://app.codspeed.io/quic-go/quic-go): continuous benchmarking
-* [Macroscope](https://macroscope.com/): AI code review
-* [OSS-Fuzz](https://github.com/google/oss-fuzz/tree/master/projects/quic-go): continuous fuzzing
+| 测试场景 | 无 FEC 对照（仅 BBRv2） | **Braid-QUIC** | 备注 |
+| :--- | :---: | :---: | :--- |
+| **6 秒持续大流（0% / 1% / 10% / 20% / 40% / 60% 随机丢包）** | 20% 丢包仅 3.5 Mbps | **97.8% / 88.3% / 87.2% / 85.0% / 80.5% / 91.0% 香农极限** | 单档传输 58–175 MB；总发包倍率 1.13×–2.58× |
+| **50 ms 有限尾丢弃路由器队列（0% 随机丢包）** | 141.3 Mbps（56.5%） | **238–244 Mbps（95%–98% 带宽利用率）** | 总发包倍率 **1.00×–1.08×**，不因堵车乱加冗余 |
+| **1,000 条交互消息 P99 延迟（1% / 10% / 20% / 40% 丢包）** | 312 / 970 / 1,540 / 4,345 ms | **180 / 176 / 173 / 344 ms** | 单程物理延迟 100 ms；96.5%–100.0% 免重传 |
+| **60fps 4 KB 实时视频帧 P99（20% / 40% / 视频重突发）** | 1,332 / 4,497 / 673 ms | **110.1 / 117.5 / 109.9 ms** | 99.7%–100.0% 免重传 |
+| **模拟 3 阶段强依赖网页瀑布流 P99（QUIC 多流，20% 丢包，100 次）** | 1,903.1 ms | **926.8 ms** | 3-RTT 下限 600 ms（均值 657.9 ms，P99 提速 2.05×） |
+| **100 万包连续耐力压测（15% 与 40% 丢包）** | - | **100.000% & 100.000% 恢复** | 0 字节损坏；1200 字节载荷下一对编解码器常驻堆 **约 2 MB** |
 
-## License
+---
 
-The code is licensed under the MIT license. The logo and brand assets are excluded from the MIT license. See [assets/LICENSE.md](https://github.com/apernet/quic-go/tree/master/assets/LICENSE.md) for the full usage policy and details.
+## 运行测试套件
+
+```bash
+# 1. 核心编解码、线缆帧、qlog、握手导出、BBRv2 与丢包恢复单元测试及压力测试（含竞态检测）
+go test -race -count=1 ./internal/fec/... ./internal/wire/... ./internal/congestion/... ./internal/ackhandler/... ./internal/handshake/... ./qlog/...
+
+# 2. 端到端加密 QUIC、动态包长、Datagram 预算、ChromeParrot+ActivateFEC 与流加速验证
+go test -v -race -count=1 -run "TestFEC|TestPackFEC|TestConfig" .
+
+# 3. ChromeParrot 与 Datagram 集成测试
+go test -count=1 ./integrationtests/self -run "TestChromeParrot|TestDatagram"
+
+# 4. GF(2^8) SIMD vs purego 基准测试
+go test -bench=BenchmarkGF256 -benchmem ./internal/fec/...
+go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
+```
+
+---
+
+## 代码目录索引
+
+- `docs/index.html` / `docs/en.html` — 中英双语交互式技术白皮书网页（支持 GitHub Pages）
+- `internal/fec/gf256.go`, `gf256_arm64.s`, `gf256_amd64.s` — GF(2^8) 查表与 NEON / SSSE3+AVX2 向量乘加、XOR 核心
+- `internal/fec/engine.go` — Braid-QUIC 滑动窗口编解码器与全部解析公式
+- `internal/fec/braid_codec_stress_test.go`, `braid_codec_variants_test.go` — 编解码极限耐力、随机丢包模型与多核算力压测
+- `internal/handshake/tls_conn_utls.go`, `crypto_setup.go` — `crypto/tls` 与 uTLS（`ChromeParrot`）统一的 `ExportKeyingMaterial`
+- `internal/wire/fec_frame.go`, `frame_type.go`, `frame_parser.go`, `transport_parameters.go` — 1-RTT 加密 FEC 帧、原子解析开关与 `0xff0f` 协商
+- `internal/congestion/bbrv2_sender.go` — 适配 FEC 的 BBRv2 拥塞控制
+- `internal/ackhandler/sent_packet_handler.go`, `wire_loss.go`, `sent_packet_history.go` — `MarkFECRecovered`、64 包滑窗 EWMA 物理丢包率与时间阈值恢复
+- `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC 连接集成、`ActivateFEC`、`UseBBRv2` 与统计指标
+- `fec_chrome_parrot_test.go`, `fec_e2e_test.go`, `fec_packer_test.go`, `fec_controller_test.go` — 端到端与 `ChromeParrot` 集成测试
+
+---
+
+## 上游项目与开源协议
+
+本仓库基于 [`apernet/quic-go`](https://github.com/HyNetworks/quic-go)（原上游 README 保留在 [UPSTREAM_README.md](UPSTREAM_README.md)）及 [`quic-go`](https://github.com/quic-go/quic-go) 构建，遵循 [LICENSE](LICENSE) 中的 MIT 协议。

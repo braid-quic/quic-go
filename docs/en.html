@@ -1,0 +1,1304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Braid-QUIC Technical Whitepaper — Native Encrypted QUIC Forward Error Correction &amp; Congestion Control</title>
+  <style>
+    :root {
+      --bg: #0c111d;
+      --surface: #131b2e;
+      --surface-2: #19243c;
+      --border: #283754;
+      --text: #e8eef8;
+      --muted: #98a9c4;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --code-bg: #0e1626;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --surface-2: #f1f5f9;
+        --border: #d8e1ee;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --accent-2: #4f46e5;
+        --green: #059669;
+        --amber: #d97706;
+        --rose: #e11d48;
+        --code-bg: #f1f5f9;
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.75;
+      font-size: 15.5px;
+    }
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 36px 24px 88px;
+    }
+    header.hero {
+      background: linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 34px 36px;
+      margin-bottom: 30px;
+    }
+    .hero-top {
+      display: flex;
+      justify-content: flex-end;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .lang-switch {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--surface);
+      font-size: 12.5px;
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+    .lang-switch span, .lang-switch a {
+      padding: 4px 12px;
+      text-decoration: none;
+      color: var(--muted);
+    }
+    .lang-switch .active {
+      background: var(--accent);
+      color: #0b101b;
+    }
+    .lang-switch a:hover { color: var(--text); }
+    h1 { margin: 0 0 12px; font-size: 29px; line-height: 1.28; letter-spacing: -0.02em; }
+    h2 {
+      margin: 48px 0 18px;
+      font-size: 21.5px;
+      padding-bottom: 9px;
+      border-bottom: 2px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    h2 .sec-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+      font-size: 14px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    h3 { margin: 28px 0 10px; font-size: 17px; color: var(--accent); }
+    h4 { margin: 18px 0 8px; font-size: 15px; color: var(--text); }
+    p { margin: 10px 0 14px; }
+    ul, ol { margin: 8px 0 14px; padding-left: 22px; }
+    li { margin: 6px 0; }
+    .subtitle { color: var(--muted); font-size: 15.5px; max-width: 940px; }
+    nav.toc {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 22px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+    nav.toc a {
+      text-decoration: none;
+      color: var(--accent);
+      font-size: 13px;
+      padding: 5px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      transition: all 0.15s ease;
+    }
+    nav.toc a:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin: 22px 0 8px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .kpi .label { font-size: 12px; color: var(--muted); }
+    .kpi .value { font-size: 24px; font-weight: 700; margin: 4px 0; font-variant-numeric: tabular-nums; }
+    .kpi .value.cyan { color: var(--accent); }
+    .kpi .value.green { color: var(--green); }
+    .kpi .value.purple { color: var(--accent-2); }
+    .kpi .value.amber { color: var(--amber); }
+    .kpi .desc { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 24px;
+      margin: 16px 0;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 16px;
+      margin: 16px 0;
+    }
+    .formula-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 12px;
+      padding: 18px 22px;
+      margin: 18px 0;
+    }
+    .formula-card .f-title {
+      font-weight: 700;
+      font-size: 16px;
+      color: var(--text);
+      margin-bottom: 8px;
+    }
+    .math-display {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      margin: 10px 0 12px;
+      font-family: ui-serif, Georgia, Cambria, "Times New Roman", serif;
+      font-size: 17px;
+      overflow-x: auto;
+      line-height: 1.9;
+    }
+    .math-display .step {
+      display: block;
+      margin: 4px 0;
+    }
+    .frac {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      vertical-align: middle;
+      margin: 0 3px;
+      font-size: 0.92em;
+      line-height: 1.15;
+    }
+    .frac .top { border-bottom: 1px solid currentColor; padding: 0 5px 2px; text-align: center; }
+    .frac .bot { padding: 2px 5px 0; text-align: center; }
+    .example-box {
+      background: var(--surface-2);
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin-top: 10px;
+      font-size: 14px;
+      border: 1px dashed var(--border);
+    }
+    .example-box strong { color: var(--green); }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.87em;
+      background: var(--code-bg);
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+    pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+      margin: 14px 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+    th {
+      background: var(--surface-2);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 12.5px;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(56, 189, 248, 0.05); }
+    td.wrap { white-space: normal; line-height: 1.6; }
+    .num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; text-align: right; }
+    th.num { text-align: right; }
+    .hi-green { color: var(--green); font-weight: 700; }
+    .hi-cyan { color: var(--accent); font-weight: 700; }
+    .hi-amber { color: var(--amber); font-weight: 600; }
+    .hi-rose { color: var(--rose); font-weight: 600; }
+    .callout {
+      border-radius: 10px;
+      padding: 16px 20px;
+      margin: 16px 0;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .callout.warn { border-left: 4px solid var(--amber); }
+    .callout.good { border-left: 4px solid var(--green); }
+    .callout.info { border-left: 4px solid var(--accent); }
+    .svg-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin: 18px 0;
+      overflow-x: auto;
+      text-align: center;
+    }
+    .bug-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin: 12px 0;
+    }
+    .bug-card h4 { margin: 0 0 8px; color: var(--amber); }
+    .calc-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin: 10px 0 0;
+    }
+    .slider-row { margin: 12px 0; }
+    .slider-row label { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 4px; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    .calc-out {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 14px;
+    }
+    .calc-out .k { font-size: 12px; color: var(--muted); }
+    .calc-out .v { font-size: 19px; font-weight: 700; color: var(--accent); font-family: ui-monospace, monospace; }
+    footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    @media print {
+      body { background: #fff; color: #0f172a; font-size: 12px; }
+      header.hero, .card, .formula-card, .bug-card, .kpi, .svg-box, .table-wrap { break-inside: avoid; }
+      nav.toc, #sec-calc, .lang-switch { display: none; }
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+
+  <!-- HERO -->
+  <header class="hero">
+    <div class="hero-top">
+      <div class="lang-switch" aria-label="Language switcher">
+        <a href="index.html">中文</a>
+        <span class="active">English</span>
+      </div>
+    </div>
+    <h1>Braid-QUIC: High-Throughput, Low-Latency Forward Error Correction Built Directly Inside QUIC's Encrypted Layer</h1>
+    <p class="subtitle">
+      <strong>Braid-QUIC</strong> (named for braiding source packets together with both long-window and short-window repair packets inside a single encrypted QUIC stream) is a transport extension for high-loss, high-latency networks such as transoceanic links, lossy Wi-Fi/cellular connections, and satellite links. Built directly inside <code>quic-go</code>, it integrates <strong>sliding-window Forward Error Correction (FEC)</strong>, <strong>RFC 9002 loss recovery</strong>, and <strong>BBRv2 congestion control</strong>. All FEC headers and repair payloads live strictly inside 1-RTT AEAD ciphertext—looking identical to standard QUIC traffic on the wire—and every operational parameter is calculated from closed-form mathematical formulas rather than hardcoded buckets.
+    </p>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="label">6s Sustained Bulk (250M / 200ms)</div>
+        <div class="value cyan">80.5% - 97.8%</div>
+        <div class="desc">All 6 loss points (0%-60%) exceed 80.5% of the Shannon limit (91.0% at 60% loss)</div>
+      </div>
+      <div class="kpi">
+        <div class="label">50ms Router FIFO Queue (0% Random Loss)</div>
+        <div class="value green">238 - 244 Mbps</div>
+        <div class="desc">95%-98% link utilization; wire ratio stays <code>1.00×-1.08×</code> with no congestion blowup</div>
+      </div>
+      <div class="kpi">
+        <div class="label">1,000-Message Stream P99 (1%-20% / Burst)</div>
+        <div class="value purple">172 - 180 ms</div>
+        <div class="desc">100 ms physical 1-way floor, 100% zero-retx; 60fps video @ 40% loss hits <code>117.5 ms</code> P99</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Wire Stealth &amp; Endurance</div>
+        <div class="value amber">0 B Plaintext / 100%</div>
+        <div class="desc">Dynamic repair length; 2,000,000-packet stress test with 0 drops and about <code>2 MB</code> live heap per codec pair</div>
+      </div>
+    </div>
+
+    <nav class="toc">
+      <a href="#sec1">1. What Problem Are We Solving?</a>
+      <a href="#sec2">2. Hiding Inside Encrypted QUIC</a>
+      <a href="#sec3">3. How Encoding &amp; Decoding Work</a>
+      <a href="#sec4">4. All 9 Formulas Derived &amp; Worked Out</a>
+      <a href="#sec-calc">4.10 Interactive Formula Calculator</a>
+      <a href="#sec5">5. Coordinating FEC, BBRv2 &amp; Retransmission</a>
+      <a href="#sec6">6. Extra Traffic &amp; Overhead Accounting</a>
+      <a href="#sec7">7. Channel Models &amp; Full Benchmarks</a>
+      <a href="#sec8">8. 8 Real Bugs Caught Under Stress</a>
+      <a href="#sec9">9. Code Map, Usage &amp; Known Limits</a>
+    </nav>
+  </header>
+
+  <!-- SECTION 1 -->
+  <section id="sec1">
+    <h2><span class="sec-num">1</span>What Problem Are We Solving?</h2>
+    <p>
+      Picture a transoceanic link with <strong>250 Mbps</strong> of capacity and a <strong>200 ms</strong> round-trip time (RTT)—meaning one-way propagation at the speed of light takes 100 ms. To appreciate the scale of such a pipe, calculate its Bandwidth-Delay Product (BDP):
+    </p>
+    <div class="example-box">
+      <strong>How much data is in flight at any instant (BDP)?</strong><br/>
+      250 Mbps = 31.25 MB/s. Multiplied by 0.2 seconds of RTT, there are <strong>6.25 MB</strong> of packets continuously in flight on the wire—roughly <strong>4,464 packets</strong> at 1,400 bytes per packet.
+    </div>
+    <p>
+      Once this link experiences <strong>10%–60% packet loss</strong> (wireless interference, congested international peering, or satellite fading), existing approaches run into four concrete failure modes:
+    </p>
+
+    <div class="card">
+      <h3>Failure Mode 1: Pure Retransmission (ARQ) Collapses Throughput and Spikes Tail Latency</h3>
+      <p>
+        Standard QUIC recovers lost packets via Automatic Repeat Request (ARQ: detect loss, wait for peer notification, resend) paired by default with NewReno congestion control. Every lost packet adds at least one full RTT (200 ms) of head-of-line blocking to its stream, and NewReno halves the congestion window on every loss event. In our live measurements at 250 Mbps / 200 ms RTT and 20% random loss, QUIC without FEC drops to <strong>3.5 Mbps</strong> (under 2% of the 200 Mbps theoretical ceiling), while interactive P99 latency (the time within which 99% of messages arrive) explodes to <strong>1,540–5,388 ms</strong>.
+      </p>
+
+      <h3>Failure Mode 2: External UDP FEC Proxies Leave Obvious Wire Fingerprints</h3>
+      <p>
+        Wrapping QUIC inside an external UDP FEC tunnel exposes three obvious traffic signatures:
+      </p>
+      <ul>
+        <li><strong>Plaintext headers</strong>: magic numbers, sequence IDs, window lengths, and flags sit right behind the UDP header in cleartext.</li>
+        <li><strong>Fixed-MTU padding</strong>: many FEC proxies zero-pad small 100-byte packets out to the Maximum Transmission Unit (MTU, ~1,380 bytes) before computing XOR parity, flooding the wire with uniform full-sized packets.</li>
+        <li><strong>Unnatural burst timing</strong>: dumping repair packets back-to-back right behind every N source packets distorts packet inter-arrival times compared to normal web traffic.</li>
+      </ul>
+
+      <h3>Failure Mode 3: Uncoupled FEC Causes Massive Spurious Retransmissions</h3>
+      <p>
+        Even if an outer FEC layer recovers lost packets, standard QUIC loss detection (RFC 9002) declares a packet lost as soon as <strong>3 later packets</strong> are acknowledged. At 250 Mbps, 3 packets take just <strong>0.15 milliseconds</strong> to send—whereas recovering a packet and returning a notification takes a full <strong>200 milliseconds</strong>! The sender ends up retransmitting packets that the receiver already recovered, wasting huge amounts of bandwidth.
+      </p>
+
+      <h3>Failure Mode 4: Blind Auto-FEC Triggers Congestion Avalanches on Finite Router Queues</h3>
+      <p>
+        Packet loss comes in two fundamentally different forms: <strong>random link erasures</strong> (e.g. wireless noise when the router queue is empty—adding repair packets fixes it) and <strong>router buffer overflow</strong> (a bottleneck router with a finite 50 ms queue drops arriving packets because the queue is full). If adaptive FEC mistakes buffer overflow for random loss, it cranks up redundancy and jams the router even harder. Before fixing this, we observed total sent bytes inflate to <strong>2.59×</strong> the useful payload on a 0%-random-loss 50 ms queue.
+      </p>
+    </div>
+
+    <p>
+      <strong>Braid-QUIC's solution is straightforward</strong>: move FEC directly inside <code>quic-go</code> so the codec, RFC 9002 loss detector, and BBRv2 congestion controller share one encryption layer, one packet pacer (which spaces packets evenly over time rather than dumping bursts), and one consistent view of RTT and loss.
+    </p>
+
+    <!-- SVG Architecture -->
+    <div class="svg-box">
+      <div style="font-size:13.5px;font-weight:700;margin-bottom:10px;">Figure 1: End-to-End Architecture of Braid-QUIC (Sender &amp; Receiver)</div>
+      <svg viewBox="0 0 1020 390" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+          </marker>
+          <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+          </marker>
+          <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+          </marker>
+        </defs>
+        <rect x="14" y="14" width="446" height="360" rx="12" fill="#182236" stroke="#2d4063" stroke-width="1.5"/>
+        <text x="32" y="39" fill="#38bdf8" font-size="13" font-weight="700">SENDER (All Metadata Encrypted Inside 1-RTT QUIC)</text>
+
+        <rect x="30" y="56" width="192" height="66" rx="8" fill="#121929" stroke="#38bdf8" stroke-width="1.2"/>
+        <text x="126" y="79" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">1. QUIC PacketPacker</text>
+        <text x="126" y="97" text-anchor="middle" fill="#98a9c4" font-size="11">Prepend 0xfe01 FECSeq</text>
+        <text x="126" y="112" text-anchor="middle" fill="#98a9c4" font-size="11">Pass plaintext to encoder</text>
+
+        <rect x="246" y="56" width="198" height="66" rx="8" fill="#121929" stroke="#818cf8" stroke-width="1.2"/>
+        <text x="345" y="79" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">2. Braid Encoder</text>
+        <text x="345" y="97" text-anchor="middle" fill="#98a9c4" font-size="11">Long+Short Win XOR/GF(2^8)</text>
+        <text x="345" y="112" text-anchor="middle" fill="#98a9c4" font-size="11">Dynamic len + burst-tail flush</text>
+
+        <rect x="30" y="152" width="192" height="84" rx="8" fill="#121929" stroke="#34d399" stroke-width="1.2"/>
+        <text x="126" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">3. Loss Recovery</text>
+        <text x="126" y="193" text-anchor="middle" fill="#98a9c4" font-size="10.5">0xfe03 cancels retx</text>
+        <text x="126" y="208" text-anchor="middle" fill="#98a9c4" font-size="10.5">Time threshold 1.375x RTT</text>
+        <text x="126" y="223" text-anchor="middle" fill="#98a9c4" font-size="10.5">64-pkt EWMA WireLossRate</text>
+
+        <rect x="246" y="152" width="198" height="84" rx="8" fill="#121929" stroke="#fbbf24" stroke-width="1.2"/>
+        <text x="345" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">4. BBRv2 + Native Pacer</text>
+        <text x="345" y="193" text-anchor="middle" fill="#98a9c4" font-size="10.5">10-round max BW filter</text>
+        <text x="345" y="208" text-anchor="middle" fill="#98a9c4" font-size="10.5">Queue-delay congestion check</text>
+        <text x="345" y="223" text-anchor="middle" fill="#98a9c4" font-size="10.5">Smoothly paces all repairs</text>
+
+        <rect x="30" y="264" width="414" height="92" rx="8" fill="#0f172a" stroke="#38bdf8" stroke-dasharray="5 3" stroke-width="1.2"/>
+        <text x="237" y="287" text-anchor="middle" fill="#38bdf8" font-size="12" font-weight="700">5. Closed-Form Formula Controller (Zero Hardcoded Buckets)</text>
+        <text x="237" y="308" text-anchor="middle" fill="#e8eef8" font-size="11">From live loss rate, minRTT, and 2-RTT peak queue delay, computes:</text>
+        <text x="237" y="327" text-anchor="middle" fill="#98a9c4" font-size="11">Redundancy c · Window W · GF/XOR degrees · Short-win share · Tail count · w_rand</text>
+        <text x="237" y="345" text-anchor="middle" fill="#34d399" font-size="10.5">Per-connection TLS 1.3 exported secret derives all coding coefficients</text>
+
+        <rect x="480" y="96" width="106" height="190" rx="10" fill="#0d1524" stroke="#475569" stroke-width="1.4"/>
+        <text x="533" y="126" text-anchor="middle" fill="#e8eef8" font-size="12" font-weight="700">UDP Wire</text>
+        <text x="533" y="146" text-anchor="middle" fill="#38bdf8" font-size="11">Standard 1-RTT</text>
+        <text x="533" y="176" text-anchor="middle" fill="#98a9c4" font-size="10.5">0%-70% Loss</text>
+        <text x="533" y="193" text-anchor="middle" fill="#98a9c4" font-size="10.5">200-600ms RTT</text>
+        <text x="533" y="210" text-anchor="middle" fill="#98a9c4" font-size="10.5">Burst / FIFO</text>
+        <text x="533" y="242" text-anchor="middle" fill="#34d399" font-size="10.5">0 B Plaintext</text>
+        <text x="533" y="259" text-anchor="middle" fill="#34d399" font-size="10.5">Dynamic Length</text>
+
+        <rect x="606" y="14" width="400" height="360" rx="12" fill="#182236" stroke="#2d4063" stroke-width="1.5"/>
+        <text x="624" y="39" fill="#34d399" font-size="13" font-weight="700">RECEIVER (Decrypt -&gt; Online Solve -&gt; Notify Sender)</text>
+
+        <rect x="624" y="56" width="364" height="66" rx="8" fill="#121929" stroke="#38bdf8" stroke-width="1.2"/>
+        <text x="806" y="79" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">1. QUIC AEAD Decrypt &amp; Frame Parser</text>
+        <text x="806" y="97" text-anchor="middle" fill="#98a9c4" font-size="11">Source (0xfe01) delivered immediately (0 wait)</text>
+        <text x="806" y="112" text-anchor="middle" fill="#98a9c4" font-size="11">Repair (0xfe02) fed into decoder</text>
+
+        <rect x="624" y="152" width="364" height="92" rx="8" fill="#121929" stroke="#818cf8" stroke-width="1.2"/>
+        <text x="806" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">2. Braid Decoder (Constant Memory)</text>
+        <text x="806" y="194" text-anchor="middle" fill="#98a9c4" font-size="10.5">8192-slot ring + 512 pivots (256-col cap, overflow-safe)</text>
+        <text x="806" y="210" text-anchor="middle" fill="#98a9c4" font-size="10.5">RFC 1982 wrap-safe 32-bit seq + maxWinLen eviction</text>
+        <text x="806" y="228" text-anchor="middle" fill="#34d399" font-size="10.5">Recovered frames injected directly into handleFrames()</text>
+
+        <rect x="624" y="272" width="364" height="84" rx="8" fill="#121929" stroke="#34d399" stroke-width="1.2"/>
+        <text x="806" y="295" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">3. Encrypted Recovery Feedback (0xfe03)</text>
+        <text x="806" y="314" text-anchor="middle" fill="#98a9c4" font-size="10.5">Queues recovered seqs (up to 96 per frame)</text>
+        <text x="806" y="332" text-anchor="middle" fill="#34d399" font-size="10.5">Piggybacked onto next outgoing 1-RTT ACK</text>
+
+        <line x1="222" y1="89" x2="244" y2="89" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr-b)"/>
+        <line x1="222" y1="194" x2="244" y2="194" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#arr-a)"/>
+        <line x1="460" y1="138" x2="478" y2="138" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-b)"/>
+        <line x1="586" y1="138" x2="604" y2="138" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr-b)"/>
+        <line x1="604" y1="248" x2="586" y2="248" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+        <line x1="478" y1="248" x2="460" y2="248" stroke="#34d399" stroke-width="2" marker-end="url(#arr-g)"/>
+        <line x1="806" y1="122" x2="806" y2="150" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr-b)"/>
+        <line x1="806" y1="244" x2="806" y2="270" stroke="#34d399" stroke-width="1.6" marker-end="url(#arr-g)"/>
+      </svg>
+    </div>
+  </section>
+
+  <!-- SECTION 2 -->
+  <section id="sec2">
+    <h2><span class="sec-num">2</span>How Braid-QUIC Hides Inside Encrypted QUIC Packets</h2>
+    <p>
+      Once a QUIC handshake completes, only the short header (Connection ID and header-protected packet number) is visible on the wire; all frames inside are encrypted with AES-GCM or ChaCha20-Poly1305. Braid-QUIC defines one transport parameter and three encrypted 1-RTT extension frames:
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Element</th>
+            <th>ID</th>
+            <th>Wire Format (Strictly Inside 1-RTT Ciphertext)</th>
+            <th>Role</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Transport Parameter</strong></td>
+            <td class="num"><code>0xff0f</code></td>
+            <td><code>enable_fec</code> (zero-length boolean in TLS handshake)</td>
+            <td class="wrap">Negotiates support during handshake. Standard QUIC peers silently ignore unknown parameters, ensuring seamless fallback.</td>
+          </tr>
+          <tr>
+            <td><strong>Source Marker</strong><br/><code>FEC_SOURCE</code></td>
+            <td class="num"><code>0xfe01</code></td>
+            <td><code>[varint 0xfe01][varint FECSeq]</code></td>
+            <td class="wrap">Placed at the start of each 1-RTT data packet (3–5 bytes), assigning a contiguous 32-bit FEC sequence number independent of QUIC PacketNumbers.</td>
+          </tr>
+          <tr>
+            <td><strong>Repair Frame</strong><br/><code>FEC_REPAIR</code></td>
+            <td class="num"><code>0xfe02</code></td>
+            <td><code>[0xfe02][WinR:4B][WinLen:1B][FlagsDeg:1B][Seed16:2B][Len][Data]</code></td>
+            <td class="wrap">Compact <strong>8-byte metadata</strong>: right window edge <code>WinR</code>, window length <code>WinLen</code> (1–255), <code>FlagsDeg</code> (bit 7 = XOR vs GF(2<sup>8</sup>), bits 0..6 = degree), and 16-bit <code>Seed16</code>, followed by a dynamic-length payload.</td>
+          </tr>
+          <tr>
+            <td><strong>Recovery Feedback</strong><br/><code>FEC_RECOVERED</code></td>
+            <td class="num"><code>0xfe03</code></td>
+            <td><code>[0xfe03][Count][Seq_0 ... Seq_{n-1}]</code></td>
+            <td class="wrap">Carries up to 96 recovered source sequence numbers piggybacked on outgoing 1-RTT ACK packets to cancel spurious retransmissions.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>Dynamic Repair Length (No Fixed-MTU Padding)</h3>
+        <p>
+          Each source packet is stored in the encoder ring as <code>[2-byte exact length][plaintext frames]</code>. When generating a repair symbol referencing <code>k</code> source packets, the encoder allocates only <code>maxLen</code>—the largest length among those <code>k</code> packets—and XORs/accumulates each packet over its own length.
+        </p>
+        <p>
+          <strong>Verified measurement</strong>: When an application sends 100-byte payloads, the complete encrypted 1-RTT repair packet on the wire is only <strong>146 bytes</strong> (not 1,380 bytes), saving bandwidth and avoiding fixed-size fingerprints.
+        </p>
+      </div>
+      <div class="card">
+        <h3>TLS 1.3 Key-Derived Coefficients &amp; Native Pacing</h3>
+        <p>
+          Upon handshake completion, both endpoints call RFC 8446 <code>ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)</code> to derive a 32-byte connection-unique <code>secret</code>. Every repair symbol's sampling seed is computed deterministically via <code>SplitMix64(secret ^ (WinR &lt;&lt; 16) ^ Seed16)</code>.
+        </p>
+        <p>
+          This keeps repair metadata at just 8 bytes while making the coding graph unique per connection and unpredictable to external observers. All repair packets flow through QUIC's native pacer rather than bursting immediately behind source packets.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3 -->
+  <section id="sec3">
+    <h2><span class="sec-num">3</span>How Encoding, Decoding, and Burst Protection Work</h2>
+
+    <h3>3.1 Sliding-Window Hybrid XOR + GF(2<sup>8</sup>) Encoding</h3>
+    <p>
+      Whenever a 1-RTT packet carrying application frames is packed, its exact plaintext body (everything following <code>0xfe01</code>) is stored in a 4,096-slot ring buffer. An accumulator adds the current redundancy ratio <code>c</code>; each time it crosses <code>1.0</code>, the encoder builds a repair symbol:
+    </p>
+    <ol>
+      <li><strong>Always include the 4 newest packets</strong>: Inside <code>[WinR - WinLen + 1, WinR]</code>, the 4 most recent packets (<code>WinR .. WinR-3</code>) are unconditionally included before randomly sampling the remaining slots. This guarantees every newly sent packet is immediately covered by upcoming repairs—preventing isolated packets from being skipped by chance.</li>
+      <li><strong>Mix sparse XOR and GF(2<sup>8</sup>)</strong>: Pure 64-bit unrolled XOR peels isolated drops at multi-Gbps speed, while GF(2<sup>8</sup>) multiply-accumulate eliminates linear rank collisions under heavy multi-packet loss.</li>
+    </ol>
+
+    <h3>3.2 Why Combine Long-Window and Short-Window Repairs?</h3>
+    <ul>
+      <li><strong>Long-window only (e.g. 100 packets)</strong>: Delivers 85%–95% Shannon efficiency on bulk downloads, but on a 250 pps interactive stream (4 ms/packet), 100 packets span 400 ms—coupled losses wait 200–350 ms to close rank, inflating P99 latency.</li>
+      <li><strong>Too many short-window repairs (e.g. 50% at 24 packets)</strong>: Cuts P99, but in our tests dropped bulk Shannon efficiency from 85%–92% down to 57%–70% at 10%–40% loss, because surplus short-window repairs cannot help recover losses that occurred 30 packets earlier.</li>
+      <li><strong>The right balance: 16%–32% short-window GF(2<sup>8</sup>) + 68%–84% full-window</strong>: Short-window repairs close 1–3 isolated drops within milliseconds (pinning P50 near speed of light), while the 68%–84% full-window majority preserves burst resilience and ≥ 80% Shannon bulk throughput.</li>
+    </ul>
+
+    <h3>3.3 Protecting Short Interactive Bursts Without Hurting Bulk Downloads</h3>
+    <p>
+      Everyday internet traffic mixes huge continuous downloads (inter-packet gap &lt; 0.1 ms) with short bursts that often <strong>do not close their QUIC stream</strong> (no <code>STREAM FIN</code>)—such as WebSockets, gRPC calls, chat messages, or 60fps video frames (3 packets every 16.6 ms). At 10% loss (<code>c = 0.24</code>), sending 3 packets accumulates only <code>0.72 &lt; 1.0</code>—emitting <strong>zero repairs</strong>! Losing any of those 3 packets stalls for 275 ms.
+    </p>
+    <div class="callout good">
+      <strong>Burst-Tail Protection (0% Bulk Cost + Instant Short-Burst Recovery)</strong>:
+      <ul style="margin:6px 0 0;">
+        <li><strong>On <code>STREAM FIN</code> (e.g. HTTP/3 request/response completion)</strong>: Immediately emit <i>k</i><sub>tail</sub> compact GF(2<sup>8</sup>) repairs covering only the last <code>min(burstPkts, W_loc)</code> packets (0 ms wait).</li>
+        <li><strong>On non-FIN bursts</strong>: Every source packet resets a reusable timer to <i>T</i><sub>debounce</sub> (8 ms at 200 ms RTT). During continuous bulk downloads, the next packet arrives in 0.05 ms and resets the timer—so it <strong>never fires (0.00% extra bulk traffic)</strong>. Once a short burst finishes and stays quiet for <i>T</i><sub>debounce</sub>, the timer fires once and emits <i>k</i><sub>tail</sub> tight GF(2<sup>8</sup>) tail repairs scoped strictly to that burst.</li>
+      </ul>
+      <p style="margin:8px 0 0;">
+        <strong>Measured impact</strong>: On 60fps 4 KB video at 40% loss, P99 dropped from <strong>4,497 ms</strong> (no FEC) and <strong>327.7 ms</strong> (before burst-tail flush) down to <strong>117.5 ms</strong> (+17.5 ms over the 100 ms physical floor), while 6-second bulk throughput stayed unchanged.
+      </p>
+    </div>
+
+    <h3>3.4 Hardened Online Decoder (Constant Memory)</h3>
+    <p>
+      Arriving source packets (<code>0xfe01</code>) are delivered immediately to the application (0 ms added delay), cached in an 8,192-slot ring buffer, and substituted into pending equations. Repair symbols (<code>0xfe02</code>) subtract all known packets:
+    </p>
+    <ul>
+      <li>If <strong>1 unknown remains</strong>, it is solved immediately via GF(2<sup>8</sup>) inversion, unpacked using its 2-byte length prefix, and fed directly back into <code>connection.handleFrames()</code>, triggering cascading peeling.</li>
+      <li>If <strong>≥ 2 unknowns remain</strong>, the row enters a sparse Gaussian elimination table (up to 512 pivots, fixed 256-column row cap). If combining two rows would exceed 256 columns, the redundant row is cleanly discarded—never truncated—guaranteeing 0 byte corruption.</li>
+      <li><strong>Eviction guard</strong>: Old packets and pivots are evicted using <code>horizon = 3 × maxWinLen + 128</code> (tracking the largest window seen on the connection), so short-window or single-packet tail repairs can never prematurely evict active full-window pivots.</li>
+    </ul>
+  </section>
+
+  <!-- SECTION 4 -->
+  <section id="sec4">
+    <h2><span class="sec-num">4</span>Why Zero Hardcoded Tiers? All 9 Formulas Derived &amp; Worked Out</h2>
+
+    <div class="callout warn">
+      <strong>A Real Failure Case That Proved Why Hardcoded Buckets Break</strong><br/>
+      An early prototype used 4 hardcoded buckets: <code>W=96</code> for low loss, <code>W=128</code> for medium loss, <code>W=96</code> for 40% loss, and <code>W=64</code> for 60% loss. On a 1,000-message stream (4 ms/packet, 200 ms RTT), <strong>40% loss had a P99 of 364 ms—90 ms WORSE than 60% loss (274 ms)!</strong><br/>
+      The arithmetic immediately explained why: at 4 ms/packet, <code>W=96</code> spans <code>384 ms</code>, crossing QUIC's <code>1.375 × RTT = 275 ms</code> loss timer so 6.7% of packets triggered retransmission; meanwhile 60% loss jumped across the bucket boundary to <code>W=64</code> (<code>256 ms &lt; 275 ms</code>) and solved before the timer fired.<br/>
+      Eliminating every step-function bucket and replacing all parameters with continuous closed-form equations eliminated this discontinuity completely.
+    </div>
+
+    <!-- Formula 1 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 1: Shannon Efficiency Ratio (The Yardstick Against Over-Provisioning)</div>
+      <p>
+        On a link of wire bandwidth <i>B</i> and erasure rate <i>ε</i>, information theory sets the maximum achievable useful goodput (the Shannon limit) at <i>B</i> · (1 − <i>ε</i>). Sending <i>c</i> repair packets per source packet yields a goodput of <i>B</i> / (1 + <i>c</i>) when all losses are recovered. Dividing by the Shannon limit gives the <strong>Shannon efficiency ratio</strong>:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <i>η</i><sub>Shannon</sub>(<i>ε</i>, <i>c</i>) =
+          <span class="frac"><span class="top"><i>B</i> / (1 + <i>c</i>)</span><span class="bot"><i>B</i> · (1 − <i>ε</i>)</span></span>
+          = <span class="frac"><span class="top">1</span><span class="bot">(1 + <i>c</i>)(1 − <i>ε</i>)</span></span>
+        </span>
+      </div>
+      <p>
+        This formula rules out brute-force over-provisioning: at 20% loss, theoretical minimum redundancy is <i>c</i><sub>min</sub> = 0.2 / 0.8 = 0.25 (<i>η</i> = 100%). Cranking <i>c</i> to 0.80 drops efficiency to <code>1 / (1.8 × 0.8) = 69.4%</code>—below an 80% target.
+      </p>
+    </div>
+
+    <!-- Formula 2 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 2: Finite-Window Optimal Redundancy <i>c</i>(<i>ε</i>, <i>W</i>) (Derived from Binomial Variance)</div>
+      <p>
+        The asymptotic limit <i>c</i> = <i>ε</i> / (1 − <i>ε</i>) assumes an infinite window (<i>W</i> → ∞). Over a real finite window of <i>W</i> packets, random erasure fluctuations require a tight statistical safety margin:
+      </p>
+      <ul>
+        <li>Lost source packets in a window: <i>L</i> ~ Bin(<i>W</i>, <i>ε</i>) with mean <i>μ</i><sub>L</sub> = <i>Wε</i> and variance <i>σ</i><sub>L</sub><sup>2</sup> = <i>Wε</i>(1 − <i>ε</i>).</li>
+        <li>Surviving repairs in the same window: <i>R</i> ~ Bin(<i>cW</i>, 1 − <i>ε</i>) with mean <i>μ</i><sub>R</sub> = <i>cW</i>(1 − <i>ε</i>) and variance <i>σ</i><sub>R</sub><sup>2</sup> = <i>cWε</i>(1 − <i>ε</i>).</li>
+        <li>At the critical threshold <i>c</i> ≈ <i>ε</i> / (1 − <i>ε</i>), the combined variance simplifies cleanly:</li>
+      </ul>
+      <div class="math-display">
+        <span class="step">
+          <i>σ</i><sub>L</sub><sup>2</sup> + <i>σ</i><sub>R</sub><sup>2</sup>
+          = <i>Wε</i>(1 − <i>ε</i>) + <span class="frac"><span class="top"><i>ε</i></span><span class="bot">1 − <i>ε</i></span></span> · <i>Wε</i>(1 − <i>ε</i>)
+          = <i>Wε</i>(1 − <i>ε</i> + <i>ε</i>) = <strong><i>Wε</i></strong>
+        </span>
+        <span class="step">
+          Requiring <i>z</i> standard deviations of surplus: &nbsp; <i>cW</i>(1 − <i>ε</i>) − <i>Wε</i> ≥ <i>z</i> · √(<i>Wε</i>)
+        </span>
+        <span class="step">
+          Dividing by <i>W</i>(1 − <i>ε</i>) with <i>z</i> = 1.85 (96.8% single-window closure, &gt; 99.9% with sliding overlap) plus a small 0.015 burst floor:
+        </span>
+        <span class="step">
+          <strong><i>c</i>(<i>ε</i>, <i>W</i>) = <span class="frac"><span class="top"><i>ε</i> + 1.85 · √(<i>ε</i> / <i>W</i>)</span><span class="bot">1 − <i>ε</i></span></span> + 0.015</strong> &nbsp;&nbsp;(floor 3% for <i>ε</i> &lt; 0.5%, cap 280%)
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>Worked numerical check (one equation covers 1% to 60% loss):</strong><br/>
+        • <i>ε</i> = 1%, <i>W</i> = 114: <i>c</i> = <strong>4.3%</strong> → theoretical Shannon ceiling <strong>96.8%</strong><br/>
+        • <i>ε</i> = 10%, <i>W</i> = 102: <i>c</i> = <strong>19.1%</strong> → ceiling <strong>93.3%</strong><br/>
+        • <i>ε</i> = 20%, <i>W</i> = 91: <i>c</i> = <strong>37.3%</strong> → ceiling <strong>91.0%</strong><br/>
+        • <i>ε</i> = 40%, <i>W</i> = 75: <i>c</i> = <strong>90.7%</strong> → ceiling <strong>87.4%</strong><br/>
+        • <i>ε</i> = 60%, <i>W</i> = 64: <i>c</i> = <strong>196.3%</strong> → ceiling <strong>84.4%</strong>
+      </div>
+    </div>
+
+    <!-- Formula 3 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 3: Smooth Inverse Loss Estimate <i>ε̂</i>(<i>c</i>)</div>
+      <p>
+        When a caller specifies a fixed redundancy <code>FECRedundancy &gt; 0</code>, the encoder smoothly inverts <i>c</i> ≈ 1.25 · <i>ε</i> / (1 − <i>ε</i>) to infer the operating loss regime:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>ε̂</i>(<i>c</i>) = min(<span class="frac"><span class="top"><i>c</i></span><span class="bot"><i>c</i> + 1.25</span></span>,&nbsp; 0.72)</strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>Values</strong>: <i>c</i> = 0.08 → 6.0%; <i>c</i> = 0.24 → 16.1%; <i>c</i> = 0.40 → 24.2%; <i>c</i> = 0.92 → 42.4%; <i>c</i> = 1.95 → 60.9%.
+      </div>
+    </div>
+
+    <!-- Formula 4 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 4: Monotonic Sliding Window Width <i>W</i>(<i>ε̂</i>)</div>
+      <p>
+        Finite-window Shannon overhead shrinks slowly as 1 / √<i>W</i>, whereas concurrent unknowns <i>U</i> = <i>Wε̂</i> (driving <i>O</i>(<i>U</i><sup>2</sup>) Gaussian elimination cost and coupled-block latency) grow linearly with <i>W</i>. A smooth rational decay balances both with zero step jumps:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>W</i>(<i>ε̂</i>) = clamp(round(<span class="frac"><span class="top">116</span><span class="bot">1 + 1.35 · <i>ε̂</i></span></span>),&nbsp; 52,&nbsp; 128)</strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>Values</strong>: 1% → <strong>114</strong> (1.1 unknowns) | 10% → <strong>102</strong> (10.2) | 20% → <strong>91</strong> (18.2) | 40% → <strong>75</strong> (30.0) | 60% → <strong>64</strong> (38.4).
+      </div>
+    </div>
+
+    <!-- Formula 5 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 5: Sparse XOR Degree, GF(2<sup>8</sup>) Degree &amp; Mix Ratio (Peeling Optimality)</div>
+      <p>
+        A sparse XOR repair of degree <i>d</i> resolves a lost packet in a single peeling step if and only if <strong>exactly 1</strong> of its <i>d</i> referenced packets is missing:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <i>P</i>(exactly 1 missing) = <i>d</i> · <i>ε̂</i> · (1 − <i>ε̂</i>)<sup><i>d</i>−1</sup>
+        </span>
+        <span class="step">
+          Differentiating with respect to <i>d</i> and setting to zero yields the optimal peeling degree: &nbsp; <i>d</i><sup>*</sup> = <span class="frac"><span class="top">1</span><span class="bot">−ln(1 − <i>ε̂</i>)</span></span> ≈ <span class="frac"><span class="top">1</span><span class="bot"><i>ε̂</i></span></span>
+        </span>
+      </div>
+      <p>
+        Notice the counterintuitive insight: <strong>lower loss requires a LARGER XOR degree</strong>! At 1% loss, a 114-packet window has ~1 missing packet; sampling only 20 packets misses it 83% of the time, whereas sampling half the window (56 packets) hits it on the very first repair with almost zero chance of colliding with a second erasure. Conversely, high loss needs smaller XOR degrees and denser GF(2<sup>8</sup>) rows:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          1. <strong>XOR Degree</strong>: &nbsp; <i>d</i><sub>XOR</sub> = clamp(round(<span class="frac"><span class="top"><i>W</i></span><span class="bot">2 + 3.5 · <i>ε̂</i></span></span>),&nbsp; 12,&nbsp; <i>W</i> / 2)
+        </span>
+        <span class="step">
+          2. <strong>GF(2<sup>8</sup>) Density &amp; Degree</strong>: &nbsp; <i>ρ</i><sub>GF</sub> = min(0.85,&nbsp; 0.72 + 0.16 · <i>ε̂</i>), &nbsp;&nbsp; <i>d</i><sub>GF</sub> = round(<i>ρ</i><sub>GF</sub> · <i>W</i>)
+        </span>
+        <span class="step">
+          3. <strong>XOR Share</strong>: &nbsp; <i>f</i><sub>XOR</sub> = clamp(0.65 − 0.35 · <i>ε̂</i>,&nbsp; 0.35,&nbsp; 0.65)
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>Worked values</strong>: 1% → <i>d</i><sub>XOR</sub>=56, <i>d</i><sub>GF</sub>=82, 65% XOR | 20% → <i>d</i><sub>XOR</sub>=34, <i>d</i><sub>GF</sub>=68, 58% XOR | 40% → <i>d</i><sub>XOR</sub>=22, <i>d</i><sub>GF</sub>=59, 51% XOR | 60% → <i>d</i><sub>XOR</sub>=16, <i>d</i><sub>GF</sub>=52, 44% XOR.
+      </div>
+    </div>
+
+    <!-- Formula 6 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 6: Short-Window Share <i>f</i><sub>loc</sub> &amp; Width <i>W</i><sub>loc</sub> (Fractional Accumulator)</div>
+      <p>
+        At low loss, ~30% short-window repairs cut interactive latency without starving the full window; at high loss, the short-window share smoothly drops to 16%–20% so &gt; 80% of equations protect full-window rank:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>f</i><sub>loc</sub>(<i>ε̂</i>) = clamp(<span class="frac"><span class="top">0.32</span><span class="bot">1 + 1.65 · <i>ε̂</i></span></span>,&nbsp; 0.16,&nbsp; 0.32)</strong>, &nbsp;&nbsp;
+          <strong><i>W</i><sub>loc</sub>(<i>ε̂</i>, <i>W</i>) = clamp(round(<span class="frac"><span class="top"><i>W</i></span><span class="bot">3 + 1.5 · <i>ε̂</i></span></span>),&nbsp; 16,&nbsp; 32)</strong>
+        </span>
+      </div>
+      <p>
+        Instead of integer modulo (which jumps 33% → 25% → 20%), a simple fractional accumulator (<code>localAcc += f_loc; if localAcc &gt;= 1 { localAcc -= 1; ... }</code>) spaces short-window and XOR repairs smoothly at any real-valued ratio.
+      </p>
+    </div>
+
+    <!-- Formula 7 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 7: Adaptive Tail-Flush Count <i>k</i><sub>tail</sub> (99.5% Tail Survival)</div>
+      <p>
+        A fixed 2-packet tail flush fails <code>0.4^2 = 16%</code> of the time at 40% loss. Solving directly for <code>P(all k tail repairs lost) ≤ 0.005</code>:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <i>ε̂</i><sup><i>k</i></sup> ≤ 0.005 &nbsp;⇒&nbsp; <strong><i>k</i><sub>tail</sub>(<i>ε̂</i>) = clamp(⌈ <span class="frac"><span class="top">ln(0.005)</span><span class="bot">ln(max(<i>ε̂</i>, 0.05))</span></span> ⌉,&nbsp; 2,&nbsp; 12)</strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>Worked values</strong>: 5% loss → <strong>2</strong> repairs (0.25% fail) | 20% → <strong>4</strong> (0.16%) | 40% → <strong>6</strong> (0.41%) | 60% → <strong>11</strong> (0.36%).
+      </div>
+    </div>
+
+    <!-- Formula 8 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 8: Smooth Logistic Congestion-vs-Random-Loss Weight <i>w</i><sub>rand</sub></div>
+      <p>
+        To tell router buffer overflow apart from random link loss, we track queuing delay <i>q</i> = max(0, max(LatestRTT, SmoothedRTT) − minRTT) held over a <strong>2-RTT peak window</strong> (<code>recentMaxQ</code>, aligned with the lagged <code>WireLossRate</code> EWMA so draining queues never cause premature rebound). Normalized by <i>q</i><sub>scale</sub> = max(20 ms, 0.10 · minRTT):
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <i>r</i><sub>q</sub> = <span class="frac"><span class="top"><i>q</i><sub>peak</sub></span><span class="bot">max(20 ms,&nbsp; 0.10 · minRTT)</span></span>, &nbsp;&nbsp;
+          <strong><i>w</i><sub>rand</sub> = <span class="frac"><span class="top">1</span><span class="bot">1 + exp(6 · (<i>r</i><sub>q</sub> − 0.85))</span></span></strong>, &nbsp;&nbsp;
+          <strong><i>ε</i><sub>eff</sub> = <i>ε</i><sub>wire</sub> · <i>w</i><sub>rand</sub></strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>200 ms RTT (<i>q</i><sub>scale</sub> = 20 ms)</strong>: <i>q</i> = 0 ms → <strong>0.994</strong> (pure random loss) | 5 ms → <strong>0.973</strong> (jitter-tolerant) | 10 ms → <strong>0.891</strong> | 17 ms → <strong>0.500</strong> | 25 ms → <strong>0.083</strong> | 35 ms → <strong>0.004</strong> (buffer filling → FEC drops back to 3% floor).
+      </div>
+    </div>
+
+    <!-- Formula 9 -->
+    <div class="formula-card">
+      <div class="f-title">Formula 9: RTT-Adaptive Non-FIN Burst Silence Debounce <i>T</i><sub>debounce</sub></div>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>T</i><sub>debounce</sub>(minRTT) = clamp(0.04 · minRTT,&nbsp; 2 ms,&nbsp; 10 ms)</strong>
+        </span>
+      </div>
+      <div class="example-box">
+        <strong>Values</strong>: 20 ms LAN → <strong>2 ms</strong> | 200 ms WAN → <strong>8 ms</strong> | 600 ms GEO satellite → <strong>10 ms</strong> (always ≤ 4% of RTT, yet far above bulk download packet spacing).
+      </div>
+    </div>
+
+    <!-- Interactive Calculator -->
+    <div id="sec-calc" class="card">
+      <h3>4.10 Interactive Formula Calculator</h3>
+      <p style="font-size:13.5px;color:var(--muted);margin-top:0;">
+        Try setting wire loss to 30% and dragging queuing delay from 4 ms to 35 ms to watch <code>w_rand</code> recognize router congestion and drop redundancy to 3%.
+      </p>
+      <div class="grid-2" style="margin-top:8px;">
+        <div>
+          <div class="slider-row">
+            <label><span>Observed Wire Loss <i>ε</i><sub>wire</sub></span><strong id="lbl-eps">20%</strong></label>
+            <input id="sl-eps" type="range" min="0" max="70" step="1" value="20" />
+          </div>
+          <div class="slider-row">
+            <label><span>Baseline minRTT (ms)</span><strong id="lbl-rtt">200 ms</strong></label>
+            <input id="sl-rtt" type="range" min="20" max="600" step="10" value="200" />
+          </div>
+          <div class="slider-row">
+            <label><span>Peak Queuing Delay <i>q</i> = RTT − minRTT (ms)</span><strong id="lbl-qd">4 ms</strong></label>
+            <input id="sl-qd" type="range" min="0" max="60" step="1" value="4" />
+          </div>
+        </div>
+        <div class="calc-grid">
+          <div class="calc-out"><div class="k">Random-Loss Weight w_rand</div><div class="v" id="out-wrand">-</div></div>
+          <div class="calc-out"><div class="k">Formula 2 Redundancy c</div><div class="v" id="out-c">-</div></div>
+          <div class="calc-out"><div class="k">Window W / Short W_loc</div><div class="v" id="out-w">-</div></div>
+          <div class="calc-out"><div class="k">GF Deg / XOR Deg / XOR %</div><div class="v" id="out-deg">-</div></div>
+          <div class="calc-out"><div class="k">Short Share / Tail Count</div><div class="v" id="out-loc">-</div></div>
+          <div class="calc-out"><div class="k">Shannon Ceiling / Debounce</div><div class="v" id="out-sh">-</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5 -->
+  <section id="sec5">
+    <h2><span class="sec-num">5</span>Coordinating FEC, BBRv2, and QUIC Loss Recovery</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>1. Instant Retransmission Suppression via <code>0xfe03</code></h3>
+        <p>
+          The sender maps <code>FECSeq → PacketNumber</code> in a 32,768-slot ring. When encrypted <code>FEC_RECOVERED</code> frames arrive, <code>sentPacketHandler.MarkFECRecovered(pn, now)</code> immediately: (a) removes the packet from <code>bytesInFlight</code>, (b) invokes <code>OnAcked()</code> on all contained stream frames to cancel retransmission, and (c) removes the packet from sent history so it never triggers a false congestion event.
+        </p>
+        <h3>2. Time-Based Loss Detection (<code>1.375× RTT</code>)</h3>
+        <p>
+          With 1-RTT FEC active, RFC 9002's 3-packet reordering threshold is disabled and the time threshold is set to <strong><code>1.375× RTT</code></strong>—giving <code>0xfe03</code> just enough time to arrive after 1 RTT. Only packets that FEC genuinely failed to recover fall back to QUIC ARQ.
+        </p>
+      </div>
+      <div class="card">
+        <h3>3. BBRv2: Round-Indexed 10-Round BW Filter + Queuing-Gated Compensation</h3>
+        <p>
+          At 40% random loss on a 250 Mbps link, directly acknowledged bytes arrive at only 150 Mbps. Without compensation, BBRv2 thinks the link is 150 Mbps and spirals downward. Braid-QUIC scales delivery-rate samples by <strong><code>1 / (1 − wireLoss · w_rand)</code></strong>: full compensation during random loss (<code>w_rand ≈ 1</code>), automatically disabled during router queue buildup (<code>w_rand → 0</code>). BBRv2 also triggers queue drain at <code>qDelay &gt; max(24 ms, 12% minRTT)</code>—before a 50 ms FIFO buffer overflows.
+        </p>
+        <h3>4. 64-Packet Sliding-Window EWMA Loss Rate</h3>
+        <p>
+          Instead of an all-time cumulative ratio that forgets slowly, <code>WireLossRate()</code> updates an Exponentially Weighted Moving Average (<code>α = 0.35</code>, half-life ~100 packets) every 64 resolved packets (<code>Δacked + Δlost + ΔfecRecovered</code>), tracking rapid <code>50% → 1%</code> drops within 1 RTT.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 6: OVERHEAD ACCOUNTING -->
+  <section id="sec6">
+    <h2><span class="sec-num">6</span>Extra Traffic &amp; Redundancy Overhead Accounting</h2>
+    <p>
+      A practical question for any FEC system is: <strong>how many extra bytes are actually transmitted on the wire?</strong> Below is the complete accounting.
+    </p>
+
+    <h3>6.1 The Four Components of Wire Traffic</h3>
+    <div class="card">
+      <ol>
+        <li><strong>Application payload (1.00×)</strong>: The real bytes delivered to the upper layer.</li>
+        <li><strong>Protocol &amp; encryption framing (~+2.5%–3.5% for 1,350B packets)</strong>: Standard QUIC short header + 16B AEAD tag, plus 3–5B for <code>0xfe01</code> on source packets and 8B metadata on repair packets.</li>
+        <li><strong>Proactive repair packets (bulk overhead driver)</strong>: Emitted at ratio <i>c</i> from Formula 2, dynamically sized to the referenced packets (never zero-padded to MTU).</li>
+        <li><strong>Burst-tail repairs + residual retransmissions</strong>: Virtually <strong>0%</strong> during continuous bulk transfers; higher relative ratio on tiny isolated bursts (detailed below).</li>
+      </ol>
+    </div>
+
+    <h3>6.2 Bulk Transfer Accounting vs. the Physical Lower Bound</h3>
+    <p>
+      On any link with erasure rate <i>ε</i>, <strong>even pure TCP/QUIC retransmission with zero FEC must transmit at least 1 / (1 − <i>ε</i>) times the useful payload</strong> (e.g. <code>1.25×</code> at 20% loss, <code>2.50×</code> at 60% loss) simply to replace dropped packets. The true extra cost of Braid-QUIC is its wire ratio minus this physical lower bound:
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Link Scenario (250 Mbps / 200 ms RTT)</th>
+            <th class="num">Physical Minimum<br/>1 / (1 − ε)</th>
+            <th class="num">Formula 2<br/>Target c</th>
+            <th class="num">Measured Total<br/>Wire Ratio</th>
+            <th class="num">Extra Above<br/>Physical Min</th>
+            <th class="wrap">Measured Benefit vs. No FEC</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>0% Lossless</strong></td><td class="num">1.00×</td><td class="num">0% / 3%</td><td class="num hi-green">0.95–1.05×</td><td class="num hi-green">+0% to +5%</td><td class="wrap">244.6 Mbps (97.8%), zero latency penalty</td></tr>
+          <tr><td><strong>1% Random Loss</strong></td><td class="num">1.01×</td><td class="num">6%</td><td class="num hi-cyan">1.13×</td><td class="num">+12%</td><td class="wrap">218.7 Mbps (88.3% Sh), P99 312 → 180 ms</td></tr>
+          <tr><td><strong>10% Random Loss</strong></td><td class="num">1.11×</td><td class="num">22%</td><td class="num hi-cyan">1.29×</td><td class="num">+16%</td><td class="wrap">196.3 Mbps (87.2% Sh), P99 970 → 176 ms</td></tr>
+          <tr><td><strong>20% Random Loss</strong></td><td class="num">1.25×</td><td class="num">38%</td><td class="num hi-cyan">1.43×</td><td class="num">+14%</td><td class="wrap">169.9 Mbps (vs 3.5M, 48× faster), P99 8.9× lower</td></tr>
+          <tr><td><strong>40% Random Loss</strong></td><td class="num">1.67×</td><td class="num">90%</td><td class="num hi-cyan">1.91×</td><td class="num">+14%</td><td class="wrap">120.7 Mbps (80.5% Sh), P99 4,345 → 344 ms</td></tr>
+          <tr><td><strong>60% Random Loss</strong></td><td class="num">2.50×</td><td class="num">190%</td><td class="num hi-cyan">2.58–2.93×</td><td class="num">+3% to +17%</td><td class="wrap">91.0 Mbps (91.0% Sh); pure ARQ stalls completely</td></tr>
+          <tr><td><strong>50 ms Router FIFO Queue</strong> (0% random loss)</td><td class="num">1.00×</td><td class="num">Auto → 3%</td><td class="num hi-green">1.00–1.08×</td><td class="num hi-green">≤ +8%</td><td class="wrap">238–244 Mbps (95%–98% link util), no blowup</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout info">
+      <strong>Why do timed-window tables occasionally show <code>0.95×</code> or <code>0.82×</code>?</strong><br/>
+      At 200 ms RTT, ~6.25 MB of packets are constantly in flight inside the pipe. When the 6-second measurement window starts after the 2-second warmup, packets sent just before <code>tStart</code> arrive at the receiver during the first 100 ms of the window, creating a ±5%–10% boundary effect. Measured across complete transfers, lossless overhead is consistently <code>1.03–1.05×</code>.
+    </div>
+
+    <h3>6.3 Short-Burst &amp; Small-Packet Traffic Cost</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload (at 20% Random Loss, Formula 7 Tail = 4 Repairs)</th>
+            <th class="num">Payload</th>
+            <th class="num">Extra Repair Bytes</th>
+            <th class="num">Burst Wire Ratio</th>
+            <th class="wrap">Practical Trade-off</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Single-packet RPC / Chat</strong> (1 source pkt)</td><td class="num">1 KB</td><td class="num hi-amber">+4 KB</td><td class="num hi-amber">~5.0×</td><td class="wrap">High ratio, tiny absolute cost (4 KB = 0.13 ms on 250M); P99 drops 604 → 109.7 ms (0 retx).</td></tr>
+          <tr><td><strong>60fps Video Frame</strong> (3 source pkts/frame)</td><td class="num">4 KB/frame</td><td class="num hi-amber">+4.5 KB/frame</td><td class="num hi-amber">~2.1×</td><td class="wrap">Bitrate ~2 → 4.2 Mbps, cutting 40%-loss P99 from 4,497 ms to 117.5 ms.</td></tr>
+          <tr><td><strong>Web Asset / Image</strong> (~50 source pkts)</td><td class="num">64 KB</td><td class="num hi-cyan">+28 KB</td><td class="num hi-cyan">~1.44×</td><td class="wrap">4 tail packets amortize to +8% over 50 packets, nearly identical to bulk efficiency.</td></tr>
+          <tr><td><strong>Bulk Download / Streaming</strong> (&gt;1,000 pkts)</td><td class="num">100 MB</td><td class="num hi-green">+43 MB (incl. 25M min)</td><td class="num hi-green">~1.43×</td><td class="wrap">Only +14% above the physical minimum, delivering 48× higher goodput.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 7: BENCHMARKS -->
+  <section id="sec7">
+    <h2><span class="sec-num">7</span>Channel Loss Models &amp; Complete Verified Benchmarks</h2>
+
+    <div class="card">
+      <h3>The 6 Network Loss Models Used in Evaluation</h3>
+      <p style="margin-top:4px;">All end-to-end benchmarks run real TLS 1.3-encrypted QUIC traffic over local UDP sockets through a link emulator that strictly serializes every packet onto the configured link rate before applying one-way propagation delay and channel drops:</p>
+      <ul>
+        <li><strong>1. Independent Random Loss (0%–70%)</strong>: Each packet is dropped independently with fixed probability.</li>
+        <li><strong>2. Two-State Wireless Burst Loss (Gilbert-Elliott Model)</strong>: Switches between a low-loss "Good" state and a high-loss "Bad" interference state:
+          <ul>
+            <li><strong>VoIP Light Burst</strong>: 1% good loss, occasional bursts dropping ~5 consecutive packets (100% bad loss), avg <code>1.25%</code>;</li>
+            <li><strong>Video-Conf Heavy Burst</strong>: 5% good loss, 50% bad loss, avg <code>7.81%</code>;</li>
+            <li><strong>Long Wireless Fade</strong>: 1% good loss, bad-state fades averaging 100 packets at 10% loss, avg <code>1.82%</code>;</li>
+            <li><strong>Heavy-Tailed Burst</strong>: 5% background loss plus random high-intensity bursts averaging 15 packets (spikes up to 120 packets, 85% bad loss).</li>
+          </ul>
+        </li>
+        <li><strong>3. Periodic Consecutive Drops</strong>: Deterministic bursts erasing 6 of every 120 packets (5%) or 12 of every 150 packets (8%).</li>
+        <li><strong>4. Micro-Blackouts</strong>: Complete 100% loss for 30 ms every 1.2 s (Wi-Fi roaming / handover), plus 150-packet consecutive wipeouts in codec stress tests.</li>
+        <li><strong>5. 5-Phase Dynamic Loss Jumps + Reverse ACK Loss</strong>: Forward loss jumps <code>2% → 30% → 5% → 50% → 1%</code> over 7.5 s while reverse ACK packets suffer 0%, 50%, or 70% drop.</li>
+        <li><strong>6. Finite Router Buffer (50 ms Tail-Drop FIFO)</strong>: <strong>0% random loss</strong>; packets arriving when router queue exceeds 50 ms are dropped.</li>
+      </ul>
+    </div>
+
+    <!-- SVG Charts -->
+    <div class="grid-2">
+      <div class="svg-box">
+        <div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">Figure 2: 6s Sustained Bulk Goodput vs. Shannon Limit (250M / 200ms)</div>
+        <svg viewBox="0 0 480 250" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+          <line x1="48" y1="205" x2="460" y2="205" stroke="#475569" stroke-width="1"/>
+          <line x1="48" y1="25" x2="48" y2="205" stroke="#475569" stroke-width="1"/>
+          <line x1="48" y1="169" x2="460" y2="169" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="133" x2="460" y2="133" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="97" x2="460" y2="97" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="61" x2="460" y2="61" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="25" x2="460" y2="25" stroke="#25334d" stroke-dasharray="3 3"/>
+          <text x="42" y="208" text-anchor="end" fill="#98a9c4" font-size="10">0</text>
+          <text x="42" y="172" text-anchor="end" fill="#98a9c4" font-size="10">50</text>
+          <text x="42" y="136" text-anchor="end" fill="#98a9c4" font-size="10">100</text>
+          <text x="42" y="100" text-anchor="end" fill="#98a9c4" font-size="10">150</text>
+          <text x="42" y="64" text-anchor="end" fill="#98a9c4" font-size="10">200</text>
+          <text x="42" y="28" text-anchor="end" fill="#98a9c4" font-size="10">250M</text>
+          <rect x="64" y="25" width="22" height="180" rx="3" fill="#334155"/>
+          <rect x="88" y="28.9" width="22" height="176.1" rx="3" fill="#38bdf8"/>
+          <text x="87" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">0%</text>
+          <text x="99" y="23" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">97.8%</text>
+          <rect x="130" y="26.8" width="22" height="178.2" rx="3" fill="#334155"/>
+          <rect x="154" y="47.6" width="22" height="157.4" rx="3" fill="#38bdf8"/>
+          <text x="153" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">1%</text>
+          <text x="165" y="42" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">88.3%</text>
+          <rect x="196" y="43" width="22" height="162" rx="3" fill="#334155"/>
+          <rect x="220" y="63.7" width="22" height="141.3" rx="3" fill="#38bdf8"/>
+          <text x="219" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">10%</text>
+          <text x="231" y="58" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">87.2%</text>
+          <rect x="262" y="61" width="22" height="144" rx="3" fill="#334155"/>
+          <rect x="286" y="82.7" width="22" height="122.3" rx="3" fill="#38bdf8"/>
+          <text x="285" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">20%</text>
+          <text x="297" y="77" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">85.0%</text>
+          <rect x="328" y="97" width="22" height="108" rx="3" fill="#334155"/>
+          <rect x="352" y="118.1" width="22" height="86.9" rx="3" fill="#38bdf8"/>
+          <text x="351" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">40%</text>
+          <text x="363" y="112" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">80.5%</text>
+          <rect x="394" y="133" width="22" height="72" rx="3" fill="#334155"/>
+          <rect x="418" y="139.5" width="22" height="65.5" rx="3" fill="#38bdf8"/>
+          <text x="417" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">60%</text>
+          <text x="429" y="133" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">91.0%</text>
+          <rect x="115" y="232" width="12" height="8" rx="2" fill="#334155"/>
+          <text x="132" y="240" fill="#98a9c4" font-size="10">Shannon Ceiling</text>
+          <rect x="235" y="232" width="12" height="8" rx="2" fill="#38bdf8"/>
+          <text x="252" y="240" fill="#98a9c4" font-size="10">Braid-QUIC 6s Goodput</text>
+        </svg>
+      </div>
+
+      <div class="svg-box">
+        <div style="font-size:13.5px;font-weight:700;margin-bottom:8px;">Figure 3: P99 Latency (Log Scale, 1-Way Speed-of-Light = 100 ms)</div>
+        <svg viewBox="0 0 480 250" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+          <line x1="48" y1="205" x2="460" y2="205" stroke="#475569" stroke-width="1"/>
+          <line x1="48" y1="25" x2="48" y2="205" stroke="#475569" stroke-width="1"/>
+          <line x1="48" y1="187" x2="460" y2="187" stroke="#34d399" stroke-dasharray="4 3" stroke-opacity="0.7"/>
+          <line x1="48" y1="144" x2="460" y2="144" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="97" x2="460" y2="97" stroke="#25334d" stroke-dasharray="3 3"/>
+          <line x1="48" y1="34" x2="460" y2="34" stroke="#25334d" stroke-dasharray="3 3"/>
+          <text x="42" y="190" text-anchor="end" fill="#34d399" font-size="9.5">100ms</text>
+          <text x="42" y="147" text-anchor="end" fill="#98a9c4" font-size="9.5">300ms</text>
+          <text x="42" y="100" text-anchor="end" fill="#98a9c4" font-size="9.5">1000</text>
+          <text x="42" y="37" text-anchor="end" fill="#98a9c4" font-size="9.5">5000</text>
+          <rect x="64" y="142.5" width="22" height="62.5" rx="3" fill="#fb7185"/>
+          <rect x="88" y="164" width="22" height="41" rx="3" fill="#34d399"/>
+          <text x="87" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">1%</text>
+          <text x="99" y="159" text-anchor="middle" fill="#34d399" font-size="9">180</text>
+          <rect x="130" y="98.2" width="22" height="106.8" rx="3" fill="#fb7185"/>
+          <rect x="154" y="164.9" width="22" height="40.1" rx="3" fill="#34d399"/>
+          <text x="153" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">10%</text>
+          <text x="165" y="160" text-anchor="middle" fill="#34d399" font-size="9">176</text>
+          <rect x="196" y="80.1" width="22" height="124.9" rx="3" fill="#fb7185"/>
+          <rect x="220" y="165.6" width="22" height="39.4" rx="3" fill="#34d399"/>
+          <text x="219" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">20%</text>
+          <text x="231" y="160" text-anchor="middle" fill="#34d399" font-size="9">173</text>
+          <rect x="262" y="39.6" width="22" height="165.4" rx="3" fill="#fb7185"/>
+          <rect x="286" y="138.7" width="22" height="66.3" rx="3" fill="#34d399"/>
+          <text x="285" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">40%</text>
+          <text x="297" y="134" text-anchor="middle" fill="#34d399" font-size="9">344</text>
+          <rect x="328" y="100.3" width="22" height="104.7" rx="3" fill="#fb7185"/>
+          <rect x="352" y="164.9" width="22" height="40.1" rx="3" fill="#34d399"/>
+          <text x="351" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">HeavyBurst</text>
+          <text x="363" y="160" text-anchor="middle" fill="#34d399" font-size="9">176</text>
+          <rect x="394" y="38.2" width="22" height="166.8" rx="3" fill="#fb7185"/>
+          <rect x="418" y="180.7" width="22" height="24.3" rx="3" fill="#34d399"/>
+          <text x="417" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">60fps@40%</text>
+          <text x="429" y="176" text-anchor="middle" fill="#34d399" font-size="9">118</text>
+          <rect x="112" y="232" width="12" height="8" rx="2" fill="#fb7185"/>
+          <text x="129" y="240" fill="#98a9c4" font-size="10">Standard QUIC (BBRv2, No FEC)</text>
+          <rect x="305" y="232" width="12" height="8" rx="2" fill="#34d399"/>
+          <text x="322" y="240" fill="#98a9c4" font-size="10">Braid-QUIC (ms)</text>
+        </svg>
+      </div>
+    </div>
+
+    <h3>7.1 Sustained Throughput, Wireless Bursts, Dynamic Jumps &amp; Finite Router FIFO</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Scenario</th>
+            <th class="num">Shannon</th>
+            <th class="num">No FEC</th>
+            <th class="num">Braid-QUIC</th>
+            <th class="num">Shannon %</th>
+            <th class="num">Wire Ratio</th>
+            <th class="num">Volume / Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>250M/200ms · 0% Lossless (6s)</td><td class="num">250.0M</td><td class="num">-</td><td class="num hi-cyan">244.60 Mbps</td><td class="num hi-green">97.8%</td><td class="num">0.95×</td><td class="num">175.0 MB</td></tr>
+          <tr><td>250M/200ms · 1% Random Loss (6s)</td><td class="num">247.5M</td><td class="num">-</td><td class="num hi-cyan">218.66 Mbps</td><td class="num hi-green">88.3%</td><td class="num">1.13×</td><td class="num">156.4 MB · 1,340 retx saved</td></tr>
+          <tr><td>250M/200ms · 10% Random Loss (6s)</td><td class="num">225.0M</td><td class="num">-</td><td class="num hi-cyan">196.31 Mbps</td><td class="num hi-green">87.2%</td><td class="num">1.29×</td><td class="num">140.4 MB · 11,961 retx saved</td></tr>
+          <tr><td>250M/200ms · 20% Random Loss (6s)</td><td class="num">200.0M</td><td class="num">3.5M</td><td class="num hi-cyan">169.93 Mbps</td><td class="num hi-green">85.0%</td><td class="num">1.43×</td><td class="num">121.5 MB · 21,904 retx saved</td></tr>
+          <tr><td>250M/200ms · 40% Random Loss (6s)</td><td class="num">150.0M</td><td class="num">-</td><td class="num hi-cyan">120.69 Mbps</td><td class="num hi-green">80.5%</td><td class="num">1.91×</td><td class="num">86.3 MB · 32,270 retx saved</td></tr>
+          <tr><td>250M/200ms · 60% Random Loss (6s)</td><td class="num">100.0M</td><td class="num">-</td><td class="num hi-cyan">91.04 Mbps</td><td class="num hi-green">91.0%</td><td class="num">2.58×</td><td class="num">65.1 MB · 32,993 retx saved</td></tr>
+          <tr><td>120M/200ms · VoIP Light Burst (1.25%) + 2% Reorder</td><td class="num">118.5M</td><td class="num">46.33M</td><td class="num hi-cyan">112.45 Mbps</td><td class="num hi-green">94.9%</td><td class="num">0.82×</td><td class="num">2.4× faster than No FEC</td></tr>
+          <tr><td>120M/200ms · Video-Conf Heavy Burst (7.81%)</td><td class="num">110.6M</td><td class="num">5.39M</td><td class="num hi-cyan">91.53 Mbps</td><td class="num hi-green">82.7%</td><td class="num">0.99×</td><td class="num">17.0× faster than No FEC</td></tr>
+          <tr><td>120M/200ms · Periodic Burst (6/120) + 2% Reorder</td><td class="num">114.0M</td><td class="num">3.40M</td><td class="num hi-cyan">108.79 Mbps</td><td class="num hi-green">95.4%</td><td class="num">0.81×</td><td class="num">32.0× faster than No FEC</td></tr>
+          <tr><td>120M/200ms · Long Wireless Fade (avg 100 pkts)</td><td class="num">117.8M</td><td class="num">51.16M</td><td class="num hi-cyan">96.71 Mbps</td><td class="num hi-green">82.1%</td><td class="num">0.92×</td><td class="num">1.9× faster than No FEC</td></tr>
+          <tr><td>250M/200ms · 5-Phase Jump + 0/50/70% Rev ACK Loss</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">177 / 137 / 93M</td><td class="num hi-green">Auto-FEC</td><td class="num">1.24–1.31×</td><td class="num">72–137 MB continuous</td></tr>
+          <tr><td>250M/200ms · 50 ms Tail-Drop Router FIFO (3× runs)</td><td class="num">250.0M</td><td class="num">126–148M</td><td class="num hi-cyan">238–244 Mbps</td><td class="num hi-green">95.3–97.7%</td><td class="num hi-green">1.00–1.08×</td><td class="num">3/3 deterministic pass</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.2 High-Sample Tail Latency (P50 / P95 / P99 / P99.9), Bursts &amp; Simulated Multi-Stream Waterfall</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Scenario (250 Mbps / 200 ms RTT unless noted; 1-way floor = 100 ms)</th>
+            <th class="num">No-FEC P99</th>
+            <th class="num">P50</th>
+            <th class="num">Avg</th>
+            <th class="num">P95</th>
+            <th class="num">P99</th>
+            <th class="num">P99.9 / Max</th>
+            <th class="num">Zero-Retx / Gain</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 0% Lossless</td><td class="num">100.6 ms</td><td class="num">100.1</td><td class="num">100.2</td><td class="num">100.2</td><td class="num hi-green">100.6 ms</td><td class="num">124.2 / 128.2</td><td class="num hi-green">100.0% · 0 penalty</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 1% Loss</td><td class="num">312.3 ms</td><td class="num">100.1</td><td class="num">103.1</td><td class="num">116.8</td><td class="num hi-green">180.2 ms</td><td class="num">196.6 / 201.1</td><td class="num hi-green">100.0% · 1.7× lower</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 5% Loss</td><td class="num">-</td><td class="num">100.2</td><td class="num">111.0</td><td class="num">168.3</td><td class="num hi-green">228.2 ms</td><td class="num">264.2 / 268.4</td><td class="num hi-green">99.5% zero-retx</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 10% Loss</td><td class="num">969.9 ms</td><td class="num">100.2</td><td class="num">106.2</td><td class="num">144.1</td><td class="num hi-green">176.4 ms</td><td class="num">208.5 / 212.2</td><td class="num hi-green">100.0% · 5.5× lower</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 20% Loss</td><td class="num">1539.6 ms</td><td class="num">100.2</td><td class="num">107.6</td><td class="num">140.9</td><td class="num hi-green">172.8 ms</td><td class="num">184.1 / 184.9</td><td class="num hi-green">100.0% · 8.9× lower</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 40% Loss</td><td class="num">4344.5 ms</td><td class="num">104.2</td><td class="num">128.3</td><td class="num">236.1</td><td class="num hi-cyan">344.2 ms</td><td class="num">376.5 / 376.5</td><td class="num">96.5% · 12.6× lower</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 60% Loss</td><td class="num">-</td><td class="num">108.3</td><td class="num">123.1</td><td class="num">197.6</td><td class="num hi-cyan">273.2 ms</td><td class="num">309.1 / 313.6</td><td class="num">98.2% zero-retx</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · Video-Conf Heavy Burst</td><td class="num">919.2 ms</td><td class="num">100.2</td><td class="num">105.8</td><td class="num">140.2</td><td class="num hi-green">176.4 ms</td><td class="num">212.2 / 216.4</td><td class="num hi-green">100.0% · 5.2× lower</td></tr>
+          <tr><td>Non-FIN Single-Packet (1KB) · 1% / 20% Loss</td><td class="num">363 / 604</td><td class="num">101.2</td><td class="num">101.4 / 102.3</td><td class="num">101.5 / 109.6</td><td class="num hi-green">109.5 / 109.7</td><td class="num">Max 110.2 ms</td><td class="num hi-green">100.0% · 5.5× lower</td></tr>
+          <tr><td>Non-FIN 16-Packet Burst (20KB) @ 20% Loss</td><td class="num">1799.9 ms</td><td class="num">112.9</td><td class="num">116.9</td><td class="num">128.4</td><td class="num hi-green">143.8 ms</td><td class="num">Max 274.1 ms</td><td class="num hi-green">98.3% · 12.5× lower</td></tr>
+          <tr><td>60fps 4KB Video Frames @ 20% Loss</td><td class="num">1332.0 ms</td><td class="num">100.3</td><td class="num">103.8</td><td class="num">109.3</td><td class="num hi-green">110.1 ms</td><td class="num">Max 244.3 ms</td><td class="num hi-green">100.0% · 12.1× lower</td></tr>
+          <tr><td>60fps 4KB Video Frames @ 40% Loss</td><td class="num">4497.2 ms</td><td class="num">100.5</td><td class="num">104.7</td><td class="num">109.5</td><td class="num hi-green">117.5 ms</td><td class="num">Max 280.0 ms</td><td class="num hi-green">99.7% · 38.3× lower</td></tr>
+          <tr><td>60fps 4KB Video Frames @ Video-Conf Heavy Burst</td><td class="num">673.2 ms</td><td class="num">100.3</td><td class="num">102.3</td><td class="num">109.2</td><td class="num hi-green">109.9 ms</td><td class="num">Max 244.1 ms</td><td class="num hi-green">100.0% · 6.1× lower</td></tr>
+          <tr><td>Under Saturating Bulk @ 20% Loss (Bulk 147M vs 3.5M)</td><td class="num">5387.6 ms</td><td class="num">140.1</td><td class="num">146.7</td><td class="num">234.9</td><td class="num hi-cyan">315.5 ms</td><td class="num">Max 351.5 ms</td><td class="num hi-green">17× P99 · 42× Bulk</td></tr>
+          <tr><td>Simulated 3-Stage QUIC Waterfall @ 20% (N=100, 600ms floor)</td><td class="num">1903.1 ms</td><td class="num">633.3</td><td class="num">657.9</td><td class="num">738.6</td><td class="num hi-green">926.8 ms</td><td class="num">Max 1372 ms</td><td class="num hi-green">2.05× faster P99</td></tr>
+          <tr><td>Heavy Burst 12/150 · Wi-Fi 30ms Blackout · Heavy-Tailed</td><td class="num">451–599</td><td class="num">100.3</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">350–377 ms</td><td class="num">Tput 190–208M</td><td class="num hi-green">79.5%–91.2% Sh</td></tr>
+          <tr><td>Transoceanic 100M / 350ms RTT / 20% (175ms 1-way)</td><td class="num">-</td><td class="num">175.8</td><td class="num">199.0</td><td class="num">303.7</td><td class="num hi-cyan">403.7 ms</td><td class="num">431.7 / 435.7</td><td class="num hi-green">100.0% zero-retx</td></tr>
+          <tr><td>GEO Satellite 50M / 600ms RTT / 15% (300ms 1-way)</td><td class="num">-</td><td class="num">300.7</td><td class="num">322.3</td><td class="num">392.8</td><td class="num hi-amber">808.4 ms</td><td class="num">836.7 / 840.4</td><td class="num">98.4% zero-retx</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.3 Codec Stress &amp; Endurance Benchmarks (Zero Byte Corruption)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Stress Category</th>
+            <th>Details</th>
+            <th class="num">Result (Pure Go)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>10 Standard Loss Models</strong></td><td class="wrap">1%/3%/10% random, VoIP/Video bursts, WiMAX, 100-pkt fade, 6/120 burst, 20-pkt wipeout</td><td class="num hi-green">99.70% - 100.000%</td><td>PASS</td></tr>
+          <tr><td><strong>Variable MTU + Reorder/Dup</strong></td><td class="wrap">1–1400B mix + 40% loss + 15% heavy reordering (span 200) + 5% duplicates</td><td class="num hi-green">98.73% - 99.83% (0 corrupt)</td><td>PASS</td></tr>
+          <tr><td><strong>Severe Blackouts</strong></td><td class="wrap">150-pkt wipeout / double blackout (80+300+80) / Pareto spikes (120) / composite</td><td class="num hi-green">100.0% / 100.0% / 99.88% / 99.52%</td><td>PASS</td></tr>
+          <tr><td><strong>Adversarial Pulses</strong></td><td class="wrap">Periodic pulses spaced at 0.10W / 0.25W / 0.45W + tail wipeout attack</td><td class="num hi-green">99.92% - 100.000%</td><td>PASS</td></tr>
+          <tr><td><strong>Extreme 70% Loss</strong></td><td class="wrap">70% loss + 15% reorder (span 200) + 5% duplicates (20,000 packets)</td><td class="num hi-green">100.000% (20,000 / 20,000)</td><td>PASS</td></tr>
+          <tr><td><strong>2,000,000-Packet Endurance</strong></td><td class="wrap">1M pkts @ 15% loss + 1M pkts @ 40% loss, monitoring live heap</td><td class="num hi-green">100.000% &amp; 100.000% · ~2 MB live heap (1200-byte payloads)</td><td>PASS</td></tr>
+          <tr><td><strong>Edge &amp; Fuzz Safety</strong></td><td class="wrap">32-bit wraparound (across 2<sup>32</sup>) / ±50k malformed fuzzing / 35% overload fallback</td><td class="num hi-green">100.0% · 0 panics · 64.4% direct</td><td>PASS</td></tr>
+          <tr><td><strong>Pure-Go Coding Speed</strong></td><td class="wrap">1,400B payloads @ 10% loss, zero CGO/ASM (1 / 4 / 8 goroutines)</td><td class="num hi-cyan">1-Core Dec 2.36–3.14G · 8-Core 7.65–9.71G</td><td>PASS</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 8: BUGS -->
+  <section id="sec8">
+    <h2><span class="sec-num">8</span>Eight Real Production Bugs Caught and Fixed Under Stress</h2>
+    <div class="bug-card">
+      <h4>Bug 1: Enabling FEC Initially Made Throughput Worse</h4>
+      <p><strong>Cause</strong>: <code>quic-go</code> defaults to NewReno, halving <code>cwnd</code> on every random loss.<br/>
+      <strong>Fix</strong>: Implemented FEC-aware BBRv2 coupled directly with <code>MarkFECRecovered</code>.</p>
+    </div>
+    <div class="bug-card">
+      <h4>Bug 2: Rare 15 Mbps Stall During 6-Second 20% Loss Runs</h4>
+      <p><strong>Cause</strong>: The 10-slot BBRv2 max bandwidth filter advanced every <code>10 ms</code> instead of once per RTT round—meaning 10 slots held only <code>100 ms</code> (half of one 200 ms RTT). Any 100 ms ACK pause overwrote all 10 slots and latched <code>maxBW</code> at 15 Mbps.<br/>
+      <strong>Fix</strong>: Strictly indexed <code>bwWindow[roundCount % 10]</code> taking the max within each RTT round. The failing run immediately jumped from <strong>15.4 Mbps to 168–172 Mbps (85% Shannon)</strong>.</p>
+    </div>
+    <div class="bug-card">
+      <h4>Bug 3: 2.59× Redundancy Blowup &amp; Phase-Lag Oscillation on 50 ms Router FIFO</h4>
+      <p><strong>Cause</strong>: (a) Original RTT congestion threshold of <code>1.6× minRTT</code> (+120 ms at 200 ms RTT) was completely blind to a 50 ms queue; (b) Auto-FEC amplified queue drops; (c) even after adding <code>w_rand</code>, instantaneous <code>qDelay</code> dropped to 3 ms after queue drain while the lagged <code>WireLossRate()</code> EWMA still remembered Startup tail drops.<br/>
+      <strong>Fix</strong>: Added smooth logistic <code>w_rand</code> (Formula 8) with a <strong>2-RTT peak queuing-delay hold (<code>recentMaxQ</code>)</strong> aligned to the 64-packet EWMA. Verified 3/3 consecutive runs at <strong>238–244 Mbps (95%–98% link util)</strong> and <strong>1.00×–1.08×</strong> wire ratio.</p>
+    </div>
+    <div class="bug-card">
+      <h4>Bug 4: 40% Loss P99 Was 90 ms Worse Than 60% Loss</h4>
+      <p><strong>Cause</strong>: Hardcoded bucket jump from <code>W=96</code> (384 ms &gt; 275 ms retx timer) to <code>W=64</code> (256 ms &lt; 275 ms).<br/>
+      <strong>Fix</strong>: Removed all hardcoded tiers and switched to the 9 continuous formulas in Section 4.</p>
+    </div>
+    <div class="bug-card">
+      <h4>Bug 5: 1%–2% Drops in 150-Packet Blackouts &amp; 70% Loss</h4>
+      <p><strong>Cause</strong>: <code>Decoder.adaptiveEvict(sym.WinLen)</code> shrank the eviction horizon whenever a short-window (<code>WinLen=19</code>) or single-packet tail repair (<code>WinLen=1</code>) arrived, prematurely deleting active full-window pivots.<br/>
+      <strong>Fix</strong>: Tracked <code>d.maxWinLen</code> so eviction always protects the widest active window—lifting 150-pkt blackouts, double blackouts, 70% loss, and 2M-packet endurance to <strong>100.000%</strong>.</p>
+    </div>
+    <div class="bug-card">
+      <h4>Bugs 6–8: Handshake MinRTT Poisoning, 3-Packet Reordering Retx &amp; Emulator Accounting</h4>
+      <ul>
+        <li><strong>Handshake delay skip</strong> poisoned <code>MinRTT</code> to 0.2 ms instead of 200 ms; fixed to always apply propagation delay during handshake.</li>
+        <li><strong>RFC 9002 3-packet threshold</strong> fired in 0.15 ms at 250 Mbps, causing 99% spurious retransmissions; replaced with <code>1.375× RTT</code> time threshold.</li>
+        <li><strong>Test emulator bug</strong> briefly skipped wire serialization for dropped packets, inflating measured throughput above Shannon; fixed to strictly serialize onto the wire before channel loss.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- SECTION 9: CODE & LIMITS -->
+  <section id="sec9">
+    <h2><span class="sec-num">9</span>Code Map, Usage &amp; Current Limitations</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>Repository Layout (relative to <code>quic-go/</code>)</h3>
+        <ul>
+          <li><code>internal/fec/gf256.go</code> — GF(2<sup>8</sup>) tables &amp; 64-bit unrolled XOR/MAC kernels</li>
+          <li><code>internal/fec/engine.go</code> — Braid-QUIC codec, all 9 closed-form formulas &amp; burst-tail flush</li>
+          <li><code>internal/wire/fec_frame.go</code>, <code>frame_type.go</code>, <code>frame_parser.go</code>, <code>transport_parameters.go</code> — <code>0xff0f</code> negotiation &amp; <code>0xfe01/0xfe02/0xfe03</code> frames</li>
+          <li><code>internal/congestion/bbrv2_sender.go</code> — FEC-aware BBRv2 congestion control</li>
+          <li><code>internal/ackhandler/sent_packet_handler.go</code>, <code>sent_packet_history.go</code> — <code>MarkFECRecovered</code>, 64-pkt EWMA loss rate &amp; time-threshold detection</li>
+          <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 key export, burst timer, pacer wiring &amp; stats</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Go Usage Example</h3>
+        <pre><code>cfg := &amp;quic.Config{
+    EnableBBRv2:   true, // Enable BBRv2
+    EnableFEC:     true, // Negotiate 1-RTT encrypted FEC
+    FECRedundancy: 0.0,  // 0 = Auto (Formula 2 + Formula 8)
+                        // &gt;0 = Fixed ratio (e.g. 0.25)
+
+    // Recommended for high-BDP links (&gt;= 2.5x BDP):
+    InitialStreamReceiveWindow:     32 &lt;&lt; 20,
+    MaxStreamReceiveWindow:         64 &lt;&lt; 20,
+    InitialConnectionReceiveWindow: 48 &lt;&lt; 20,
+    MaxConnectionReceiveWindow:     96 &lt;&lt; 20,
+}</code></pre>
+      </div>
+    </div>
+
+    <div class="callout warn">
+      <strong>Current Boundaries &amp; Limitations</strong>:
+      <ol style="margin:6px 0 0;">
+        <li><strong>Extreme 600 ms GEO satellite (15% loss) and 300 ms / 50% loss tail</strong>: While P50 stays within +0.7–4.4 ms of physical one-way delay and 95%–98.4% of messages avoid retransmission, the worst 1.6%–4.9% erasure clusters still fall back to one QUIC time-threshold retransmission (P99 ≈ 1-way + 1.375× RTT). Applications requiring 100% zero-retransmission at 50% loss should add ~10% explicit redundancy margin.</li>
+        <li><strong>Pure-Go CPU throughput</strong>: To stay portable and dependency-free, <code>gf256.go</code> is pure Go (~2.4–3.1 Gbps single-core decode and 7.7–9.7 Gbps across 8 cores at 10% loss). Gateways needing 30–100+ Gbps per core can replace <code>xorRegion</code> and <code>gfMacRegion</code> with assembly SIMD kernels without changing any protocol or formula logic.</li>
+        <li><strong>Multi-second outages (&gt; 255 packets)</strong>: Because <code>WinLen</code> is a compact 1-byte field (max 255), zero-retransmission blackout recovery caps around ~150 consecutive packets; longer link blackouts fall back cleanly to QUIC ARQ.</li>
+      </ol>
+    </div>
+  </section>
+
+  <footer>
+    <span>Braid-QUIC Technical Whitepaper · Built natively in <code>quic-go</code></span>
+    <span>All metrics reproducible via repository test suites (0 byte corruption)</span>
+  </footer>
+</div>
+
+<script>
+(function() {
+  const slEps = document.getElementById('sl-eps');
+  const slRtt = document.getElementById('sl-rtt');
+  const slQd  = document.getElementById('sl-qd');
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function update() {
+    const epsWire = Number(slEps.value) / 100.0;
+    const minRtt  = Number(slRtt.value);
+    const qDelay  = Number(slQd.value);
+
+    document.getElementById('lbl-eps').textContent = slEps.value + '%';
+    document.getElementById('lbl-rtt').textContent = minRtt + ' ms';
+    document.getElementById('lbl-qd').textContent  = qDelay + ' ms';
+
+    const qScale = Math.max(20.0, 0.10 * minRtt);
+    const rq = qDelay / qScale;
+    const wRand = qDelay <= 0 ? 1.0 : 1.0 / (1.0 + Math.exp(6.0 * (rq - 0.85)));
+
+    const epsEff = Math.min(0.72, epsWire * wRand);
+    const W = clamp(Math.round(116.0 / (1.0 + 1.35 * epsEff)), 52, 128);
+
+    let c = 0.03;
+    if (epsEff >= 0.005) {
+      c = Math.min(2.80, (epsEff + 1.85 * Math.sqrt(epsEff / W)) / (1.0 - epsEff) + 0.015);
+    }
+
+    const epsHat = Math.min(0.72, c / (c + 1.25));
+    const We = clamp(Math.round(116.0 / (1.0 + 1.35 * epsHat)), 52, 128);
+
+    const rhoGF = Math.min(0.85, 0.72 + 0.16 * epsHat);
+    const dGF = clamp(Math.round(rhoGF * We), 16, We);
+    const dXOR = clamp(Math.round(We / (2.0 + 3.5 * epsHat)), 12, Math.floor(We / 2));
+    const fXOR = clamp(0.65 - 0.35 * epsHat, 0.35, 0.65);
+
+    const fLoc = clamp(0.32 / (1.0 + 1.65 * epsHat), 0.16, 0.32);
+    const wLoc = clamp(Math.round(We / (3.0 + 1.5 * epsHat)), 16, 32);
+    const kTail = clamp(Math.ceil(Math.log(0.005) / Math.log(Math.max(epsHat, 0.05))), 2, 12);
+    const tDeb = clamp(0.04 * minRtt, 2.0, 10.0);
+    const shCeil = Math.min(100.0, (100.0 / ((1.0 + c) * (1.0 - epsEff))));
+
+    document.getElementById('out-wrand').textContent = wRand.toFixed(3);
+    document.getElementById('out-c').textContent     = (c * 100).toFixed(1) + '%';
+    document.getElementById('out-w').textContent     = We + ' / ' + wLoc;
+    document.getElementById('out-deg').textContent   = dGF + ' / ' + dXOR + ' / ' + Math.round(fXOR * 100) + '%';
+    document.getElementById('out-loc').textContent   = (fLoc * 100).toFixed(1) + '% / ' + kTail + ' pkts';
+    document.getElementById('out-sh').textContent    = shCeil.toFixed(1) + '% / ' + tDeb.toFixed(1) + 'ms';
+  }
+
+  slEps.addEventListener('input', update);
+  slRtt.addEventListener('input', update);
+  slQd.addEventListener('input', update);
+  update();
+})();
+</script>
+</body>
+</html>
