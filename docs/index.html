@@ -780,7 +780,7 @@
     <div class="callout good">
       <strong>Braid-QUIC 的解决方案（两阶段平滑突发尾部补发 + 稀疏流时间触发修复）</strong>：
       <ul style="margin:6px 0 0;">
-        <li><strong>携带 <code>STREAM FIN</code> 的流（如 HTTP/3 请求或响应结束）</strong>：立即按本次突发包数与已发常规修复包的<strong>净差额</strong>补发紧致 GF(2<sup>8</sup>) 修复包（单包按精确 <i>ε</i><sup><i>k</i>+1</sup> ≤ 0.005，多包并入公式 2 目标并扣除突发期间已发修复包），零等待延迟。</li>
+        <li><strong>携带 <code>STREAM FIN</code> 的流（如 HTTP/3 请求或响应结束）</strong>：立即按本次突发包数与已发常规修复包的<strong>净差额</strong>补发紧致 GF(2<sup>8</sup>) 修复包（单包与多包统一按精确二项尾概率 ≤ 0.5% 取最小个数，并扣除突发期间已发修复包），零等待延迟。</li>
         <li><strong>不携带 <code>STREAM FIN</code> 的长连接突发（两阶段平滑衰减）</strong>：
           <ol style="margin:4px 0 0;">
             <li><strong>阶段一（静默 <i>T</i><sub>debounce</sub> = 2–10 ms）</strong>：持续大文件下载期间（包间隔 0.05 ms）不会触发（<strong>0% 额外大流开销</strong>）。孤立突发（距离上次触发 ≥ <i>T</i><sub>deb</sub> + <i>T</i><sub>ramp</sub>，200 ms RTT 下约 58 ms）立即按净差额全额补发；而对于包间隔略大于 <i>T</i><sub>debounce</sub> 的低频周期流（如 10–20 ms 一包的 VoIP/游戏流），按 <code>s = clamp((Δt − T_deb) / T_ramp, 0, 1)</code> 经小数累加器平滑折减补发量，<strong>消除跨过 <i>T</i><sub>debounce</sub> 时的 5×–12× 流量悬崖</strong>（20% 丢包下实测：7.5 ms 间隔 1.84× → 8.5 ms 2.16× → 10 ms 2.24× → 20 ms 2.87× → 150 ms 孤立单包 6.11×）。</li>
@@ -1022,23 +1022,23 @@
     <div class="formula-card">
       <div class="f-title">公式 7：按突发规模与已发修复包净差额计算的尾部补发 <i>k</i><sub>tail</sub>(<i>ε̂</i>, <i>n</i>, <i>r</i><sub>sent</sub>)</div>
       <p>
-        旧版尾部补发仅按丢包率 <i>ε̂</i> 决定固定个数，导致单包突发多发 1 包、多包视频帧反而偏少、较长突发重复补发。现改为由 <code>TailFlushCountForBurst(n, r_sent)</code> 统一按本次突发包数 <i>n</i> 与突发期间已发常规修复包数 <i>r</i><sub>sent</sub> 计算<strong>净差额</strong>，将多包突发直接并入公式 2：
+        旧版尾部补发仅按丢包率 <i>ε̂</i> 决定固定个数，导致单包突发多发 1 包、多包视频帧反而偏少、较长突发重复补发。现改为由 <code>TailFlushCountForBurst(n, r_sent)</code> 统一按本次突发包数 <i>n</i> 与突发期间已发常规修复包数 <i>r</i><sub>sent</sub> 计算<strong>净差额</strong>。尾部窗宽 <i>n</i><sub>eff</sub> ≤ 32，因此不使用公式 2 的正态近似（1.85<i>σ</i> 在 <i>n</i> = 2–8 时实际失败率为 1.7%–3.5%），而是对单包与多包统一按<strong>精确二项尾概率</strong>求最小个数：
       </p>
       <div class="math-display">
         <span class="step">
           • <strong>单包孤立突发（<i>n</i> = 1）</strong>：精确满足 <i>ε̂</i><sup><i>k</i>+1</sup> ≤ 0.005（源包与 <i>k</i> 个尾包全丢概率 ≤ 0.5%）：<br/>
-          &nbsp;&nbsp;<strong><i>k</i><sub>1</sub> = clamp(⌈ <span class="frac"><span class="top">ln(0.005)</span><span class="bot">ln(max(<i>ε̂</i>, 0.05))</span></span> ⌉ − 1,&nbsp; 1,&nbsp; 11) − <i>r</i><sub>sent</sub></strong>
+          &nbsp;&nbsp;<strong><i>k</i><sub>1</sub> = clamp(⌈ <span class="frac"><span class="top">ln(0.005)</span><span class="bot">ln(max(<i>ε̂</i>, 0.05))</span></span> ⌉ − 1,&nbsp; 1,&nbsp; 11) − <i>r</i><sub>sent</sub></strong>（下限 0：突发期间已发修复包足够时不再补发）
         </span>
         <span class="step">
-          • <strong>多包突发（<i>n</i> ≥ 2）</strong>：取尾部窗宽 <i>n</i><sub>eff</sub> = min(<i>n</i>, <i>W</i><sub>loc</sub>)，按公式 2 目标补足差额（<i>n</i> &gt; <i>W</i><sub>loc</sub> 时按 <i>n</i><sub>eff</sub>/<i>n</i> 比例折算窗口内已发修复包）：<br/>
-          &nbsp;&nbsp;<strong><i>k</i><sub>multi</sub> = clamp(⌈ <i>n</i><sub>eff</sub> · <i>c</i>(<i>ε̂</i>, <i>n</i><sub>eff</sub>) ⌉ − <i>r</i><sub>win</sub>,&nbsp; 1,&nbsp; 12)</strong>
+          • <strong>多包突发（<i>n</i> ≥ 2）</strong>：取尾部窗宽 <i>n</i><sub>eff</sub> = min(<i>n</i>, <i>W</i><sub>loc</sub>)。<i>n</i><sub>eff</sub> 个源包加 <i>k</i> 个稠密 GF(2<sup>8</sup>) 尾包中丢失超过 <i>k</i> 个即无法解出，取满足该概率 ≤ 0.5% 的最小 <i>k</i>，再扣除窗口内已发修复包 <i>r</i><sub>win</sub>（<i>n</i> &gt; <i>W</i><sub>loc</sub> 时按 <i>n</i><sub>eff</sub>/<i>n</i> 比例折算）：<br/>
+          &nbsp;&nbsp;<strong><i>k</i><sub>multi</sub> = max(0,&nbsp; min{ <i>k</i> ≤ 12 : P(Bin(<i>n</i><sub>eff</sub> + <i>k</i>, <i>ε̂</i>) &gt; <i>k</i>) ≤ 0.005 } − <i>r</i><sub>win</sub>)</strong>（<i>n</i> = 1 时即退化为上式 <i>ε̂</i><sup><i>k</i>+1</sup> ≤ 0.005）
         </span>
       </div>
       <p style="font-size:13.5px;color:var(--muted);">
-        <strong>改进效果</strong>：① 20% 丢包孤立单包从 4 包精简为 <strong>3 包</strong>（总失败率 0.2<sup>4</sup> = 0.16% ≤ 0.5%，VoIP 150 ms 孤立包线缆倍率从 7.25× 降至 <strong>6.11×</strong>）；② 3 包 60fps 视频帧在 40% 丢包下目标由 6 提升并按已发包动态补齐，不再欠配；③ 较长突发（如 20 包）若期间已发出常规修复包，尾补发自动扣除已发配额，消除重复发包。
+        <strong>改进效果</strong>：① 20% 丢包孤立单包从 4 包精简为 <strong>3 包</strong>（总失败率 0.2<sup>4</sup> = 0.16% ≤ 0.5%，VoIP 150 ms 孤立包线缆倍率从 7.25× 降至 <strong>6.11×</strong>）；② 3 包 60fps 视频帧改按精确二项目标：20% 丢包 3 → <strong>4 个</strong>（失败率 1.7% → 0.47%），40% 丢包 6 → <strong>9 个</strong>（2.5% → 0.28%），并按已发包动态扣减；③ 较长突发（如 20 包）若期间已发出常规修复包，尾补发自动扣除已发配额，消除重复发包。
       </p>
       <div class="example-box">
-        <strong>手算代入（<i>r</i><sub>sent</sub> = 0）</strong>：单包突发：5% → <strong>1 个</strong> | 20% → <strong>3 个</strong> | 40% → <strong>5 个</strong> | 60% → <strong>10 个</strong>；3 包视频帧（扣除已发常规修复包前）：20% → <strong>3 个</strong> | 40% → <strong>6 个</strong>。
+        <strong>手算代入（<i>r</i><sub>sent</sub> = 0）</strong>：单包突发：5% → <strong>1 个</strong> | 20% → <strong>3 个</strong> | 40% → <strong>5 个</strong> | 60% → <strong>10 个</strong>；3 包视频帧（扣除已发常规修复包前）：10% → <strong>3 个</strong> | 20% → <strong>4 个</strong> | 40% → <strong>9 个</strong>；5 包突发：20% → <strong>6 个</strong> | 40% → <strong>11 个</strong>；高丢包长突发触及 12 个上限后由滑动窗口常规修复包兜底。
       </div>
     </div>
 
@@ -1215,8 +1215,8 @@
           对于 0 ms 令牌桶限速器、10 ms 浅缓冲 FIFO 或 5 ms CoDel AQM，排队延迟常低于 17 ms 拐点，仅靠排队延迟无法识别速率相关丢包。除了原有的 4 条零队列限速器斜率判据（Startup 封顶、<code>ProbeBW_UP</code> 裁剪、1-RTT 滞后裁剪、<code>Drain/Down</code> 揭露）外，BBRv3 新增了<strong>零分配的分阶段低于容量采样</strong>：
         </p>
         <ol>
-          <li><strong><code>Drain</code> / <code>ProbeBW_DOWN</code> 阶段打标采样</strong>：进入 <code>Drain</code>（发包速率封顶 ≤ <code>0.70 × preRawBW</code>，至少持续 <code>minRTT/2</code> 且发送 ≥ 32 包）或在低排队高丢包区进入 <code>ProbeBW_DOWN</code>（短暂下探至 <code>0.75×</code>）时，精确统计该阶段发出包区间 <code>[startPN, endPN]</code> 的实测丢包率 <i>p</i><sub>down</sub> 及其 2<i>σ</i> 置信上界 <code>downLossCap</code>。</li>
-          <li><strong>打破浅缓存/AQM 稳态中性不动点</strong>：若低于容量时的真实丢包上限 <code>downLossCap</code> 显著低于启动/巡航期的估计（<code>randLossEst &gt; downLossCap + 6%</code> 且 <code>downLossCap &lt; 0.70 × preLoss</code>），说明多出来的丢包必然由超发引起——立即将 <code>randLossEst</code> 重置为 <i>p</i><sub>down</sub>，按 <code>preRawBW / (1 − p_down)</code> 钳制 <code>maxBW</code>，置位 <code>policerConfirmed</code> 并改用 <code>1.10×</code> 温和探测；此后 <code>ProbeBW_CRUISE</code> 期间的自致丢包被 <code>downLossCap</code> 牢牢封顶，不再推高基线（若未来链路随机丢包真的升高，后续降速采样仍会正常向上更新；若限速放宽使原始送达增长 ≥ 8%，自动解除标记）。</li>
+          <li><strong><code>Drain</code> / <code>ProbeBW_DOWN</code> 阶段打标采样</strong>：进入 <code>Drain</code>（发包速率封顶 ≤ <code>0.70 × preRawBW</code>，至少持续 <code>minRTT/2</code> 且发送 ≥ 32 包；稀疏流单个阶段不足 64 包时跨阶段累积至 ≥ 64 包再评估）或在低排队高丢包区进入 <code>ProbeBW_DOWN</code>（短暂下探至 <code>0.75×</code>）时，精确统计该阶段发出包区间 <code>[startPN, endPN]</code> 的实测丢包率 <i>p</i><sub>down</sub> 及其 2<i>σ</i> 置信上界 <code>downLossCap</code>（超过 <code>max(10 s, 64 × minRTT)</code> 未被新样本刷新即失效，避免应用受限流被陈旧上限长期压住）。</li>
+          <li><strong>打破浅缓存/AQM 稳态中性不动点</strong>：若低于容量时的真实丢包上限 <code>downLossCap</code> 显著低于启动/巡航期的估计（以更保守的 3<i>σ</i> 上界 <i>p</i><sub>3σ</sub> 判定：<code>randLossEst &gt; p_3σ + 6%</code> 且 <code>p_3σ &lt; 0.70 × preLoss</code>；64 包样本在 20% 纯随机丢包链路上的误触发率 &lt; 0.1%），说明多出来的丢包必然由超发引起——立即将 <code>randLossEst</code> 重置为 <i>p</i><sub>down</sub>，按 <code>preRawBW / (1 − p_down)</code> 钳制 <code>maxBW</code>，置位 <code>policerConfirmed</code> 并改用 <code>1.10×</code> 温和探测；此后 <code>ProbeBW_CRUISE</code> 期间的自致丢包被 <code>downLossCap</code> 牢牢封顶，不再推高基线（若未来链路随机丢包真的升高，后续降速采样仍会正常向上更新；若限速放宽使原始送达增长 ≥ 8%，自动解除标记）。</li>
         </ol>
         <p>
           <strong>实测效果</strong>：10 ms 浅缓冲 FIFO 单流<strong>稳态发包倍率从 1.81× 骤降至 1.03×</strong>；CoDel 5 ms AQM 单流稳态 <strong>1.09×</strong>，与普通 BBRv3 共存公平性从 <code>Jain 0.833</code> 升至 <strong><code>Jain 0.926</code></strong>。
@@ -1363,7 +1363,7 @@
             <td class="num">4 KB / 帧</td>
             <td class="num hi-cyan">~+2.5–4 KB / 帧</td>
             <td class="num hi-cyan">约 1.7×–2.0×</td>
-            <td class="wrap">按公式 2 差额精准配比，20% 丢包下 P50 稳在 100.7–100.8 ms，P99 211–234 ms（比补偿版无 FEC 低 4.6×）。</td>
+            <td class="wrap">按公式 7 净差额配比（表中开销与延迟为改用精确二项目标前的实测值），20% 丢包下 P50 稳在 100.7–100.8 ms，P99 211–234 ms（比补偿版无 FEC 低 4.6×）。</td>
           </tr>
           <tr>
             <td><strong>中等网页图片 / JS 资源</strong>（~50 个源包）</td>

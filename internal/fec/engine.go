@@ -273,14 +273,49 @@ func (e *Encoder) AdaptiveTailFlushCount() int {
 	return e.tailFlushCountLocked()
 }
 
+// tailFailureTarget is the residual probability that a burst tail still needs an ARQ
+// retransmission after all of its tail repairs were sent (Formula 7, delta = 0.5%).
+const tailFailureTarget = 0.005
+
+// binomialTailAbove returns P(X > k) for X ~ Bin(m, p).
+func binomialTailAbove(m, k int, p float64) float64 {
+	if k >= m {
+		return 0
+	}
+	q := 1.0 - p
+	term := math.Pow(q, float64(m))
+	cdf := term
+	for i := 1; i <= k; i++ {
+		term *= float64(m-i+1) / float64(i) * p / q
+		cdf += term
+	}
+	if cdf >= 1 {
+		return 0
+	}
+	return 1.0 - cdf
+}
+
+// exactTailRepairs returns the smallest k in [0, maxK] such that n source packets plus
+// k dense repairs, each erased independently with probability eps, remain decodable with
+// probability >= 1 - tailFailureTarget. With MDS-like GF(2^8) repairs, decoding fails
+// exactly when more than k of the n+k packets are lost: P(Bin(n+k, eps) > k).
+// For n = 1 this reduces to eps^(k+1) <= tailFailureTarget.
+func exactTailRepairs(n int, eps float64, maxK int) int {
+	for k := 0; k < maxK; k++ {
+		if binomialTailAbove(n+k, k, eps) <= tailFailureTarget {
+			return k
+		}
+	}
+	return maxK
+}
+
 // TailFlushCountForBurst computes the deficit number of tail repairs needed for a burst
 // of burstPkts source packets during which emittedInBurst proactive repairs were already
-// emitted, unifying tail sizing with Formula 2:
-//   - Single-packet burst (burstPkts == 1): exact survival P(src + k repairs lost) = eps^(k+1) <= 0.005.
-//   - Multi-packet burst (burstPkts >= 2): Formula 2 CLT target over n = min(burstPkts, W_loc)
-//     minus repairs already emitted in the burst (proportioned to the trailing window for
-//     long bursts), preventing both under-provisioning on 3-pkt video frames and over-flushing
-//     on long bursts.
+// emitted. The target is the exact binomial count over n = min(burstPkts, W_loc) packets
+// (n <= 32, so no CLT approximation is needed): the smallest k with
+// P(Bin(n+k, eps) > k) <= 0.005, capped at 11 for single packets and 12 otherwise.
+// Repairs already emitted in the burst are subtracted (proportioned to the trailing
+// window for long bursts), so the result is 0 when the burst is already covered.
 func (e *Encoder) TailFlushCountForBurst(burstPkts, emittedInBurst int) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -298,47 +333,22 @@ func (e *Encoder) TailFlushCountForBurst(burstPkts, emittedInBurst int) int {
 	if eps > maxSupportedLoss {
 		eps = maxSupportedLoss
 	}
-	if burstPkts == 1 {
-		// Exact single-packet failure: P(1 source + k repairs all lost) = eps^(k+1) <= 0.005.
-		k := int(math.Ceil(math.Log(0.005)/math.Log(eps))) - 1
-		if k < 1 {
-			k = 1
-		}
-		if k > 11 {
-			k = 11
-		}
-		if emittedInBurst > 0 {
-			k -= emittedInBurst
-			if k < 0 {
-				k = 0
-			}
-		}
-		return k
-	}
 	wLoc := int(e.cfg.LocalWindow)
 	if wLoc <= 0 {
 		wLoc = 24
 	}
 	n := burstPkts
-	emittedTail := emittedInBurst
+	emittedTail := max(emittedInBurst, 0)
 	if n > wLoc {
 		// Scale emitted repairs proportionally to the trailing wLoc-packet window.
-		emittedTail = int(math.Floor(float64(emittedInBurst) * float64(wLoc) / float64(n)))
+		emittedTail = int(math.Floor(float64(emittedTail) * float64(wLoc) / float64(n)))
 		n = wLoc
 	}
-	nf := float64(n)
-	target := int(math.Ceil((nf*eps + 1.85*math.Sqrt(nf*eps)) / (1.0 - eps)))
-	deficit := target - emittedTail
-	if deficit < 0 {
-		deficit = 0
+	maxK := 12
+	if n == 1 {
+		maxK = 11
 	}
-	if deficit == 0 && burstPkts <= wLoc && emittedInBurst == 0 {
-		deficit = 1
-	}
-	if deficit > 12 {
-		deficit = 12
-	}
-	return deficit
+	return max(exactTailRepairs(n, eps, maxK)-emittedTail, 0)
 }
 
 // DebitAccumulator gently credits the proactive fractional accumulator after a

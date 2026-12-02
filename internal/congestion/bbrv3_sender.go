@@ -155,6 +155,13 @@ type BBRv3Sender struct {
 	downPhasePreRawBW Bandwidth
 	downPhasePreLoss  float64
 	downLossCap       float64 // upper-bound random loss from recent below-capacity sample (-1 if unset)
+	downLossCapAt     monotime.Time
+	// Below-capacity phases of thin flows carry only a few dozen packets each. Their
+	// counts are pooled across consecutive phases until downSampleMinPkts is reached,
+	// so a single unlucky phase can never be evaluated on its own.
+	downAccSent  uint64
+	downAccAcked uint64
+	downAccAt    monotime.Time
 }
 
 var _ SendAlgorithmWithDebugInfos = &BBRv3Sender{}
@@ -671,11 +678,32 @@ func (b *BBRv3Sender) sealDownSample() {
 	if !b.downSampleActive || b.downSampleSealed {
 		return
 	}
-	if b.downPhaseSent < 16 {
+	if b.downPhaseSent == 0 {
 		b.downSampleActive = false
 		return
 	}
 	b.downSampleSealed = true
+}
+
+// downSampleMinPkts is the minimum number of below-capacity packets evaluated as one
+// sample. With fewer, binomial noise alone makes a clean 20-30% BEC link look like a
+// rate-dependent bottleneck in 1-3% of the phases (16 packets at 30% loss: 2.6%).
+const downSampleMinPkts = 64
+
+// downSampleMaxAge bounds how long pooled below-capacity counts and the resulting
+// downLossCap stay valid. A flow that stops producing fresh samples (app-limited,
+// too few packets per phase) must not be pinned to a stale cap while the physical
+// random loss of the path rises.
+func (b *BBRv3Sender) downSampleMaxAge() time.Duration {
+	return max(10*time.Second, 64*b.currentMinRTT())
+}
+
+// activeDownLossCap returns downLossCap, or -1 once it has expired.
+func (b *BBRv3Sender) activeDownLossCap(now monotime.Time) float64 {
+	if b.downLossCap >= 0 && now.Sub(b.downLossCapAt) > b.downSampleMaxAge() {
+		b.downLossCap = -1
+	}
+	return b.downLossCap
 }
 
 func (b *BBRv3Sender) finishDownSample(now monotime.Time) {
@@ -685,14 +713,29 @@ func (b *BBRv3Sender) finishDownSample(now monotime.Time) {
 	preLoss := b.downPhasePreLoss
 	b.downSampleActive = false
 	b.downSampleSealed = false
-	if sent < 16 || !b.fecMode.Load() {
+	if sent == 0 || !b.fecMode.Load() {
 		return
 	}
+	if b.downAccSent > 0 && now.Sub(b.downAccAt) > b.downSampleMaxAge() {
+		b.downAccSent, b.downAccAcked = 0, 0
+	}
+	if b.downAccSent == 0 {
+		b.downAccAt = now
+	}
+	b.downAccSent += sent
+	b.downAccAcked += acked
+	if b.downAccSent < downSampleMinPkts {
+		return
+	}
+	sent, acked = b.downAccSent, b.downAccAcked
+	b.downAccSent, b.downAccAcked = 0, 0
 	downLoss := 1.0 - float64(acked)/float64(sent)
 	// Conservative 2-sigma upper bound on the finite below-capacity sample prevents
 	// normal binomial variance on 40-60% BEC links from falsely lowering randLossEst.
-	downUpper := downLoss + 2.0*math.Sqrt(max(downLoss, 0.01)*(1.0-downLoss)/float64(sent))
+	sigma := math.Sqrt(max(downLoss, 0.01) * (1.0 - downLoss) / float64(sent))
+	downUpper := downLoss + 2.0*sigma
 	b.downLossCap = downUpper
+	b.downLossCapAt = now
 	if !b.hasRandLoss {
 		return
 	}
@@ -702,7 +745,12 @@ func (b *BBRv3Sender) finishDownSample(now monotime.Time) {
 		b.randLossEst = downLoss
 		return
 	}
-	if b.randLossEst <= downUpper+0.06 || downUpper >= preLoss*0.70 {
+	// Resetting randLossEst and confirming a rate-dependent bottleneck is the costly
+	// decision (it cuts FEC redundancy and clamps bandwidth), so it uses a 3-sigma
+	// bound. Bulk flows sample thousands of packets and are unaffected; a 64-packet
+	// sample on a clean 20% BEC link now misfires in < 0.1% of the evaluations.
+	decisionUpper := downLoss + 3.0*sigma
+	if b.randLossEst <= decisionUpper+0.06 || decisionUpper >= preLoss*0.70 {
 		return
 	}
 	// Below-capacity loss is provably far lower than Startup/Cruise loss: immediately
@@ -1219,8 +1267,8 @@ func (b *BBRv3Sender) updateRandLossEst(wireLoss float64, now monotime.Time) {
 	// (shallow FIFO, AQM, or policer), do not let Cruise self-induced drops ratchet
 	// randLossEst above the clean below-capacity cap (only future Drain/Down samples may).
 	targetLoss := wireLoss
-	if b.policerConfirmed && b.downLossCap >= 0 && targetLoss > b.downLossCap {
-		targetLoss = b.downLossCap
+	if lossCap := b.activeDownLossCap(now); b.policerConfirmed && lossCap >= 0 && targetLoss > lossCap {
+		targetLoss = lossCap
 		if targetLoss <= b.randLossEst {
 			return
 		}

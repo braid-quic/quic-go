@@ -418,3 +418,95 @@ func TestBBRv3ZeroQueuePolicerDetectionAndGentleProbing(t *testing.T) {
 	require.Equal(t, probeBWUp, b.probePhase)
 	require.InDelta(t, 1.10, b.pacingGain, 1e-9, "confirmed policer must use gentle 1.10x probe gain")
 }
+
+// finishDown feeds one sealed below-capacity phase with the given counts.
+func (d *bbrTestDriver) finishDown(sent, acked uint64) {
+	d.b.downSampleActive = true
+	d.b.downSampleSealed = true
+	d.b.downPhaseSent = sent
+	d.b.downPhaseAcked = acked
+	d.b.downPhasePreLoss = max(d.b.randLossEst, d.b.wireLossEst)
+	d.b.finishDownSample(d.now)
+}
+
+// A thin flow sends only a few dozen packets per ProbeBW_DOWN phase. One such phase with
+// an unusually low loss count (1 of 16 on a 30% BEC link happens in 2.6% of the phases)
+// must not be read as a rate-dependent bottleneck: phases are pooled to 64 packets first.
+func TestBBRv3DownSamplePoolsSmallPhases(t *testing.T) {
+	d := newBBRTestDriver(true)
+	d.rttStats.UpdateRTT(200*time.Millisecond, 0)
+	d.b.hasRandLoss = true
+	d.b.randLossEst = 0.30
+	d.b.wireLossEst = 0.30
+
+	d.finishDown(16, 15)
+	require.Equal(t, 0.30, d.b.randLossEst)
+	require.False(t, d.b.policerConfirmed)
+	require.Equal(t, -1.0, d.b.downLossCap)
+
+	// Three more ordinary phases complete the pooled sample: 64 sent, 19 lost (29.7%).
+	for range 3 {
+		d.now = d.now.Add(2 * time.Second)
+		d.finishDown(16, 10)
+	}
+	require.Equal(t, 0.30, d.b.randLossEst)
+	require.False(t, d.b.policerConfirmed)
+	require.InDelta(t, 0.411, d.b.downLossCap, 0.005)
+	require.Zero(t, d.b.downAccSent)
+}
+
+// A large clean sample far below the estimate still resets randLossEst at once.
+func TestBBRv3DownSampleLowersInflatedEstimate(t *testing.T) {
+	d := newBBRTestDriver(true)
+	d.rttStats.UpdateRTT(200*time.Millisecond, 0)
+	d.b.hasRandLoss = true
+	d.b.randLossEst = 0.45
+	d.b.wireLossEst = 0.45
+
+	d.finishDown(2000, 1960)
+	require.InDelta(t, 0.02, d.b.randLossEst, 1e-9)
+	require.True(t, d.b.policerConfirmed)
+}
+
+// Pooled counts that are too old are dropped instead of being mixed into a new sample.
+func TestBBRv3DownSamplePoolExpires(t *testing.T) {
+	d := newBBRTestDriver(true)
+	d.rttStats.UpdateRTT(200*time.Millisecond, 0)
+	d.b.hasRandLoss = true
+	d.b.randLossEst = 0.30
+
+	d.finishDown(40, 40)
+	d.now = d.now.Add(d.b.downSampleMaxAge() + time.Second)
+	d.finishDown(40, 28)
+	require.Equal(t, uint64(40), d.b.downAccSent)
+	require.Equal(t, uint64(28), d.b.downAccAcked)
+	require.Equal(t, -1.0, d.b.downLossCap)
+}
+
+// Once no fresh below-capacity sample arrives, the cap must stop pinning randLossEst:
+// otherwise an app-limited flow on a path whose random loss rises stays under-provisioned.
+func TestBBRv3DownLossCapExpires(t *testing.T) {
+	d := newBBRTestDriver(true)
+	d.rttStats.UpdateRTT(200*time.Millisecond, 0)
+	d.b.minRTT = 200 * time.Millisecond
+	d.b.hasRandLoss = true
+	d.b.randLossEst = 0.05
+	d.b.policerConfirmed = true
+	d.b.downLossCap = 0.06
+	d.b.downLossCapAt = d.now
+	d.b.lastRandLossAt = d.now
+
+	for range 20 {
+		d.now = d.now.Add(100 * time.Millisecond)
+		d.b.updateRandLossEst(0.25, d.now)
+	}
+	require.LessOrEqual(t, d.b.randLossEst, 0.06+1e-9)
+
+	d.now = d.now.Add(d.b.downSampleMaxAge())
+	for range 20 {
+		d.now = d.now.Add(100 * time.Millisecond)
+		d.b.updateRandLossEst(0.25, d.now)
+	}
+	require.Equal(t, -1.0, d.b.downLossCap)
+	require.Greater(t, d.b.randLossEst, 0.20)
+}
