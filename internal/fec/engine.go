@@ -35,7 +35,7 @@ const (
 	// Formula 2 & 3 (redundancy <-> inferred erasure rate):
 	//   - maxSupportedLoss: hard erasure ceiling (72%). At eps=0.72, Shannon ratio
 	//     eps/(1-eps) = 2.57 plus finite-window CLT headroom reaches maxRedundancy (2.80),
-	//     and BBRv2's delivery-rate compensation 1/(1-eps) stays bounded at <= 3.57x.
+	//     and BBRv3's delivery-rate compensation 1/(1-eps) stays bounded at <= 3.57x.
 	//   - lossInferScale: rational-fit factor alpha=1.25 approximating Formula 2's
 	//     c(eps, W) ~ alpha * eps / (1 - eps) over eps in [0.10, 0.65], allowing a
 	//     closed-form inverse eps_hat = c / (c + 1.25) with <4% error and zero iterations.

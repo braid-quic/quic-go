@@ -335,7 +335,7 @@
     </div>
     <h1>Braid-QUIC：把前向纠错直接写进 QUIC 加密层的高速低延迟传输方案</h1>
     <p class="subtitle">
-      <strong>Braid-QUIC</strong>（“Braid”意为编织：把原始数据包与长、短两种修复包编织在同一条加密 QUIC 数据流中）是一套面向高丢包、高延迟网络（如跨洋专线、无线弱网、卫星链路）的传输协议增强方案。它在 <code>quic-go</code> 内部把<strong>滑动窗口前向纠错（FEC）</strong>、<strong>RFC 9002 丢包重传</strong>和 <strong>BBRv2 拥塞控制</strong>完整打通，全部编码信息藏在 QUIC 1-RTT 加密载荷里面，外部抓包与普通 QUIC 流量一致；所有运行参数均由数学公式直接算出，不写死分段档位。
+      <strong>Braid-QUIC</strong>（“Braid”意为编织：把原始数据包与长、短两种修复包编织在同一条加密 QUIC 数据流中）是一套面向高丢包、高延迟网络（如跨洋专线、无线弱网、卫星链路）的传输协议增强方案。它在 <code>quic-go</code> 内部把<strong>滑动窗口前向纠错（FEC）</strong>、<strong>RFC 9002 丢包重传</strong>和 <strong>BBRv3 拥塞控制</strong>完整打通，全部编码信息藏在 QUIC 1-RTT 加密载荷里面，外部抓包与普通 QUIC 流量一致；所有运行参数均由数学公式直接算出，不写死分段档位。
     </p>
 
     <div class="kpi-grid">
@@ -367,7 +367,7 @@
       <a href="#sec3">3. 编码与解码到底怎么干活？</a>
       <a href="#sec4">4. 全部 9 个公式逐条推导与手算</a>
       <a href="#sec-calc">4.10 交互式公式计算器</a>
-      <a href="#sec5">5. 怎么和 BBRv2、重传配合不打架？</a>
+      <a href="#sec5">5. 怎么和 BBRv3、重传配合不打架？</a>
       <a href="#sec6">6. 到底多发了多少额外流量？</a>
       <a href="#sec7">7. 测试模型说明与全量实测数据</a>
       <a href="#sec8">8. 压测中踩过的 8 个真实大坑</a>
@@ -417,7 +417,7 @@
     </div>
 
     <p>
-      <strong>Braid-QUIC 的思路非常直接</strong>：不再做外挂代理，而是把 FEC 编解码器、QUIC 丢包检测、BBRv2 拥塞控制三部分直接放进 <code>quic-go</code> 内部，让它们共享同一个加密层、同一个发包节奏器（Pacer，负责把数据包按均匀时间间隔发出去，避免一股脑全甩上网线）、同一份 RTT 与丢包观测数据。
+      <strong>Braid-QUIC 的思路非常直接</strong>：不再做外挂代理，而是把 FEC 编解码器、QUIC 丢包检测、BBRv3 拥塞控制三部分直接放进 <code>quic-go</code> 内部，让它们共享同一个加密层、同一个发包节奏器（Pacer，负责把数据包按均匀时间间隔发出去，避免一股脑全甩上网线）、同一份 RTT 与丢包观测数据。
     </p>
 
     <!-- Plain-Language Architecture SVG -->
@@ -456,7 +456,7 @@
         <text x="126" y="223" text-anchor="middle" fill="#98a9c4" font-size="10.5">每 64 包滑窗统计真实丢包率</text>
 
         <rect x="246" y="152" width="198" height="84" rx="8" fill="#121929" stroke="#fbbf24" stroke-width="1.2"/>
-        <text x="345" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">4. BBRv2 + 原生 Pacer</text>
+        <text x="345" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">4. BBRv3 + 原生 Pacer</text>
         <text x="345" y="193" text-anchor="middle" fill="#98a9c4" font-size="10.5">按 RTT 轮次记录 10 轮最大带宽</text>
         <text x="345" y="208" text-anchor="middle" fill="#98a9c4" font-size="10.5">用排队延迟区分堵车和随机丢包</text>
         <text x="345" y="223" text-anchor="middle" fill="#98a9c4" font-size="10.5">所有修复包都走 Pacer 平滑发出</text>
@@ -710,7 +710,7 @@
       </div>
       <ul>
         <li><strong><code>1.25</code>（<code>lossInferScale</code>）</strong>：公式 2 在 10%–65% 丢包区间对 <i>c</i>(<i>ε</i>, <i>W</i>) 与理论香农比 <i>ε</i>/(1−<i>ε</i>) 的经验比例拟合系数；用它闭式求逆与精确数值求根偏差 &lt; 4%，且完全无迭代开销。</li>
-        <li><strong><code>0.72</code>（<code>maxSupportedLoss</code>）</strong>：协议支持的随机丢包率硬上限。在 <i>ε</i> = 72% 时，香农冗余 0.72/0.28 = 2.57 叠加有限窗余量恰好达到 <code>OptimalRedundancy</code> 上限 <code>2.80</code>，同时也与 BBRv2 投递速率补偿上限 <code>1/(1−0.72) ≤ 3.57×</code> 对齐，避免 <i>ε</i> → 1 时发散。</li>
+        <li><strong><code>0.72</code>（<code>maxSupportedLoss</code>）</strong>：协议支持的随机丢包率硬上限。在 <i>ε</i> = 72% 时，香农冗余 0.72/0.28 = 2.57 叠加有限窗余量恰好达到 <code>OptimalRedundancy</code> 上限 <code>2.80</code>，同时也与 BBRv3 投递速率补偿上限 <code>1/(1−0.72) ≤ 3.57×</code> 对齐，避免 <i>ε</i> → 1 时发散。</li>
       </ul>
       <div class="example-box">
         <strong>代入检查</strong>：<i>c</i> = 0.08 → <i>ε̂</i> = 6.0%；<i>c</i> = 0.24 → <i>ε̂</i> = 16.1%；<i>c</i> = 0.40 → <i>ε̂</i> = 24.2%；<i>c</i> = 0.92 → <i>ε̂</i> = 42.4%；<i>c</i> = 1.95 → <i>ε̂</i> = 60.9%。平滑单调，完全吻合。
@@ -901,7 +901,7 @@
 
   <!-- SECTION 5 -->
   <section id="sec5">
-    <h2><span class="sec-num">5</span>怎么和 BBRv2、QUIC 重传配合不打架？</h2>
+    <h2><span class="sec-num">5</span>怎么和 BBRv3、QUIC 重传配合不打架？</h2>
     <p>
       光把编解码器写好远远不够。真正让加密 QUIC 在 60% 丢包下还能跑到 91% 香农极限、在 50 ms 有限队列下还能跑到 97.7% 带宽的，是下面四个直接改在 <code>quic-go</code> 核心里的协同机制：
     </p>
@@ -922,9 +922,9 @@
         </p>
       </div>
       <div class="card">
-        <h3>3. BBRv2 带宽估计：按 RTT 轮次记 10 轮 + 按排队延迟开关的带宽补偿</h3>
+        <h3>3. BBRv3 带宽估计：按 RTT 轮次记 10 轮 + 按排队延迟开关的带宽补偿</h3>
         <p>
-          在随机丢包 40% 的 250 Mbps 链路上，直接活着到达的 ACK 速率只有 <code>250 × 0.6 = 150 Mbps</code>。如果不补偿，BBRv2 会以为链路带宽只有 150 Mbps，进而主动把发包速率降到 150 Mbps，接着 ACK 又只剩 90 Mbps——陷入螺旋下降。
+          在随机丢包 40% 的 250 Mbps 链路上，直接活着到达的 ACK 速率只有 <code>250 × 0.6 = 150 Mbps</code>。如果不补偿，BBRv3 会以为链路带宽只有 150 Mbps，进而主动把发包速率降到 150 Mbps，接着 ACK 又只剩 90 Mbps——陷入螺旋下降。
         </p>
         <p>
           我们的做法是：对投递速率乘以补偿因子 <strong><code>1 / (1 − wireLoss · w_rand)</code></strong>。注意这里乘了公式 8 的 <code>w_rand</code>：
@@ -1211,7 +1211,7 @@
           <text x="417" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">60fps@40%</text>
           <text x="429" y="176" text-anchor="middle" fill="#34d399" font-size="9">118</text>
           <rect x="115" y="232" width="12" height="8" rx="2" fill="#fb7185"/>
-          <text x="132" y="240" fill="#98a9c4" font-size="10">普通 QUIC (仅 BBRv2, 无 FEC)</text>
+          <text x="132" y="240" fill="#98a9c4" font-size="10">普通 QUIC (仅 BBRv3, 无 FEC)</text>
           <rect x="290" y="232" width="12" height="8" rx="2" fill="#34d399"/>
           <text x="307" y="240" fill="#98a9c4" font-size="10">Braid-QUIC (ms)</text>
         </svg>
@@ -1233,18 +1233,18 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td>250M/200ms · 0% 无损链路 (6秒持续)</td><td class="num">250.0M</td><td class="num">-</td><td class="num hi-cyan">241.87 Mbps</td><td class="num hi-green">96.7%</td><td class="num">0.96×</td><td class="num">173.0 MB</td></tr>
-          <tr><td>250M/200ms · 1% 随机丢包 (6秒持续)</td><td class="num">247.5M</td><td class="num">-</td><td class="num hi-cyan">233.83 Mbps</td><td class="num hi-green">94.5%</td><td class="num">1.06×</td><td class="num">167.2 MB · 省重传 1,307 包</td></tr>
-          <tr><td>250M/200ms · 10% 随机丢包 (6秒持续)</td><td class="num">225.0M</td><td class="num">-</td><td class="num hi-cyan">201.95 Mbps</td><td class="num hi-green">89.8%</td><td class="num">1.13×</td><td class="num">144.4 MB · 省重传 8,972 包</td></tr>
-          <tr><td>250M/200ms · 20% 随机丢包 (6秒持续)</td><td class="num">200.0M</td><td class="num">1.9M</td><td class="num hi-cyan">177.33 Mbps</td><td class="num hi-green">88.7%</td><td class="num">1.24×</td><td class="num">126.8 MB · 省重传 14,238 包</td></tr>
-          <tr><td>250M/200ms · 40% 随机丢包 (6秒持续)</td><td class="num">150.0M</td><td class="num">-</td><td class="num hi-cyan">127.75 Mbps</td><td class="num hi-green">85.2%</td><td class="num">1.82×</td><td class="num">91.4 MB · 省重传 15,731 包</td></tr>
-          <tr><td>250M/200ms · 60% 随机丢包 (6秒持续)</td><td class="num">100.0M</td><td class="num">-</td><td class="num hi-cyan">71.11 Mbps</td><td class="num hi-green">71.1%</td><td class="num">2.82×</td><td class="num">50.9 MB · 省重传 19,755 包</td></tr>
-          <tr><td>120M/200ms · 语音通话轻突发 (1.25%, 连丢 5) + 2% 乱序</td><td class="num">118.5M</td><td class="num">73.85M</td><td class="num hi-cyan">117.05 Mbps</td><td class="num hi-green">98.8%</td><td class="num">0.96×</td><td class="num">有效载荷 112.3M vs 42.6M</td></tr>
-          <tr><td>120M/200ms · 视频会议重突发 (均 7.81%, 坏态 50%)</td><td class="num">110.6M</td><td class="num">2.55M</td><td class="num hi-cyan">109.20 Mbps</td><td class="num hi-green">98.7%</td><td class="num">1.02×</td><td class="num">比无 FEC 快 42.8×</td></tr>
-          <tr><td>120M/200ms · 周期连丢 (每 120 包连丢 6 包) + 2% 乱序</td><td class="num">114.0M</td><td class="num">10.09M</td><td class="num hi-cyan">101.67 Mbps</td><td class="num hi-green">89.2%</td><td class="num">1.06×</td><td class="num">比无 FEC 快 10.1×</td></tr>
-          <tr><td>120M/200ms · 无线长衰落 (弱信号持续约 100 包)</td><td class="num">117.8M</td><td class="num">34.48M</td><td class="num hi-cyan">125.29 Mbps</td><td class="num hi-green">106.3%</td><td class="num">0.87×</td><td class="num">有效载荷 109.3M（快 3.6×）</td></tr>
-          <tr><td>250M/200ms · 5 阶段丢包跳变 + 反向 ACK 丢包 0/50/70%</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">164 / 133 / 164M</td><td class="num hi-green">全自动</td><td class="num">1.30–1.42×</td><td class="num">103–127 MB 全程无中断</td></tr>
-          <tr><td>250M/200ms · 50ms 有限尾丢弃路由器队列 (0% 随机丢包)</td><td class="num">250.0M</td><td class="num">169.34M</td><td class="num hi-cyan">238.83 Mbps</td><td class="num hi-green">95.5%</td><td class="num hi-green">1.04×</td><td class="num">成功识别堵车，不乱加冗余</td></tr>
+          <tr><td>250M/200ms · 0% 无损链路 (6秒持续)</td><td class="num">250.0M</td><td class="num">-</td><td class="num hi-cyan">243.86 Mbps</td><td class="num hi-green">97.5%</td><td class="num">0.97×</td><td class="num">174.4 MB</td></tr>
+          <tr><td>250M/200ms · 1% 随机丢包 (6秒持续)</td><td class="num">247.5M</td><td class="num">-</td><td class="num hi-cyan">231.46 Mbps</td><td class="num hi-green">93.5%</td><td class="num">1.07×</td><td class="num">165.6 MB · 省重传 1,320 包</td></tr>
+          <tr><td>250M/200ms · 10% 随机丢包 (6秒持续)</td><td class="num">225.0M</td><td class="num">-</td><td class="num hi-cyan">203.69 Mbps</td><td class="num hi-green">90.5%</td><td class="num">1.16×</td><td class="num">145.7 MB · 省重传 10,167 包</td></tr>
+          <tr><td>250M/200ms · 20% 随机丢包 (6秒持续)</td><td class="num">200.0M</td><td class="num">1.9M</td><td class="num hi-cyan">176.45 Mbps</td><td class="num hi-green">88.2%</td><td class="num">1.25×</td><td class="num">126.2 MB · 省重传 15,724 包</td></tr>
+          <tr><td>250M/200ms · 40% 随机丢包 (6秒持续)</td><td class="num">150.0M</td><td class="num">-</td><td class="num hi-cyan">118.82 Mbps</td><td class="num hi-green">79.2%</td><td class="num">1.83×</td><td class="num">85.0 MB · 省重传 15,157 包</td></tr>
+          <tr><td>250M/200ms · 60% 随机丢包 (6秒持续)</td><td class="num">100.0M</td><td class="num">-</td><td class="num hi-cyan">63.89 Mbps</td><td class="num hi-green">63.9%</td><td class="num">3.26×</td><td class="num">45.7 MB · 省重传 18,937 包</td></tr>
+          <tr><td>120M/200ms · 语音通话轻突发 (1.25%, 连丢 5) + 2% 乱序</td><td class="num">118.5M</td><td class="num">95.26M</td><td class="num hi-cyan">115.78 Mbps</td><td class="num hi-green">97.7%</td><td class="num">0.98×</td><td class="num">有效载荷 114.0M vs 54.0M</td></tr>
+          <tr><td>120M/200ms · 视频会议重突发 (均 7.81%, 坏态 50%)</td><td class="num">110.6M</td><td class="num">0.67M</td><td class="num hi-cyan">95.11 Mbps</td><td class="num hi-green">86.0%</td><td class="num">1.18×</td><td class="num">比无 FEC 快 142×</td></tr>
+          <tr><td>120M/200ms · 周期连丢 (每 120 包连丢 6 包) + 2% 乱序</td><td class="num">114.0M</td><td class="num">3.98M</td><td class="num hi-cyan">94.79 Mbps</td><td class="num hi-green">83.1%</td><td class="num">1.19×</td><td class="num">比无 FEC 快 23.8×</td></tr>
+          <tr><td>120M/200ms · 无线长衰落 (弱信号持续约 100 包)</td><td class="num">117.8M</td><td class="num">14.69M</td><td class="num hi-cyan">117.60 Mbps</td><td class="num hi-green">99.8%</td><td class="num">0.94×</td><td class="num">有效载荷 110.1M（快 8.0×）</td></tr>
+          <tr><td>250M/200ms · 5 阶段丢包跳变 + 反向 ACK 丢包 0/50/70%</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">171 / 173 / 165M</td><td class="num hi-green">全自动</td><td class="num">1.32–1.38×</td><td class="num">128–134 MB 全程无中断</td></tr>
+          <tr><td>250M/200ms · 50ms 有限尾丢弃路由器队列 (0% 随机丢包)</td><td class="num">250.0M</td><td class="num">163.78M</td><td class="num hi-cyan">239.19 Mbps</td><td class="num hi-green">95.7%</td><td class="num hi-green">1.04×</td><td class="num">成功识别堵车，不乱加冗余</td></tr>
         </tbody>
       </table>
     </div>
@@ -1265,25 +1265,25 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 0% 无损</td><td class="num">119.3 ms</td><td class="num">100.1</td><td class="num">100.3</td><td class="num">100.3</td><td class="num hi-green">100.6 ms</td><td class="num">148.8 / 152.7</td><td class="num hi-green">100.0% · 0 延迟代价</td></tr>
-          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 1% 随机丢包</td><td class="num">312.4 ms</td><td class="num">100.2</td><td class="num">118.5</td><td class="num">252.1</td><td class="num hi-cyan">336.0 ms</td><td class="num">372.1 / 376.1</td><td class="num hi-green">94.8% 免重传</td></tr>
-          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 5% 随机丢包</td><td class="num">-</td><td class="num">100.2</td><td class="num">123.7</td><td class="num">248.2</td><td class="num hi-cyan">312.2 ms</td><td class="num">332.2 / 336.3</td><td class="num hi-green">95.0% 免重传</td></tr>
-          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 10% 随机丢包</td><td class="num">564.0 ms</td><td class="num">100.2</td><td class="num">123.3</td><td class="num">268.2</td><td class="num hi-green">359.8 ms</td><td class="num">375.9 / 376.3</td><td class="num hi-green">94.0% · 降 1.6×</td></tr>
-          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 20% 随机丢包</td><td class="num">986.4 ms</td><td class="num">100.5</td><td class="num">122.2</td><td class="num">204.5</td><td class="num hi-green">328.1 ms</td><td class="num">364.0 / 368.0</td><td class="num hi-green">97.0% · 降 3.0×</td></tr>
-          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 40% 随机丢包</td><td class="num">1857.9 ms</td><td class="num">108.3</td><td class="num">141.3</td><td class="num">300.2</td><td class="num hi-cyan">432.1 ms</td><td class="num">468.1 / 472.1</td><td class="num">92.5% · 降 4.3×</td></tr>
-          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 60% 随机丢包</td><td class="num">-</td><td class="num">104.2</td><td class="num">133.6</td><td class="num">323.4</td><td class="num hi-cyan">531.5 ms</td><td class="num">567.4 / 571.4</td><td class="num">93.6% 免重传</td></tr>
-          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 视频会议重突发 (7.81%)</td><td class="num">637.1 ms</td><td class="num">100.2</td><td class="num">111.8</td><td class="num">168.2</td><td class="num hi-green">204.2 ms</td><td class="num">228.2 / 232.2</td><td class="num hi-green">100.0% · 降 3.1×</td></tr>
-          <tr><td>长连接非 FIN 单包 (1KB) · 1% / 20% 随机丢包</td><td class="num">363 / 603</td><td class="num">101.2 / 101.2</td><td class="num">101.2 / 113.4</td><td class="num">101.2 / 195.8</td><td class="num hi-green">101.2 / 202.0</td><td class="num">Max 207.5 ms</td><td class="num hi-green">100.0% · 降 3.0×–3.6×</td></tr>
-          <tr><td>长连接非 FIN 16 包突发 (20KB) @ 20% 随机丢包</td><td class="num">1026.4 ms</td><td class="num">104.8</td><td class="num">113.2</td><td class="num">118.2</td><td class="num hi-green">173.3 ms</td><td class="num">Max 315.8 ms</td><td class="num hi-green">98.3% · 降 5.9×</td></tr>
-          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 20% 随机丢包</td><td class="num">933.2 ms</td><td class="num">100.3</td><td class="num">104.2</td><td class="num">110.1</td><td class="num hi-green">151.8 ms</td><td class="num">Max 219.3 ms</td><td class="num hi-green">100.0% · 降 6.1×</td></tr>
-          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 40% 随机丢包</td><td class="num">2275.1 ms</td><td class="num">100.4</td><td class="num">106.8</td><td class="num">114.6</td><td class="num hi-green">219.3 ms</td><td class="num">Max 267.9 ms</td><td class="num hi-green">99.7% · 降 10.4×</td></tr>
-          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 视频会议重突发</td><td class="num">630.7 ms</td><td class="num">100.3</td><td class="num">103.6</td><td class="num">109.5</td><td class="num hi-green">175.3 ms</td><td class="num">Max 220.0 ms</td><td class="num hi-green">100.0% · 降 3.6×</td></tr>
-          <tr><td>饱和大流与交互流并发 @ 0%+50ms FIFO（大流 205.9M）</td><td class="num">121.9 ms</td><td class="num">100.2</td><td class="num">105.8</td><td class="num">135.6</td><td class="num hi-green">147.4 ms</td><td class="num">Max 168.3 ms</td><td class="num hi-green">无缓冲区膨胀（大流快 16%）</td></tr>
-          <tr><td>饱和大流与交互流并发 @ 20% 丢包（大流 151.4M vs 0.6M）</td><td class="num">1164.6 ms</td><td class="num">191.6</td><td class="num">318.7</td><td class="num">717.8</td><td class="num hi-cyan">794.2 ms</td><td class="num">Max 826.2 ms</td><td class="num hi-green">大流快 252× · P99 降 1.5×</td></tr>
-          <tr><td>模拟 3 阶段网页瀑布流（QUIC 多流）@ 10% / 20% / GE4 (N=100)</td><td class="num">1749 / 1758 / 1521</td><td class="num">619.3–619.5</td><td class="num">622.9–625.5</td><td class="num">620.3–620.5</td><td class="num hi-green">637 / 879 / 652</td><td class="num">下限 600 ms</td><td class="num hi-green">P99 提速 2.00×–2.74×</td></tr>
-          <tr><td>无线重突发 12/150 · Wi-Fi 30ms 黑洞 · 重尾突发</td><td class="num">451–553</td><td class="num">100.3</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">377–401 ms</td><td class="num">吞吐 184–241M</td><td class="num hi-green">80.1%–101.0% 香农</td></tr>
-          <tr><td>跨洋 100M / 350ms RTT / 20% 丢包（单程 175ms）</td><td class="num">-</td><td class="num">175.7</td><td class="num">207.7</td><td class="num">363.2</td><td class="num hi-cyan">515.0 ms</td><td class="num">543.0 / 547.0</td><td class="num hi-green">97.5% 免重传</td></tr>
-          <tr><td>同步卫星 50M / 600ms RTT / 15% 丢包（单程 300ms）</td><td class="num">-</td><td class="num">300.7</td><td class="num">330.4</td><td class="num">444.4</td><td class="num hi-amber">764.8 ms</td><td class="num">793.9 / 797.9</td><td class="num hi-green">98.2% 免重传</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 0% 无损</td><td class="num">119.3 ms</td><td class="num">100.1</td><td class="num">100.3</td><td class="num">100.2</td><td class="num hi-green">100.6 ms</td><td class="num">152.8 / 156.9</td><td class="num hi-green">100.0% · 0 延迟代价</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 1% 随机丢包</td><td class="num">312.5 ms</td><td class="num">100.2</td><td class="num">118.6</td><td class="num">256.0</td><td class="num hi-cyan">336.1 ms</td><td class="num">372.1 / 376.1</td><td class="num hi-green">94.7% 免重传</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 5% 随机丢包</td><td class="num">-</td><td class="num">100.2</td><td class="num">124.5</td><td class="num">236.2</td><td class="num hi-cyan">351.9 ms</td><td class="num">371.9 / 375.9</td><td class="num hi-green">96.0% 免重传</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 10% 随机丢包</td><td class="num">703.0 ms</td><td class="num">100.2</td><td class="num">121.5</td><td class="num">228.1</td><td class="num hi-green">320.3 ms</td><td class="num">356.2 / 360.2</td><td class="num hi-green">96.1% · 降 2.2×</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 20% 随机丢包</td><td class="num">1401.7 ms</td><td class="num">100.3</td><td class="num">120.2</td><td class="num">200.1</td><td class="num hi-green">308.0 ms</td><td class="num">344.0 / 348.0</td><td class="num hi-green">97.3% · 降 4.6×</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 40% 随机丢包</td><td class="num">1913.6 ms</td><td class="num">108.0</td><td class="num">139.0</td><td class="num">280.3</td><td class="num hi-cyan">384.1 ms</td><td class="num">420.1 / 424.5</td><td class="num">92.0% · 降 5.0×</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 60% 随机丢包</td><td class="num">-</td><td class="num">104.4</td><td class="num">133.3</td><td class="num">324.2</td><td class="num hi-cyan">532.2 ms</td><td class="num">568.2 / 572.2</td><td class="num">93.6% 免重传</td></tr>
+          <tr><td>1,000 条交互消息 @ 4ms 间隔 · 视频会议重突发 (7.81%)</td><td class="num">735.5 ms</td><td class="num">100.2</td><td class="num">121.7</td><td class="num">212.2</td><td class="num hi-green">370.8 ms</td><td class="num">381.8 / 385.8</td><td class="num hi-green">96.4% · 降 2.0×</td></tr>
+          <tr><td>长连接非 FIN 单包 (1KB) · 1% / 20% 随机丢包</td><td class="num">363 / 603</td><td class="num">101.2 / 101.2</td><td class="num">101.2 / 102.4</td><td class="num">101.3 / 109.6</td><td class="num hi-green">101.4 / 110.3</td><td class="num">Max 110.3 ms</td><td class="num hi-green">100.0% · 降 3.6×–5.5×</td></tr>
+          <tr><td>长连接非 FIN 16 包突发 (20KB) @ 20% 随机丢包</td><td class="num">1241.8 ms</td><td class="num">106.0</td><td class="num">115.4</td><td class="num">117.8</td><td class="num hi-green">198.5 ms</td><td class="num">Max 341.0 ms</td><td class="num hi-green">98.3% · 降 6.3×</td></tr>
+          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 20% 随机丢包</td><td class="num">1102.4 ms</td><td class="num">100.3</td><td class="num">103.7</td><td class="num">109.3</td><td class="num hi-green">147.3 ms</td><td class="num">Max 220.4 ms</td><td class="num hi-green">100.0% · 降 7.5×</td></tr>
+          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 40% 随机丢包</td><td class="num">2157.7 ms</td><td class="num">100.4</td><td class="num">105.2</td><td class="num">111.5</td><td class="num hi-green">145.4 ms</td><td class="num">Max 220.4 ms</td><td class="num hi-green">100.0% · 降 14.8×</td></tr>
+          <tr><td>60fps 实时视频帧 (每帧 4KB) @ 视频会议重突发</td><td class="num">677.2 ms</td><td class="num">100.3</td><td class="num">103.2</td><td class="num">109.2</td><td class="num hi-green">168.0 ms</td><td class="num">Max 219.2 ms</td><td class="num hi-green">100.0% · 降 4.0×</td></tr>
+          <tr><td>饱和大流与交互流并发 @ 0%+50ms FIFO（大流 206.2M vs 149.8M）</td><td class="num">373.6 ms</td><td class="num">100.3</td><td class="num">105.6</td><td class="num">135.2</td><td class="num hi-green">146.2 ms</td><td class="num">Max 148.9 ms</td><td class="num hi-green">P99 降 2.6× · 大流快 38%</td></tr>
+          <tr><td>饱和大流与交互流并发 @ 20% 丢包（大流 148.2M vs 0.4M）</td><td class="num">926.4 ms</td><td class="num">160.5</td><td class="num">307.3</td><td class="num">748.7</td><td class="num hi-cyan">908.7 ms</td><td class="num">Max 948.7 ms</td><td class="num hi-green">大流快 370×</td></tr>
+          <tr><td>模拟 3 阶段网页瀑布流（QUIC 多流）@ 10% / 20% / GE4 (N=100)</td><td class="num">4312 / 4834 / 4021</td><td class="num">619.5–620.1</td><td class="num">623.0–623.5</td><td class="num">620.4–621.9</td><td class="num hi-green">660 / 663 / 653</td><td class="num">下限 600 ms</td><td class="num hi-green">P99 提速 6.16×–7.29×</td></tr>
+          <tr><td>无线重突发 12/150 · Wi-Fi 30ms 黑洞 · 重尾突发</td><td class="num">385–481</td><td class="num">100.3</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">377–401 ms</td><td class="num">吞吐 192–241M</td><td class="num hi-green">85.9%–100.8% 香农</td></tr>
+          <tr><td>跨洋 100M / 350ms RTT / 20% 丢包（单程 175ms）</td><td class="num">-</td><td class="num">175.6</td><td class="num">201.2</td><td class="num">324.3</td><td class="num hi-cyan">511.8 ms</td><td class="num">539.8 / 543.8</td><td class="num hi-green">97.6% 免重传</td></tr>
+          <tr><td>同步卫星 50M / 600ms RTT / 15% 丢包（单程 300ms）</td><td class="num">-</td><td class="num">300.7</td><td class="num">331.3</td><td class="num">436.5</td><td class="num hi-amber">770.0 ms</td><td class="num">798.0 / 802.0</td><td class="num hi-green">98.2% 免重传</td></tr>
         </tbody>
       </table>
     </div>
@@ -1307,7 +1307,7 @@
           <tr><td><strong>极端 70% 丢包</strong></td><td class="wrap">70% 丢包 + 15% 乱序(200) + 5% 重复包（连续 20,000 个源包）</td><td class="num hi-green">100.000%（20,000 / 20,000）</td><td>通过</td></tr>
           <tr><td><strong>200 万包长跑耐力</strong></td><td class="wrap">100 万包 @ 15% 丢包 + 100 万包 @ 40% 丢包，监测常驻堆内存</td><td class="num hi-green">100.000% &amp; 100.000% · 常驻堆 2.05 MB（1200 字节载荷）</td><td>通过</td></tr>
           <tr><td><strong>边界与异常安全</strong></td><td class="wrap">32 位序号溢出回绕（跨越 2<sup>32</sup>）/ 畸形包与 ±50,000 乱序野包攻击 / 超预算 35% 丢包平滑降级</td><td class="num hi-green">100.0% 回绕 · 0 崩溃 · 64.4% 直达</td><td>通过</td></tr>
-          <tr><td><strong>SIMD 编解码速度</strong></td><td class="wrap">1,400B 载荷，ARM64 NEON 汇编查表乘加（1 / 4 / 8 核，含 AMD64 SSSE3/AVX2 与纯 Go 回退）</td><td class="num hi-cyan">10%: 单核编 22.6 / 解 24.6G · 8 核 56.3 Gbps；50%: 8 核 16.9 Gbps</td><td>通过</td></tr>
+          <tr><td><strong>SIMD 编解码速度</strong></td><td class="wrap">1,400B 载荷，ARM64 NEON 汇编查表乘加（1 / 4 / 8 核，含 AMD64 SSSE3/AVX2 与纯 Go 回退）</td><td class="num hi-cyan">10%: 单核编 21.6 / 解 22.5G · 8 核 53.4 Gbps；50%: 8 核 15.1 Gbps</td><td>通过</td></tr>
         </tbody>
       </table>
     </div>
@@ -1323,18 +1323,18 @@
     <div class="bug-card">
       <h4>坑 1：刚接好 FEC 时，开 FEC 吞吐反而比不开还慢</h4>
       <p><strong>原因</strong>：<code>quic-go</code> 默认拥塞控制是 NewReno，只要丢包就把拥塞窗口砍半，发了修复包等于发得更多、碰到的丢包更多、窗口被砍得更惨。<br/>
-      <strong>解决</strong>：完整实现适配 FEC 的 BBRv2，并与 <code>MarkFECRecovered</code> 打通。</p>
+      <strong>解决</strong>：完整实现适配 FEC 的 BBRv3，并与 <code>MarkFECRecovered</code> 打通。</p>
     </div>
 
     <div class="bug-card">
       <h4>坑 2：20% 丢包 6 秒长跑时，偶发锁死在 15 Mbps 不动</h4>
-      <p><strong>原因</strong>：早期写的 BBRv2 10 槽最大带宽滤波器 <code>bwWindow[10]</code> 每隔 <code>10 ms</code> 就往后挪一格，而不是每过 1 个 RTT 挪一格！在 200 ms RTT 下，10 格只够存 <code>100 ms</code>（半个 RTT）。只要路上稍微卡顿 100 ms，10 个槽全被低速样本覆盖，把 <code>maxBW</code> 永久锁死在 15 Mbps。<br/>
+      <p><strong>原因</strong>：早期写的 BBRv3 10 槽最大带宽滤波器 <code>bwWindow[10]</code> 每隔 <code>10 ms</code> 就往后挪一格，而不是每过 1 个 RTT 挪一格！在 200 ms RTT 下，10 格只够存 <code>100 ms</code>（半个 RTT）。只要路上稍微卡顿 100 ms，10 个槽全被低速样本覆盖，把 <code>maxBW</code> 永久锁死在 15 Mbps。<br/>
       <strong>解决</strong>：改为严格按 <code>roundCount % 10</code> 索引，同一 RTT 轮次内只保留最大值。修完后同一个曾经停滞的随机测试样本吞吐直接从 <strong>15.4 Mbps 跳到 168–172 Mbps（85% 香农）</strong>。</p>
     </div>
 
     <div class="bug-card">
       <h4>坑 3：50 ms 有限路由器队列（0% 随机丢包）下，总发包量膨胀到 2.59 倍</h4>
-      <p><strong>原因</strong>：三件事撞到了一起——① 原 BBRv2 的 RTT 膨胀阈值设在 <code>1.6× minRTT</code>（200 ms 下要排队 +120 ms 才报警，50 ms 队列早就满溢丢包了根本触发不了）；② 自动 FEC 把队列满溢丢包当成了无线随机丢包拼命加冗余；③ 丢包率是全局累计均值，启动期堵一次车就一直忘不掉。<br/>
+      <p><strong>原因</strong>：三件事撞到了一起——① 原 BBRv3 的 RTT 膨胀阈值设在 <code>1.6× minRTT</code>（200 ms 下要排队 +120 ms 才报警，50 ms 队列早就满溢丢包了根本触发不了）；② 自动 FEC 把队列满溢丢包当成了无线随机丢包拼命加冗余；③ 丢包率是全局累计均值，启动期堵一次车就一直忘不掉。<br/>
       <strong>解决</strong>：引入公式 8 的平滑 Logistic 权重 <code>w_rand</code> + 每 64 包滑窗 EWMA 丢包率。改完后同一测试吞吐从 164M 升到 <strong>244.3 Mbps（97.7% 带宽）</strong>，发包倍率从 <strong>2.59× 降到 1.06×</strong>。</p>
     </div>
 
@@ -1353,7 +1353,7 @@
     <div class="bug-card">
       <h4>坑 6–8：测试与协议细节上的三个坑</h4>
       <ul>
-        <li><strong>握手期跳过延迟污染 MinRTT</strong>：测试链路早期为了加速握手跳过了单程延迟，结果 BBRv2 把 <code>MinRTT</code> 记成了 <code>0.2 ms</code>。改为握手期只免丢包、始终保留真实单程延迟。</li>
+        <li><strong>握手期跳过延迟污染 MinRTT</strong>：测试链路早期为了加速握手跳过了单程延迟，结果 BBRv3 把 <code>MinRTT</code> 记成了 <code>0.2 ms</code>。改为握手期只免丢包、始终保留真实单程延迟。</li>
         <li><strong>RFC 9002 乱序 3 包阈值导致 99% 虚假重传</strong>：250 Mbps 下 3 个包只要 0.15 ms，远早于 1-RTT 恢复通知。改为禁用包数阈值并给 <code>1.375× RTT</code> 时间宽限。</li>
         <li><strong>链路模拟器计费顺序 Bug</strong>：曾一度在新建测试模拟器中误把丢掉的包跳过 250 Mbps 序列化计费，导致高丢包下测出 &gt;100% 香农的假象；发现后立刻修正为先上物理线缆计费再经历丢包，全部重跑核验。</li>
       </ul>
@@ -1371,7 +1371,7 @@
           <li><code>internal/fec/gf256.go</code>, <code>gf256_arm64.s</code>, <code>gf256_amd64.s</code> — GF(2<sup>8</sup>) 查表与 NEON / SSSE3+AVX2 向量乘加、XOR 核心（含纯 Go 回退）</li>
           <li><code>internal/fec/engine.go</code> — Braid 编解码器、<code>ConfigForLoss</code> 连续解析公式、长短窗调度与突发尾补发</li>
           <li><code>internal/wire/fec_frame.go</code>, <code>frame_type.go</code>, <code>frame_parser.go</code>, <code>transport_parameters.go</code> — <code>0xff0f</code> 握手协商与 <code>0xfe01/0xfe02/0xfe03</code> 加密帧</li>
-          <li><code>internal/congestion/bbrv2_sender.go</code> — 对齐 IETF BBRv3 的拥塞控制（<code>Drain 0.35</code>、<code>ProbeBW_DOWN 0.90</code>、15% headroom、指数 <code>ProbeUp</code>、随机化 <code>ProbeCruise</code>、L4S <code>ecnAlpha</code> 与 FEC 排队解耦；提供 <code>BBRv3Sender</code> 别名）</li>
+          <li><code>internal/congestion/bbrv3_sender.go</code> — IETF BBRv3 拥塞控制（<code>Drain 0.35</code>、<code>ProbeBW_DOWN 0.90</code>、15% headroom、指数 <code>ProbeUp</code>、随机化 <code>ProbeCruise</code>、L4S <code>ecnAlpha</code> 与 FEC 排队解耦）</li>
           <li><code>internal/ackhandler/sent_packet_handler.go</code>, <code>wire_loss.go</code>, <code>sent_packet_history.go</code> — <code>MarkFECRecovered</code>、ACK-Gap 实时物理丢包、活跃窗口 EWMA 融合与等效样本量 <code>N_eff</code></li>
           <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 密钥导出、单侧 1.0σ UCB 冗余调度、突发定时器与统计计数</li>
         </ul>
@@ -1379,7 +1379,7 @@
       <div class="card">
         <h3>Go 接入示例</h3>
         <pre><code>cfg := &amp;quic.Config{
-    EnableBBRv2: true, // 启用内置 BBRv3 拥塞控制（保留 EnableBBRv2 兼容字段名）
+    EnableBBRv3: true, // 启用内置 BBRv3 拥塞控制
     EnableFEC:   true, // 握手协商加密 1-RTT 自适应 FEC（公式 8 + ConfigForLoss）
 
     // 高带宽高延迟链路建议把收发窗口开到 >= 2.5 倍 BDP
@@ -1396,7 +1396,7 @@
       <ol style="margin:6px 0 0;">
         <li><strong>600 ms 卫星链路（15% 丢包）与 300 ms / 50% 极高丢包的最后 1%–5% 尾部</strong>：全自适应模式下 P50 紧贴单程物理延迟（只多 0.7–12 ms），且 81%–98.2% 的消息免重传；但最极端的连续丢包簇仍会回退到一次 QUIC 1.375× RTT 时间重传兜底。</li>
         <li><strong>超短冷启动突发（总时长 &lt; 1 RTT）</strong>：连接刚建立、首批 12 个 ACK 尚未返回前的首个 RTT 内，自适应控制器以 <code>initialAdaptiveLoss = 0.08</code>（约 16% 冗余）启动；若在首个 RTT 内就遭遇 40%+ 极端丢包且连接在 1.5 RTT 内即结束（如 300 ms 仅发 300 个 Datagram），需等首个 ACK 间隙返回后才抬升至对应冗余。</li>
-        <li><strong>超过 255 个包的秒级大断网</strong>：修复包头里的窗口长度 <code>WinLen</code> 只占 1 个字节（最大 255），因此单靠 FEC 零重传最多能扛住约 150 个包的连续全丢；更长断网交回底层 QUIC 重传兜底，不会丢数据也不会断连。（算力方面已内置 ARM64 NEON 与 AMD64 SSSE3/AVX2 汇编加速，10% 丢包下实测单核编解码 22.6 / 24.6 Gbps、8 核聚合 56.3 Gbps，其余平台自动回退至纯 Go。）</li>
+        <li><strong>超过 255 个包的秒级大断网</strong>：修复包头里的窗口长度 <code>WinLen</code> 只占 1 个字节（最大 255），因此单靠 FEC 零重传最多能扛住约 150 个包的连续全丢；更长断网交回底层 QUIC 重传兜底，不会丢数据也不会断连。（算力方面已内置 ARM64 NEON 与 AMD64 SSSE3/AVX2 汇编加速，10% 丢包下实测单核编解码 21.6 / 22.5 Gbps、8 核聚合 53.4 Gbps，其余平台自动回退至纯 Go。）</li>
       </ol>
     </div>
   </section>

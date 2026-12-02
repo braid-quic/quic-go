@@ -112,7 +112,7 @@ func runStreamLatencyBench(
 		MaxStreamReceiveWindow:         64 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 48 * 1024 * 1024,
 		MaxConnectionReceiveWindow:     96 * 1024 * 1024,
-		EnableBBRv2:                    true,
+		EnableBBRv3:                    true,
 		EnableFEC:                      enableFEC,
 		DisablePathMTUDiscovery:        true,
 	}
@@ -214,7 +214,7 @@ func runStreamLatencyBench(
 				}
 			}
 		}()
-		// Let bulk flow ramp up into steady-state congestion/BBRv2 ProbeBW before starting latency probes
+		// Let bulk flow ramp up into steady-state congestion/BBRv3 ProbeBW before starting latency probes
 		time.Sleep(1500 * time.Millisecond)
 	}
 
@@ -223,7 +223,7 @@ func runStreamLatencyBench(
 	_, err = pst.Write([]byte{0x01})
 	require.NoError(t, err)
 
-	// Warmup 20 messages to ensure FEC & BBRv2 are active
+	// Warmup 20 messages to ensure FEC & BBRv3 are active
 	msg := make([]byte, msgBytes)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -295,11 +295,11 @@ func TestP99_1_FullSpectrum_HighSample_250M_200ms(t *testing.T) {
 	for i, tc := range cases {
 		if tc.doOff {
 			sOff := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, tc.loss, tc.cfg, false, 0, 1000, 1000, 4*time.Millisecond, false, int64(9100+i))
-			t.Logf("%-20s | BBRv2 OFF  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
+			t.Logf("%-20s | BBRv3 OFF  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
 				tc.name, sOff.p50, sOff.avg, sOff.p90, sOff.p95, sOff.p99, sOff.p999, sOff.maxMs, sOff.noRetxPct, sOff.fecRec)
 		}
 		sOn := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, tc.loss, tc.cfg, true, tc.c, 1000, 1000, 4*time.Millisecond, false, int64(9100+i))
-		t.Logf("%-20s | BBRv2+FEC  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
+		t.Logf("%-20s | BBRv3+FEC  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
 			tc.name, sOn.p50, sOn.avg, sOn.p90, sOn.p95, sOn.p99, sOn.p999, sOn.maxMs, sOn.noRetxPct, sOn.fecRec)
 	}
 }
@@ -347,20 +347,20 @@ func TestP99_3_LatencyUnderLoad_Bufferbloat_And_60fpsVideo(t *testing.T) {
 	fifo50 := func(l *flexibleLinkConn) { l.maxQueueDelay = 50 * time.Millisecond }
 	sOffFifo := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, 0.0, fifo50, false, 0.0, 500, 512, 8*time.Millisecond, true, 9301)
 	t.Logf("%-33s | %-13s | %7.1fM | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f",
-		"0% Loss + 50ms FIFO + Bulk", "BBRv2 OFF", sOffFifo.bulkMbps, sOffFifo.p50, sOffFifo.avg, sOffFifo.p95, sOffFifo.p99, sOffFifo.maxMs)
+		"0% Loss + 50ms FIFO + Bulk", "BBRv3 OFF", sOffFifo.bulkMbps, sOffFifo.p50, sOffFifo.avg, sOffFifo.p95, sOffFifo.p99, sOffFifo.maxMs)
 
 	sAutoFifo := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, 0.0, fifo50, true, 0.0, 500, 512, 8*time.Millisecond, true, 9301)
 	t.Logf("%-33s | %-13s | %7.1fM | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f",
-		"0% Loss + 50ms FIFO + Bulk", "BBRv2+AutoFEC", sAutoFifo.bulkMbps, sAutoFifo.p50, sAutoFifo.avg, sAutoFifo.p95, sAutoFifo.p99, sAutoFifo.maxMs)
+		"0% Loss + 50ms FIFO + Bulk", "BBRv3+AutoFEC", sAutoFifo.bulkMbps, sAutoFifo.p50, sAutoFifo.avg, sAutoFifo.p95, sAutoFifo.p99, sAutoFifo.maxMs)
 
 	// P3B: 20% random loss under concurrent bulk stream!
 	sOff20 := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, 0.20, nil, false, 0.0, 500, 512, 8*time.Millisecond, true, 9302)
 	t.Logf("%-33s | %-13s | %7.1fM | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f",
-		"20% Loss + Saturating Bulk", "BBRv2 OFF", sOff20.bulkMbps, sOff20.p50, sOff20.avg, sOff20.p95, sOff20.p99, sOff20.maxMs)
+		"20% Loss + Saturating Bulk", "BBRv3 OFF", sOff20.bulkMbps, sOff20.p50, sOff20.avg, sOff20.p95, sOff20.p99, sOff20.maxMs)
 
 	sOn20 := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, 0.20, nil, true, 0.40, 500, 512, 8*time.Millisecond, true, 9302)
 	t.Logf("%-33s | %-13s | %7.1fM | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f",
-		"20% Loss + Saturating Bulk", "BBRv2+FEC", sOn20.bulkMbps, sOn20.p50, sOn20.avg, sOn20.p95, sOn20.p99, sOn20.maxMs)
+		"20% Loss + Saturating Bulk", "BBRv3+FEC", sOn20.bulkMbps, sOn20.p50, sOn20.avg, sOn20.p95, sOn20.p99, sOn20.maxMs)
 
 	t.Log("=========================================================================================================================")
 	t.Log("P4: REAL-TIME 60FPS VIDEO STREAMING (300 frames x 4 KB @ 16.6 ms, 250 Mbps / 200 ms RTT, Speed-of-Light = 100 ms)")
@@ -382,10 +382,10 @@ func TestP99_3_LatencyUnderLoad_Bufferbloat_And_60fpsVideo(t *testing.T) {
 	}
 	for i, vc := range vCases {
 		vOff := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, vc.loss, vc.cfg, false, 0, 300, 4096, 16667*time.Microsecond, false, int64(9400+i))
-		t.Logf("%-18s | BBRv2 OFF  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
+		t.Logf("%-18s | BBRv3 OFF  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
 			vc.name, vOff.p50, vOff.avg, vOff.p95, vOff.p99, vOff.maxMs, vOff.noRetxPct, vOff.fecRec)
 		vOn := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, vc.loss, vc.cfg, true, vc.c, 300, 4096, 16667*time.Microsecond, false, int64(9400+i))
-		t.Logf("%-18s | BBRv2+FEC  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
+		t.Logf("%-18s | BBRv3+FEC  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
 			vc.name, vOn.p50, vOn.avg, vOn.p95, vOn.p99, vOn.maxMs, vOn.noRetxPct, vOn.fecRec)
 	}
 }

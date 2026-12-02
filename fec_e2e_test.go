@@ -300,12 +300,12 @@ func TestFECE2ELossyDatagramRecovery(t *testing.T) {
 }
 
 // Test 4: Real Encrypted QUIC Stream Transfer (256 KB) under 10%, 25%, and 40% Loss + 60 ms RTT!
-// Compares: Default NewReno (FEC OFF) vs BBRv2 (FEC OFF) vs BBRv2 + Encrypted 1-RTT Braid-QUIC (FEC ON).
+// Compares: Default NewReno (FEC OFF) vs BBRv3 (FEC OFF) vs BBRv3 + Encrypted 1-RTT Braid-QUIC (FEC ON).
 func TestFECE2ELossyStreamSpeedup(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running stress test, skipped with -short")
 	}
-	runStream := func(loss float64, enableBBRv2, enableFEC bool) (dur time.Duration, fecRec, repSent, retxSaved, pktsLost uint64) {
+	runStream := func(loss float64, enableBBRv3, enableFEC bool) (dur time.Duration, fecRec, repSent, retxSaved, pktsLost uint64) {
 		serverTLS := generateTestTLSConfig(t)
 		clientTLS := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"braid-quic-test"}}
 
@@ -320,7 +320,7 @@ func TestFECE2ELossyStreamSpeedup(t *testing.T) {
 		defer cliTr.Close()
 
 		cfg := &Config{
-			EnableBBRv2:             enableBBRv2,
+			EnableBBRv3:             enableBBRv3,
 			EnableFEC:               enableFEC,
 			DisablePathMTUDiscovery: true,
 		}
@@ -399,7 +399,7 @@ func TestFECE2ELossyStreamSpeedup(t *testing.T) {
 		durReno, _, _, _, lostReno := runStream(tc.loss, false, false)
 		durBBR, _, _, _, lostBBR := runStream(tc.loss, true, false)
 		durBBRFEC, fecRec, repSent, retxSaved, lostFEC := runStream(tc.loss, true, true)
-		t.Logf("[%s | 256KB] NewReno: %v (Lost=%d) | BBRv2: %v (Lost=%d) | BBRv2+FEC: %v (%.2fx vs Reno, Repairs=%d, FECRec=%d, RetxSaved=%d, Lost=%d)",
+		t.Logf("[%s | 256KB] NewReno: %v (Lost=%d) | BBRv3: %v (Lost=%d) | BBRv3+FEC: %v (%.2fx vs Reno, Repairs=%d, FECRec=%d, RetxSaved=%d, Lost=%d)",
 			tc.name,
 			durReno.Round(time.Millisecond), lostReno,
 			durBBR.Round(time.Millisecond), lostBBR,
@@ -455,14 +455,14 @@ func TestFEC_QlogNoPanic(t *testing.T) {
 
 	srvCfg := &Config{
 		EnableDatagrams:         true,
-		EnableBBRv2:             true,
+		EnableBBRv3:             true,
 		EnableFEC:               true,
 		DisablePathMTUDiscovery: true,
 		Tracer:                  makeTracer(&srvLog),
 	}
 	cliCfg := &Config{
 		EnableDatagrams:         true,
-		EnableBBRv2:             true,
+		EnableBBRv3:             true,
 		EnableFEC:               true,
 		DisablePathMTUDiscovery: true,
 		Tracer:                  makeTracer(&cliLog),
@@ -583,7 +583,7 @@ func TestFEC_NoDuplicateDatagramOnDelayedSource(t *testing.T) {
 
 	cfg := &Config{
 		EnableDatagrams:         true,
-		EnableBBRv2:             true,
+		EnableBBRv3:             true,
 		EnableFEC:               true,
 		DisablePathMTUDiscovery: true,
 	}
@@ -654,10 +654,10 @@ func TestFEC_NoDuplicateDatagramOnDelayedSource(t *testing.T) {
 	require.Equal(t, numDgrams, len(counts), "expected all %d unique DATAGRAMs delivered", numDgrams)
 }
 
-// TestFEC_BBRv2FECModeOnlyAfterNegotiation verifies that BBRv2 does NOT activate FEC mode
+// TestFEC_BBRv3FECModeOnlyAfterNegotiation verifies that BBRv3 does NOT activate FEC mode
 // merely because local Config.EnableFEC is true; it activates only when the peer also
 // negotiates enable_fec during the handshake.
-func TestFEC_BBRv2FECModeOnlyAfterNegotiation(t *testing.T) {
+func TestFEC_BBRv3FECModeOnlyAfterNegotiation(t *testing.T) {
 	serverTLS := generateTestTLSConfig(t)
 	clientTLS := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"braid-quic-test"}}
 
@@ -675,12 +675,12 @@ func TestFEC_BBRv2FECModeOnlyAfterNegotiation(t *testing.T) {
 		defer cliTr.Close()
 
 		srvCfg := &Config{
-			EnableBBRv2:             true,
+			EnableBBRv3:             true,
 			EnableFEC:               serverEnableFEC,
 			DisablePathMTUDiscovery: true,
 		}
 		cliCfg := &Config{
-			EnableBBRv2:             true,
+			EnableBBRv3:             true,
 			EnableFEC:               true,
 			DisablePathMTUDiscovery: true,
 		}
@@ -713,15 +713,15 @@ func TestFEC_BBRv2FECModeOnlyAfterNegotiation(t *testing.T) {
 		return
 	}
 
-	// Peer does NOT support FEC: BBRv2 must stay in standard mode (fecMode=false).
+	// Peer does NOT support FEC: BBRv3 must stay in standard mode (fecMode=false).
 	remoteNo, activeNo, ccModeNo := checkCase(false)
 	require.False(t, remoteNo, "peer without EnableFEC should report SupportsFEC.Remote=false")
 	require.False(t, activeNo, "FEC controller must not activate when peer did not negotiate FEC")
-	require.False(t, ccModeNo, "BBRv2 fecMode must remain false when peer did not negotiate FEC")
+	require.False(t, ccModeNo, "BBRv3 fecMode must remain false when peer did not negotiate FEC")
 
-	// Peer DOES support FEC: BBRv2 activates FEC mode after handshake negotiation.
+	// Peer DOES support FEC: BBRv3 activates FEC mode after handshake negotiation.
 	remoteYes, activeYes, ccModeYes := checkCase(true)
 	require.True(t, remoteYes, "peer with EnableFEC should report SupportsFEC.Remote=true")
 	require.True(t, activeYes, "FEC controller should activate after both peers negotiate FEC")
-	require.True(t, ccModeYes, "BBRv2 fecMode should become true after both peers negotiate FEC")
+	require.True(t, ccModeYes, "BBRv3 fecMode should become true after both peers negotiate FEC")
 }

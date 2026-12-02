@@ -13,7 +13,7 @@ import (
 
 // bbrTestDriver sends and acknowledges one packet per step on a fake clock.
 type bbrTestDriver struct {
-	b        *BBRv2Sender
+	b        *BBRv3Sender
 	rttStats *utils.RTTStats
 	now      monotime.Time
 	pn       protocol.PacketNumber
@@ -21,7 +21,7 @@ type bbrTestDriver struct {
 
 func newBBRTestDriver(fecMode bool) *bbrTestDriver {
 	d := &bbrTestDriver{rttStats: utils.NewRTTStats(), now: monotime.Time(time.Hour)}
-	d.b = NewBBRv2Sender(d.rttStats, 1200, fecMode, nil)
+	d.b = NewBBRv3Sender(d.rttStats, 1200, fecMode, nil)
 	d.b.clock = func() monotime.Time { return d.now }
 	return d
 }
@@ -40,7 +40,7 @@ func (d *bbrTestDriver) step(interval, rtt time.Duration, size protocol.ByteCoun
 // ProbeRTT, and the new minRTT must come from samples taken while the queue is drained.
 // Before the fix the expired value was overwritten in place with a standing-queue sample,
 // which also refreshed the timestamp, so ProbeRTT could never be entered.
-func TestBBRv2ProbeRTTRefreshesExpiredMinRTT(t *testing.T) {
+func TestBBRv3ProbeRTTRefreshesExpiredMinRTT(t *testing.T) {
 	const interval = 25 * time.Millisecond
 	d := newBBRTestDriver(false)
 
@@ -76,7 +76,7 @@ func TestBBRv2ProbeRTTRefreshesExpiredMinRTT(t *testing.T) {
 
 // The delivery-rate estimate must count the bytes that were acknowledged. Counting a
 // full-sized datagram per ACK overestimates a flow of small packets several times over.
-func TestBBRv2BandwidthCountsAckedBytes(t *testing.T) {
+func TestBBRv3BandwidthCountsAckedBytes(t *testing.T) {
 	const interval = 25 * time.Millisecond
 	large, small := newBBRTestDriver(false), newBBRTestDriver(false)
 	for range 20 {
@@ -87,7 +87,7 @@ func TestBBRv2BandwidthCountsAckedBytes(t *testing.T) {
 	require.InDelta(t, float64(large.b.maxBW)/10, float64(small.b.maxBW), float64(large.b.maxBW)/100)
 }
 
-func TestBBRv2OneBackoffPerRound(t *testing.T) {
+func TestBBRv3OneBackoffPerRound(t *testing.T) {
 	d := newBBRTestDriver(false)
 	b := d.b
 	b.mode = bbrProbeBW
@@ -105,7 +105,7 @@ func TestBBRv2OneBackoffPerRound(t *testing.T) {
 	require.Equal(t, Bandwidth(float64(afterBurst)*expectedFactor), b.bwLo)
 }
 
-func TestBBRv2StartupGrowthRequiresWindowUsage(t *testing.T) {
+func TestBBRv3StartupGrowthRequiresWindowUsage(t *testing.T) {
 	d := newBBRTestDriver(true)
 	initial := d.b.GetCongestionWindow()
 	d.rttStats.UpdateRTT(100*time.Millisecond, 0)
@@ -125,7 +125,7 @@ func TestBBRv2StartupGrowthRequiresWindowUsage(t *testing.T) {
 	require.Greater(t, d.b.GetCongestionWindow(), initial)
 }
 
-func TestBBRv2AckOnlyPacketsPreservePacingBudget(t *testing.T) {
+func TestBBRv3AckOnlyPacketsPreservePacingBudget(t *testing.T) {
 	d := newBBRTestDriver(true)
 	b := d.b
 	mss := b.maxDatagramSize
@@ -154,7 +154,7 @@ func TestBBRv2AckOnlyPacketsPreservePacingBudget(t *testing.T) {
 	require.True(t, b.HasPacingBudget(deadline))
 }
 
-func TestBBRv2DrainResetsCycleStart(t *testing.T) {
+func TestBBRv3DrainResetsCycleStart(t *testing.T) {
 	d := newBBRTestDriver(true)
 	b := d.b
 	// Advance time well past 2*minRTT during Startup so an unreset cycleStart would
@@ -179,7 +179,7 @@ func TestBBRv2DrainResetsCycleStart(t *testing.T) {
 	require.Equal(t, bbrDrain, b.mode, "Drain must not exit prematurely while inflight > BDP")
 }
 
-func TestBBRv2ProbeRTTWaitsForDrainBeforeSampling(t *testing.T) {
+func TestBBRv3ProbeRTTWaitsForDrainBeforeSampling(t *testing.T) {
 	const rtt = 250 * time.Millisecond
 	d := newBBRTestDriver(false)
 	b := d.b
@@ -221,7 +221,7 @@ func TestBBRv2ProbeRTTWaitsForDrainBeforeSampling(t *testing.T) {
 	require.Equal(t, rtt+10*time.Millisecond, b.minRTT)
 }
 
-func TestBBRv2HighWireLossCompensationClamped(t *testing.T) {
+func TestBBRv3HighWireLossCompensationClamped(t *testing.T) {
 	d := newBBRTestDriver(true)
 	d.b.SetWireLossRate(0.80) // > 0.75 transient spike must clamp to 0.72, not turn off compensation
 	for range 20 {
@@ -232,7 +232,7 @@ func TestBBRv2HighWireLossCompensationClamped(t *testing.T) {
 	require.InDelta(t, float64(expected), float64(d.b.maxBW), float64(expected)*0.05)
 }
 
-func TestBBRv2StartupExitsImmediatelyOnSustainedLoss(t *testing.T) {
+func TestBBRv3StartupExitsImmediatelyOnSustainedLoss(t *testing.T) {
 	d := newBBRTestDriver(false)
 	b := d.b
 	b.maxBW = BandwidthFromDelta(30_000_000, time.Second)
@@ -245,7 +245,7 @@ func TestBBRv2StartupExitsImmediatelyOnSustainedLoss(t *testing.T) {
 	require.Equal(t, bbrDrainPacingGain, b.pacingGain)
 }
 
-func TestBBRv2AdaptsToSuddenBandwidthDropWithRTTInflation(t *testing.T) {
+func TestBBRv3AdaptsToSuddenBandwidthDropWithRTTInflation(t *testing.T) {
 	d := newBBRTestDriver(true)
 	b := d.b
 	b.mode = bbrProbeBW

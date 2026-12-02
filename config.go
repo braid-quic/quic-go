@@ -153,7 +153,7 @@ func populateConfig(config *Config) *Config {
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
 		EnableFEC:                        config.EnableFEC,
 		OmitFECTransportParam:            config.OmitFECTransportParam,
-		EnableBBRv2:                      config.EnableBBRv2,
+		EnableBBRv3:                      config.EnableBBRv3,
 		Allow0RTT:                        config.Allow0RTT,
 		Tracer:                           config.Tracer,
 		MaxDatagramFrameSize:             config.MaxDatagramFrameSize,

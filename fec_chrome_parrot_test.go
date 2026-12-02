@@ -35,13 +35,13 @@ func TestFECChromeParrotPostHandshakeActivation(t *testing.T) {
 		OmitMaxDatagramFrameSize: true,
 		EnableFEC:                true,
 		OmitFECTransportParam:    true,
-		EnableBBRv2:              true,
+		EnableBBRv3:              true,
 	}
 	cliCfg := &Config{
 		ChromeParrot:    true,
 		EnableDatagrams: true,
 		EnableFEC:       true,
-		EnableBBRv2:     true,
+		EnableBBRv3:     true,
 	}
 
 	ln, err := srvTr.Listen(generateTestTLSConfig(t), srvCfg)

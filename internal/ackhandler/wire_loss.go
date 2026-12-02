@@ -78,7 +78,7 @@ func (e *wireLossEstimator) acknowledge(ack *wire.AckFrame) {
 // rateAndEffSamples returns the unbiased physical wire-loss EWMA p_hat and the exact
 // variance-equivalent effective sample size N_eff = 1 / sum(w_i^2 / n_i) behind it,
 // so adaptive FEC can add a closed-form statistical estimation margin z_est * sqrt(p(1-p)/N_eff)
-// without biasing BBRv2's unbiased delivery-rate compensation.
+// without biasing BBRv3's unbiased delivery-rate compensation.
 func (e *wireLossEstimator) rateAndEffSamples() (float64, float64) {
 	const alpha = 0.35
 	var rate float64

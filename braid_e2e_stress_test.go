@@ -170,7 +170,7 @@ func (l *flexibleLinkConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 // runSustainedThroughput runs a continuous timed encrypted QUIC stream:
-//   - warmupDur (e.g. 2.0s): allows BBRv2 to finish Startup + Drain and enter ProbeBW
+//   - warmupDur (e.g. 2.0s): allows BBRv3 to finish Startup + Drain and enter ProbeBW
 //   - measureDur (e.g. 6.0s): measures sustained steady-state goodput, wire ratio, and FEC stats
 func runSustainedThroughput(
 	t *testing.T,
@@ -178,7 +178,7 @@ func runSustainedThroughput(
 	oneWay time.Duration,
 	fwdLoss, revLoss float64,
 	configureCli func(*flexibleLinkConn),
-	enableBBRv2, enableFEC bool,
+	enableBBRv3, enableFEC bool,
 	redundancy float64,
 	warmupDur, measureDur time.Duration,
 	seed int64,
@@ -208,7 +208,7 @@ func runSustainedThroughput(
 		MaxStreamReceiveWindow:         64 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 48 * 1024 * 1024,
 		MaxConnectionReceiveWindow:     96 * 1024 * 1024,
-		EnableBBRv2:                    enableBBRv2,
+		EnableBBRv3:                    enableBBRv3,
 		EnableFEC:                      enableFEC,
 		DisablePathMTUDiscovery:        true,
 	}
@@ -529,7 +529,7 @@ func TestBraid_E5_RealisticHTTP3MixedTraffic(t *testing.T) {
 			MaxStreamReceiveWindow:         32 * 1024 * 1024,
 			InitialConnectionReceiveWindow: 32 * 1024 * 1024,
 			MaxConnectionReceiveWindow:     64 * 1024 * 1024,
-			EnableBBRv2:                    true,
+			EnableBBRv3:                    true,
 			EnableFEC:                      enableFEC,
 			DisablePathMTUDiscovery:        true,
 		}
@@ -620,15 +620,15 @@ func TestBraid_E5_RealisticHTTP3MixedTraffic(t *testing.T) {
 		return
 	}
 
-	_, avgOff15, _, _ := runMixed("BEC 15% | BBRv2 OFF (ARQ)", 0.15, nil, false, 0, 8501)
-	_, avgOn15, _, _ := runMixed("BEC 15% | BBRv2 + Braid-QUIC", 0.15, nil, true, 0.30, 8501)
+	_, avgOff15, _, _ := runMixed("BEC 15% | BBRv3 OFF (ARQ)", 0.15, nil, false, 0, 8501)
+	_, avgOn15, _, _ := runMixed("BEC 15% | BBRv3 + Braid-QUIC", 0.15, nil, true, 0.30, 8501)
 	require.Less(t, avgOn15, avgOff15)
 
 	ge4Cfg := func(l *flexibleLinkConn) {
 		l.useGE, l.pG2B, l.pB2G, l.epsG, l.epsB = true, 0.05, 0.75, 0.05, 0.50
 	}
-	_, avgOffGE4, _, _ := runMixed("GE4 Heavy | BBRv2 OFF (ARQ)", 0, ge4Cfg, false, 0, 8502)
-	_, avgOnGE4, _, _ := runMixed("GE4 Heavy | BBRv2 + Braid-QUIC", 0, ge4Cfg, true, 0.24, 8502)
+	_, avgOffGE4, _, _ := runMixed("GE4 Heavy | BBRv3 OFF (ARQ)", 0, ge4Cfg, false, 0, 8502)
+	_, avgOnGE4, _, _ := runMixed("GE4 Heavy | BBRv3 + Braid-QUIC", 0, ge4Cfg, true, 0.24, 8502)
 	require.Less(t, avgOnGE4, avgOffGE4)
 }
 
@@ -657,8 +657,8 @@ func TestBraid_E6_FiniteFIFOBottleneck_CongestionDecoupling(t *testing.T) {
 		true, true, 0.0, // Auto-Adaptive FEC
 		1500*time.Millisecond, 5*time.Second, 8601,
 	)
-	t.Logf("  BBRv2 OFF (No FEC) | Goodput=%6.2f Mbps (%5.1f%%) | Wire=%.2fx | Lost=%d", mbpsOff, shOff, wrOff, plOff)
-	t.Logf("  BBRv2 + Auto-FEC   | Goodput=%6.2f Mbps (%5.1f%%) | Wire=%.2fx | FECRec=%d | Saved=%d/%d", mbpsAuto, shAuto, wrAuto, frecAuto, rsAuto, plAuto)
+	t.Logf("  BBRv3 OFF (No FEC) | Goodput=%6.2f Mbps (%5.1f%%) | Wire=%.2fx | Lost=%d", mbpsOff, shOff, wrOff, plOff)
+	t.Logf("  BBRv3 + Auto-FEC   | Goodput=%6.2f Mbps (%5.1f%%) | Wire=%.2fx | FECRec=%d | Saved=%d/%d", mbpsAuto, shAuto, wrAuto, frecAuto, rsAuto, plAuto)
 	require.Greater(t, mbpsAuto, 150.0, "Auto-FEC must not collapse on finite FIFO congestion buffer")
 	_ = fmt.Sprint()
 }

@@ -211,10 +211,10 @@ type Config struct {
 	// EnableFEC is true, so FEC can be negotiated inside an encrypted 1-RTT control
 	// channel and activated via Conn.ActivateFEC without leaving a handshake fingerprint.
 	OmitFECTransportParam bool
-	// EnableBBRv2 selects the BBRv2 congestion controller instead of NewReno.
-	// When combined with EnableFEC, BBRv2 uses RTT inflation & ECN so random link losses
+	// EnableBBRv3 selects the BBRv3 congestion controller instead of NewReno.
+	// When combined with EnableFEC, BBRv3 uses RTT inflation & ECN so random link losses
 	// recovered by FEC do not collapse cwnd.
-	EnableBBRv2 bool
+	EnableBBRv3 bool
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
 

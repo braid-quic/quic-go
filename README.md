@@ -31,7 +31,7 @@
   - 解码器加固：固定 256 列溢出安全的高斯消元行（零截断）、RFC 1982 32 位序号回绕安全、恒定内存（满 MTU 1200 字节载荷下，一对编码器 + 解码器常驻堆约 `2 MB`，仅在确认激活 FEC 后分配）及按历史最大窗宽保护的内存清理。
 - **与丢包恢复、BBRv3 拥塞控制打通**：
   - 收到 `0xfe03` 恢复通知后调用 `sentPacketHandler.MarkFECRecovered(pn)` 立即释放 `bytesInFlight`、确认对应流帧以取消虚假重传，避免触发误判拥塞。
-  - 内置拥塞控制器（`internal/congestion/bbrv2_sender.go`，对外保留 `BBRv2Sender` / `EnableBBRv2` 兼容命名并提供 `BBRv3Sender` 别名）已对齐 **IETF BBRv3**（`Drain 0.35`、`ProbeBW_DOWN 0.90`、15% `inflight_hi` headroom、`ProbeBW_UP` 指数斜率 `1,2,4,8...` MSS 探测与 `2.25×` cwnd gain、随机化 `ProbeCruise`、L4S `ecnAlpha` 比例退避与 `ProbeRTT` 退出重置下界），并结合平滑 Logistic 排队延迟权重 `w_rand`（带 2-RTT 峰值保持）区分随机丢包和路由器有限队列拥塞，防止堵车时误加冗余。
+  - 内置 **IETF BBRv3** 拥塞控制（`internal/congestion/bbrv3_sender.go`：`Drain 0.35`、`ProbeBW_DOWN 0.90`、15% `inflight_hi` headroom、`ProbeBW_UP` 指数斜率 `1,2,4,8...` MSS 探测与 `2.25×` cwnd gain、随机化 `ProbeCruise`、L4S `ecnAlpha` 比例退避与 `ProbeRTT` 退出重置下界），并结合平滑 Logistic 排队延迟权重 `w_rand`（带 2-RTT 峰值保持）区分随机丢包和路由器有限队列拥塞，防止堵车时误加冗余。
   - 正常上网短突发保护：流带 `STREAM FIN` 时零等待补发尾部修复包；不带 `FIN` 的长连接突发（WebSocket、RPC、60fps 视频帧）在静默 `2–10 ms`（随 RTT 自适应）后单次补发紧凑尾包，持续大文件下载期间零额外开销。
 
 ---
@@ -42,7 +42,7 @@
 
 ```go
 cfg := &quic.Config{
-	EnableBBRv2: true, // 启用 BBRv2 拥塞控制
+	EnableBBRv3: true, // 启用 BBRv3 拥塞控制
 	EnableFEC:   true, // 握手协商 1-RTT 加密自适应 FEC (0xff0f，冗余率始终自动追踪真实随机丢包率)
 
 	// 高带宽高延迟链路（如 250 Mbps / 200 ms RTT，BDP = 6.25 MB）建议放大收发窗口：
@@ -61,14 +61,14 @@ cliCfg := &quic.Config{
 	ChromeParrot:          true,
 	EnableFEC:             true,
 	OmitFECTransportParam: true,
-	EnableBBRv2:           true,
+	EnableBBRv3:           true,
 }
 
 // 服务端（不向主动探测者暴露 0xff0f）
 srvCfg := &quic.Config{
 	EnableFEC:             true,
 	OmitFECTransportParam: true,
-	EnableBBRv2:           true,
+	EnableBBRv3:           true,
 }
 
 // 在应用层 1-RTT 鉴权协商确认双方均启用 FEC 后调用：
@@ -77,9 +77,9 @@ if err := conn.ActivateFEC(); err != nil {
 }
 ```
 
-也可以在未开启 FEC 时单独切换到内置 BBRv2：
+也可以在未开启 FEC 时单独切换到内置 BBRv3：
 ```go
-conn.UseBBRv2(false)
+conn.UseBBRv3(false)
 ```
 
 可通过 `conn.ConnectionStats()` 实时查看运行统计：
@@ -94,13 +94,13 @@ conn.UseBBRv2(false)
 
 | 测试场景 | 无 FEC 对照（仅 BBRv3） | **Braid-QUIC（全自适应）** | 备注 |
 | :--- | :---: | :---: | :--- |
-| **6 秒持续大流（0% / 1% / 10% / 20% / 40% / 60% 随机丢包）** | 20% 丢包仅 ~1.9 Mbps | **96.7% / 94.5% / 89.8% / 88.7% / 85.2% / 71.1% 香农极限** | 稳态 Goodput 241.9 / 233.8 / 202.0 / 177.3 / **127.8** / 71.1 Mbps；线缆倍率 0.96×–2.82× |
-| **50 ms 有限尾丢弃路由器队列（0% 随机丢包）** | 169.3–223.6 Mbps | **238.8–240.9 Mbps（95.5%–96.3% 带宽利用率）** | 线缆倍率 **1.03×–1.04×**，精准识别堵车不加冗余 |
-| **1,000 条交互消息 P99 延迟（1% / 10% / 20% / 40% / 视频重突发）** | 312 / 564 / 986 / 1,858 / 637 ms | **336 / 360 / 328 / 432 / 204 ms** | 单程 100 ms；P50 100.2–108.3 ms；92.5%–100.0% 免重传 |
-| **60fps 4 KB 实时视频帧 P99（20% / 40% / 视频重突发）** | 933 / 2,275 / 631 ms | **151.8 / 219.3 / 175.3 ms** | 99.7%–100.0% 免重传（最高提速 10.4×–17.4×） |
-| **饱和大流下交互延迟（0%+50ms FIFO / 20% 丢包）** | 20% 大流 0.6M，P99 1,165 ms | **0% FIFO 大流 205.9M + P99 147.4 ms；20% 大流 151.4M** | 满载不触发缓冲区膨胀 |
-| **模拟 3 阶段强依赖网页瀑布流 P99（QUIC 多流，10% / 20% / GE4，N=100）** | 1,749 / 1,758 / 1,521 ms | **637.1 / 878.9 / 651.9 ms** | 3-RTT 下限 600 ms（P50 稳在 **619.3–619.5 ms**） |
-| **编解码算力与 200 万包耐力（ARM64 NEON SIMD）** | - | **单核编 22.6 / 解 24.6 Gbps；8 核聚合 56.3 Gbps（10% 丢包）** | 200 万包 100.000% 恢复、0 损坏；1200B 载荷常驻堆 **2.05 MB** |
+| **6 秒持续大流（0% / 1% / 10% / 20% / 40% / 60% 随机丢包）** | 20% 丢包仅 ~1.9 Mbps | **97.5% / 93.5% / 90.5% / 88.2% / 79.2% / 63.9% 香农极限** | 稳态 Goodput 243.9 / 231.5 / 203.7 / 176.5 / 118.8 / 63.9 Mbps；线缆倍率 0.97×–3.26× |
+| **50 ms 有限尾丢弃路由器队列（0% 随机丢包）** | 163.8 Mbps（65.5%） | **239.2 Mbps（95.7% 带宽利用率）** | 线缆倍率 **1.04×**，精准识别堵车不加冗余 |
+| **1,000 条交互消息 P99 延迟（1% / 10% / 20% / 40% / 视频重突发）** | 313 / 703 / 1,402 / 1,914 / 736 ms | **336 / 320 / 308 / 384 / 371 ms** | 单程 100 ms；P50 100.2–108.0 ms；92.0%–97.3% 免重传 |
+| **60fps 4 KB 实时视频帧 P99（20% / 40% / 视频重突发）** | 1,102 / 2,158 / 677 ms | **147.3 / 145.4 / 168.0 ms** | **100.0% 零重传**（40% 丢包 P99 降 **14.8×**） |
+| **饱和大流下交互延迟（0%+50ms FIFO / 20% 丢包）** | 0% FIFO: 149.8M, P99 374ms；20%: 0.4M | **0% FIFO: 206.2M + P99 146.2 ms；20%: 148.2M** | 满载下大流快 38%–370× 且无缓冲区膨胀 |
+| **模拟 3 阶段强依赖网页瀑布流 P99（QUIC 多流，10% / 20% / GE4，N=100）** | 4,312 / 4,834 / 4,021 ms | **659.7 / 663.2 / 653.1 ms** | 3-RTT 下限 600 ms（P50 稳在 **619.5–620.1 ms**，P99 提速 **6.2×–7.3×**） |
+| **编解码算力与 200 万包耐力（ARM64 NEON SIMD）** | - | **单核编 21.6 / 解 22.5 Gbps；8 核聚合 53.4 Gbps（10% 丢包）** | 200 万包 100.000% 恢复、0 损坏；1200B 载荷常驻堆 **2.05 MB** |
 
 ---
 
@@ -134,9 +134,9 @@ go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
 - `internal/fec/braid_codec_stress_test.go`, `braid_codec_variants_test.go` — 编解码极限耐力、随机丢包模型与多核算力压测
 - `internal/handshake/tls_conn_utls.go`, `crypto_setup.go` — `crypto/tls` 与 uTLS（`ChromeParrot`）统一的 `ExportKeyingMaterial`
 - `internal/wire/fec_frame.go`, `frame_type.go`, `frame_parser.go`, `transport_parameters.go` — 1-RTT 加密 FEC 帧、原子解析开关与 `0xff0f` 协商
-- `internal/congestion/bbrv2_sender.go`, `bbrv2_sender_test.go` — 对齐 IETF BBRv3 的 FEC 感知拥塞控制（保留 `BBRv2Sender` 兼容名 + `BBRv3Sender` 别名）
+- `internal/congestion/bbrv3_sender.go`, `bbrv3_sender_test.go` — IETF BBRv3 FEC 感知拥塞控制与单元测试
 - `internal/ackhandler/sent_packet_handler.go`, `wire_loss.go`, `wire_loss_test.go`, `sent_packet_history.go` — `MarkFECRecovered`、ACK-Gap 实时物理丢包估测、活跃窗口 EWMA 融合与等效样本量 `N_eff`
-- `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC 连接集成、`ActivateFEC()`、`UseBBRv2`、单侧 `1.0σ` UCB 置信上界与统计指标
+- `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC 连接集成、`ActivateFEC()`、`UseBBRv3`、单侧 `1.0σ` UCB 置信上界与统计指标
 - `fec_chrome_parrot_test.go`, `fec_e2e_test.go`, `fec_packer_test.go`, `fec_controller_test.go` — 端到端与 `ChromeParrot` 集成测试
 - `braid_e2e_stress_test.go`, `braid_stress_variants_test.go`, `fec_burst_browsing_test.go`, `fec_p99_latency_stress_test.go`, `fec_lfn_250m_200ms_test.go`, `fec_comprehensive_stress_test.go` — 6 套全场景端到端压测套件（`-short` 自动跳过）
 

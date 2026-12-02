@@ -144,7 +144,7 @@ func runRealisticStream(
 	reordProb float64,
 	reordMax time.Duration,
 	sizeBytes int,
-	enableBBRv2, enableFEC bool,
+	enableBBRv3, enableFEC bool,
 	redundancy float64,
 	seed int64,
 ) stressResult {
@@ -166,7 +166,7 @@ func runRealisticStream(
 	defer cliTr.Close()
 
 	cfg := &Config{
-		EnableBBRv2:             enableBBRv2,
+		EnableBBRv3:             enableBBRv3,
 		EnableFEC:               enableFEC,
 		DisablePathMTUDiscovery: true,
 	}
@@ -254,7 +254,7 @@ func runRealisticStream(
 }
 
 // MATRIX 1: Bandwidth-Capped 50 Mbps / 60 ms RTT Full-Spectrum (0%, 5%, 10%, 20%, 30%, 40% BEC)
-// Uses 512 KB stream so link serialization + BBRv2 pacing + FEC overhead are all realistically measured!
+// Uses 512 KB stream so link serialization + BBRv3 pacing + FEC overhead are all realistically measured!
 func TestStressMatrix1_BandwidthCappedSpectrum(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running stress test, skipped with -short")
@@ -265,7 +265,7 @@ func TestStressMatrix1_BandwidthCappedSpectrum(t *testing.T) {
 		size     = 512 * 1024
 	)
 	t.Logf("=== MATRIX 1: Bandwidth-Capped %.0f Mbps / %v RTT (512 KB Encrypted Stream) ===", linkMbps, 2*oneWay)
-	t.Logf("  Loss  | Shannon | NewReno (Mbps / ms)   | BBRv2 (Mbps / ms)     | BBRv2+FEC (Mbps / ms) | Speedup | FECRec / RetxSaved")
+	t.Logf("  Loss  | Shannon | NewReno (Mbps / ms)   | BBRv3 (Mbps / ms)     | BBRv3+FEC (Mbps / ms) | Speedup | FECRec / RetxSaved")
 	t.Logf("  ------+---------+-----------------------+-----------------------+-----------------------+---------+-------------------")
 
 	cases := []struct {
@@ -320,7 +320,7 @@ func TestStressMatrix2_BidirectionalLoss(t *testing.T) {
 		seed := int64(900 + idx*31)
 		rReno := runRealisticStream(t, linkMbps, oneWay, tc.fwd, tc.rev, 0, 0, 0, 0, size, false, false, 0, seed)
 		rFEC := runRealisticStream(t, linkMbps, oneWay, tc.fwd, tc.rev, 0, 0, 0, 0, size, true, true, tc.red, seed)
-		t.Logf("  %-26s | NewReno: %5.2fM (%dms) | BBRv2+FEC: %5.2fM (%dms, %.2fx, FECRec=%d, RetxSaved=%d)",
+		t.Logf("  %-26s | NewReno: %5.2fM (%dms) | BBRv3+FEC: %5.2fM (%dms, %.2fx, FECRec=%d, RetxSaved=%d)",
 			tc.name, rReno.goodputMbps, rReno.dur.Milliseconds(),
 			rFEC.goodputMbps, rFEC.dur.Milliseconds(),
 			rFEC.goodputMbps/rReno.goodputMbps, rFEC.fecRec, rFEC.retxSaved)
@@ -342,7 +342,7 @@ func TestStressMatrix3_BurstAndReorder(t *testing.T) {
 	// Realistic time-based burst blackout: 25ms total blackout every 200ms (~12.5% burst loss) + 2% BEC
 	rRenoB := runRealisticStream(t, linkMbps, oneWay, 0.02, 0, 25, 200, 0, 0, size, false, false, 0, 1201)
 	rFECB := runRealisticStream(t, linkMbps, oneWay, 0.02, 0, 25, 200, 0, 0, size, true, true, 0.35, 1201)
-	t.Logf("  Burst(25ms/200ms)+2%% BEC   | NewReno: %5.2fM (%dms) | BBRv2+FEC: %5.2fM (%dms, %.2fx, FECRec=%d)",
+	t.Logf("  Burst(25ms/200ms)+2%% BEC   | NewReno: %5.2fM (%dms) | BBRv3+FEC: %5.2fM (%dms, %.2fx, FECRec=%d)",
 		rRenoB.goodputMbps, rRenoB.dur.Milliseconds(),
 		rFECB.goodputMbps, rFECB.dur.Milliseconds(),
 		rFECB.goodputMbps/rRenoB.goodputMbps, rFECB.fecRec)
@@ -350,7 +350,7 @@ func TestStressMatrix3_BurstAndReorder(t *testing.T) {
 	// Reordering: 15% BEC + 20% packets delayed by 0..35ms jitter (heavy out-of-order!)
 	rRenoR := runRealisticStream(t, linkMbps, oneWay, 0.15, 0, 0, 0, 0.20, 35*time.Millisecond, size, false, false, 0, 1301)
 	rFECR := runRealisticStream(t, linkMbps, oneWay, 0.15, 0, 0, 0, 0.20, 35*time.Millisecond, size, true, true, 0.30, 1301)
-	t.Logf("  15%% BEC + 20%% Reord(35ms)  | NewReno: %5.2fM (%dms) | BBRv2+FEC: %5.2fM (%dms, %.2fx, FECRec=%d)",
+	t.Logf("  15%% BEC + 20%% Reord(35ms)  | NewReno: %5.2fM (%dms) | BBRv3+FEC: %5.2fM (%dms, %.2fx, FECRec=%d)",
 		rRenoR.goodputMbps, rRenoR.dur.Milliseconds(),
 		rFECR.goodputMbps, rFECR.dur.Milliseconds(),
 		rFECR.goodputMbps/rRenoR.goodputMbps, rFECR.fecRec)
@@ -375,7 +375,7 @@ func TestStressMatrix5_ConcurrentMultiStream(t *testing.T) {
 	defer cliTr.Close()
 
 	cfg := &Config{
-		EnableBBRv2:             true,
+		EnableBBRv3:             true,
 		EnableFEC:               true,
 		DisablePathMTUDiscovery: true,
 	}

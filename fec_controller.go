@@ -45,7 +45,7 @@ type seqPNEntry struct {
 
 // fecController bridges the Braid-QUIC FEC codec (internal/fec) into quic-go's 1-RTT
 // encrypted packet packer, native QUIC pacer, loss recovery (FECRecoveredFrame ->
-// MarkFECRecovered), and BBRv2 congestion control. Redundancy is always auto-adaptive.
+// MarkFECRecovered), and BBRv3 congestion control. Redundancy is always auto-adaptive.
 type fecController struct {
 	active atomic.Bool
 

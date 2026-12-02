@@ -335,7 +335,7 @@
     </div>
     <h1>Braid-QUIC: High-Throughput, Low-Latency Forward Error Correction Built Directly Inside QUIC's Encrypted Layer</h1>
     <p class="subtitle">
-      <strong>Braid-QUIC</strong> (named for braiding source packets together with both long-window and short-window repair packets inside a single encrypted QUIC stream) is a transport extension for high-loss, high-latency networks such as transoceanic links, lossy Wi-Fi/cellular connections, and satellite links. Built directly inside <code>quic-go</code>, it integrates <strong>sliding-window Forward Error Correction (FEC)</strong>, <strong>RFC 9002 loss recovery</strong>, and <strong>BBRv2 congestion control</strong>. All FEC headers and repair payloads live strictly inside 1-RTT AEAD ciphertext—looking identical to standard QUIC traffic on the wire—and every operational parameter is calculated from closed-form mathematical formulas rather than hardcoded buckets.
+      <strong>Braid-QUIC</strong> (named for braiding source packets together with both long-window and short-window repair packets inside a single encrypted QUIC stream) is a transport extension for high-loss, high-latency networks such as transoceanic links, lossy Wi-Fi/cellular connections, and satellite links. Built directly inside <code>quic-go</code>, it integrates <strong>sliding-window Forward Error Correction (FEC)</strong>, <strong>RFC 9002 loss recovery</strong>, and <strong>BBRv3 congestion control</strong>. All FEC headers and repair payloads live strictly inside 1-RTT AEAD ciphertext—looking identical to standard QUIC traffic on the wire—and every operational parameter is calculated from closed-form mathematical formulas rather than hardcoded buckets.
     </p>
 
     <div class="kpi-grid">
@@ -367,7 +367,7 @@
       <a href="#sec3">3. How Encoding &amp; Decoding Work</a>
       <a href="#sec4">4. All 9 Formulas Derived &amp; Worked Out</a>
       <a href="#sec-calc">4.10 Interactive Formula Calculator</a>
-      <a href="#sec5">5. Coordinating FEC, BBRv2 &amp; Retransmission</a>
+      <a href="#sec5">5. Coordinating FEC, BBRv3 &amp; Retransmission</a>
       <a href="#sec6">6. Extra Traffic &amp; Overhead Accounting</a>
       <a href="#sec7">7. Channel Models &amp; Full Benchmarks</a>
       <a href="#sec8">8. 8 Real Bugs Caught Under Stress</a>
@@ -417,7 +417,7 @@
     </div>
 
     <p>
-      <strong>Braid-QUIC's solution is straightforward</strong>: move FEC directly inside <code>quic-go</code> so the codec, RFC 9002 loss detector, and BBRv2 congestion controller share one encryption layer, one packet pacer (which spaces packets evenly over time rather than dumping bursts), and one consistent view of RTT and loss.
+      <strong>Braid-QUIC's solution is straightforward</strong>: move FEC directly inside <code>quic-go</code> so the codec, RFC 9002 loss detector, and BBRv3 congestion controller share one encryption layer, one packet pacer (which spaces packets evenly over time rather than dumping bursts), and one consistent view of RTT and loss.
     </p>
 
     <!-- SVG Architecture -->
@@ -455,7 +455,7 @@
         <text x="126" y="223" text-anchor="middle" fill="#98a9c4" font-size="10.5">64-pkt EWMA WireLossRate</text>
 
         <rect x="246" y="152" width="198" height="84" rx="8" fill="#121929" stroke="#fbbf24" stroke-width="1.2"/>
-        <text x="345" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">4. BBRv2 + Native Pacer</text>
+        <text x="345" y="175" text-anchor="middle" fill="#e8eef8" font-size="12.5" font-weight="700">4. BBRv3 + Native Pacer</text>
         <text x="345" y="193" text-anchor="middle" fill="#98a9c4" font-size="10.5">10-round max BW filter</text>
         <text x="345" y="208" text-anchor="middle" fill="#98a9c4" font-size="10.5">Queue-delay congestion check</text>
         <text x="345" y="223" text-anchor="middle" fill="#98a9c4" font-size="10.5">Smoothly paces all repairs</text>
@@ -699,7 +699,7 @@
       </div>
       <ul>
         <li><strong><code>1.25</code> (<code>lossInferScale</code>)</strong>: Rational-fit scale approximating Formula 2's <i>c</i>(<i>ε</i>, <i>W</i>) ≈ 1.25 · <i>ε</i> / (1 − <i>ε</i>) over <i>ε</i> ∈ [0.10, 0.65]; keeps inversion error &lt; 4% with zero Newton iterations.</li>
-        <li><strong><code>0.72</code> (<code>maxSupportedLoss</code>)</strong>: Hard upper erasure ceiling. At <i>ε</i> = 72%, 0.72/0.28 + CLT headroom hits <code>OptimalRedundancy</code>'s cap of <code>2.80</code> and matches BBRv2's delivery-rate compensation cap <code>1/(1−0.72) ≤ 3.57×</code> so nothing diverges as <i>ε</i> → 1.</li>
+        <li><strong><code>0.72</code> (<code>maxSupportedLoss</code>)</strong>: Hard upper erasure ceiling. At <i>ε</i> = 72%, 0.72/0.28 + CLT headroom hits <code>OptimalRedundancy</code>'s cap of <code>2.80</code> and matches BBRv3's delivery-rate compensation cap <code>1/(1−0.72) ≤ 3.57×</code> so nothing diverges as <i>ε</i> → 1.</li>
       </ul>
       <div class="example-box">
         <strong>Values</strong>: <i>c</i> = 0.08 → 6.0%; <i>c</i> = 0.24 → 16.1%; <i>c</i> = 0.40 → 24.2%; <i>c</i> = 0.92 → 42.4%; <i>c</i> = 1.95 → 60.9%.
@@ -872,7 +872,7 @@
 
   <!-- SECTION 5 -->
   <section id="sec5">
-    <h2><span class="sec-num">5</span>Coordinating FEC, BBRv2, and QUIC Loss Recovery</h2>
+    <h2><span class="sec-num">5</span>Coordinating FEC, BBRv3, and QUIC Loss Recovery</h2>
     <div class="grid-2">
       <div class="card">
         <h3>1. Instant Retransmission Suppression via <code>0xfe03</code></h3>
@@ -885,9 +885,9 @@
         </p>
       </div>
       <div class="card">
-        <h3>3. BBRv2: Round-Indexed 10-Round BW Filter + Queuing-Gated Compensation</h3>
+        <h3>3. BBRv3: Round-Indexed 10-Round BW Filter + Queuing-Gated Compensation</h3>
         <p>
-          At 40% random loss on a 250 Mbps link, directly acknowledged bytes arrive at only 150 Mbps. Without compensation, BBRv2 thinks the link is 150 Mbps and spirals downward. Braid-QUIC scales delivery-rate samples by <strong><code>1 / (1 − wireLoss · w_rand)</code></strong>: full compensation during random loss (<code>w_rand ≈ 1</code>), automatically disabled during router queue buildup (<code>w_rand → 0</code>). BBRv2 also triggers queue drain at <code>qDelay &gt; max(24 ms, 12% minRTT)</code>—before a 50 ms FIFO buffer overflows.
+          At 40% random loss on a 250 Mbps link, directly acknowledged bytes arrive at only 150 Mbps. Without compensation, BBRv3 thinks the link is 150 Mbps and spirals downward. Braid-QUIC scales delivery-rate samples by <strong><code>1 / (1 − wireLoss · w_rand)</code></strong>: full compensation during random loss (<code>w_rand ≈ 1</code>), automatically disabled during router queue buildup (<code>w_rand → 0</code>). BBRv3 also triggers queue drain at <code>qDelay &gt; max(24 ms, 12% minRTT)</code>—before a 50 ms FIFO buffer overflows.
         </p>
         <h3>4. 64-Packet Sliding-Window EWMA Loss Rate</h3>
         <p>
@@ -1080,7 +1080,7 @@
           <text x="417" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">60fps@40%</text>
           <text x="429" y="176" text-anchor="middle" fill="#34d399" font-size="9">118</text>
           <rect x="112" y="232" width="12" height="8" rx="2" fill="#fb7185"/>
-          <text x="129" y="240" fill="#98a9c4" font-size="10">Standard QUIC (BBRv2, No FEC)</text>
+          <text x="129" y="240" fill="#98a9c4" font-size="10">Standard QUIC (BBRv3, No FEC)</text>
           <rect x="305" y="232" width="12" height="8" rx="2" fill="#34d399"/>
           <text x="322" y="240" fill="#98a9c4" font-size="10">Braid-QUIC (ms)</text>
         </svg>
@@ -1102,18 +1102,18 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td>250M/200ms · 0% Lossless (6s)</td><td class="num">250.0M</td><td class="num">-</td><td class="num hi-cyan">241.87 Mbps</td><td class="num hi-green">96.7%</td><td class="num">0.96×</td><td class="num">173.0 MB</td></tr>
-          <tr><td>250M/200ms · 1% Random Loss (6s)</td><td class="num">247.5M</td><td class="num">-</td><td class="num hi-cyan">233.83 Mbps</td><td class="num hi-green">94.5%</td><td class="num">1.06×</td><td class="num">167.2 MB · 1,307 retx saved</td></tr>
-          <tr><td>250M/200ms · 10% Random Loss (6s)</td><td class="num">225.0M</td><td class="num">-</td><td class="num hi-cyan">201.95 Mbps</td><td class="num hi-green">89.8%</td><td class="num">1.13×</td><td class="num">144.4 MB · 8,972 retx saved</td></tr>
-          <tr><td>250M/200ms · 20% Random Loss (6s)</td><td class="num">200.0M</td><td class="num">1.9M</td><td class="num hi-cyan">177.33 Mbps</td><td class="num hi-green">88.7%</td><td class="num">1.24×</td><td class="num">126.8 MB · 14,238 retx saved</td></tr>
-          <tr><td>250M/200ms · 40% Random Loss (6s)</td><td class="num">150.0M</td><td class="num">-</td><td class="num hi-cyan">127.75 Mbps</td><td class="num hi-green">85.2%</td><td class="num">1.82×</td><td class="num">91.4 MB · 15,731 retx saved</td></tr>
-          <tr><td>250M/200ms · 60% Random Loss (6s)</td><td class="num">100.0M</td><td class="num">-</td><td class="num hi-cyan">71.11 Mbps</td><td class="num hi-green">71.1%</td><td class="num">2.82×</td><td class="num">50.9 MB · 19,755 retx saved</td></tr>
-          <tr><td>120M/200ms · VoIP Light Burst (1.25%) + 2% Reorder</td><td class="num">118.5M</td><td class="num">73.85M</td><td class="num hi-cyan">117.05 Mbps</td><td class="num hi-green">98.8%</td><td class="num">0.96×</td><td class="num">112.3M vs 42.6M effective</td></tr>
-          <tr><td>120M/200ms · Video-Conf Heavy Burst (7.81%)</td><td class="num">110.6M</td><td class="num">2.55M</td><td class="num hi-cyan">109.20 Mbps</td><td class="num hi-green">98.7%</td><td class="num">1.02×</td><td class="num">42.8× faster than No FEC</td></tr>
-          <tr><td>120M/200ms · Periodic Burst (6/120) + 2% Reorder</td><td class="num">114.0M</td><td class="num">10.09M</td><td class="num hi-cyan">101.67 Mbps</td><td class="num hi-green">89.2%</td><td class="num">1.06×</td><td class="num">10.1× faster than No FEC</td></tr>
-          <tr><td>120M/200ms · Long Wireless Fade (avg 100 pkts)</td><td class="num">117.8M</td><td class="num">34.48M</td><td class="num hi-cyan">125.29 Mbps</td><td class="num hi-green">106.3%</td><td class="num">0.87×</td><td class="num">109.3M effective (3.6× faster)</td></tr>
-          <tr><td>250M/200ms · 5-Phase Jump + 0/50/70% Rev ACK Loss</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">164 / 133 / 164M</td><td class="num hi-green">Auto-FEC</td><td class="num">1.30–1.42×</td><td class="num">103–127 MB continuous</td></tr>
-          <tr><td>250M/200ms · 50 ms Tail-Drop Router FIFO (0% random loss)</td><td class="num">250.0M</td><td class="num">169.34M</td><td class="num hi-cyan">238.83 Mbps</td><td class="num hi-green">95.5%</td><td class="num hi-green">1.04×</td><td class="num">Congestion decoupled, zero blowup</td></tr>
+          <tr><td>250M/200ms · 0% Lossless (6s)</td><td class="num">250.0M</td><td class="num">-</td><td class="num hi-cyan">243.86 Mbps</td><td class="num hi-green">97.5%</td><td class="num">0.97×</td><td class="num">174.4 MB</td></tr>
+          <tr><td>250M/200ms · 1% Random Loss (6s)</td><td class="num">247.5M</td><td class="num">-</td><td class="num hi-cyan">231.46 Mbps</td><td class="num hi-green">93.5%</td><td class="num">1.07×</td><td class="num">165.6 MB · 1,320 retx saved</td></tr>
+          <tr><td>250M/200ms · 10% Random Loss (6s)</td><td class="num">225.0M</td><td class="num">-</td><td class="num hi-cyan">203.69 Mbps</td><td class="num hi-green">90.5%</td><td class="num">1.16×</td><td class="num">145.7 MB · 10,167 retx saved</td></tr>
+          <tr><td>250M/200ms · 20% Random Loss (6s)</td><td class="num">200.0M</td><td class="num">1.9M</td><td class="num hi-cyan">176.45 Mbps</td><td class="num hi-green">88.2%</td><td class="num">1.25×</td><td class="num">126.2 MB · 15,724 retx saved</td></tr>
+          <tr><td>250M/200ms · 40% Random Loss (6s)</td><td class="num">150.0M</td><td class="num">-</td><td class="num hi-cyan">118.82 Mbps</td><td class="num hi-green">79.2%</td><td class="num">1.83×</td><td class="num">85.0 MB · 15,157 retx saved</td></tr>
+          <tr><td>250M/200ms · 60% Random Loss (6s)</td><td class="num">100.0M</td><td class="num">-</td><td class="num hi-cyan">63.89 Mbps</td><td class="num hi-green">63.9%</td><td class="num">3.26×</td><td class="num">45.7 MB · 18,937 retx saved</td></tr>
+          <tr><td>120M/200ms · VoIP Light Burst (1.25%) + 2% Reorder</td><td class="num">118.5M</td><td class="num">95.26M</td><td class="num hi-cyan">115.78 Mbps</td><td class="num hi-green">97.7%</td><td class="num">0.98×</td><td class="num">114.0M vs 54.0M effective</td></tr>
+          <tr><td>120M/200ms · Video-Conf Heavy Burst (7.81%)</td><td class="num">110.6M</td><td class="num">0.67M</td><td class="num hi-cyan">95.11 Mbps</td><td class="num hi-green">86.0%</td><td class="num">1.18×</td><td class="num">142× faster than No FEC</td></tr>
+          <tr><td>120M/200ms · Periodic Burst (6/120) + 2% Reorder</td><td class="num">114.0M</td><td class="num">3.98M</td><td class="num hi-cyan">94.79 Mbps</td><td class="num hi-green">83.1%</td><td class="num">1.19×</td><td class="num">23.8× faster than No FEC</td></tr>
+          <tr><td>120M/200ms · Long Wireless Fade (avg 100 pkts)</td><td class="num">117.8M</td><td class="num">14.69M</td><td class="num hi-cyan">117.60 Mbps</td><td class="num hi-green">99.8%</td><td class="num">0.94×</td><td class="num">110.1M effective (8.0× faster)</td></tr>
+          <tr><td>250M/200ms · 5-Phase Jump + 0/50/70% Rev ACK Loss</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">171 / 173 / 165M</td><td class="num hi-green">Auto-FEC</td><td class="num">1.32–1.38×</td><td class="num">128–134 MB continuous</td></tr>
+          <tr><td>250M/200ms · 50 ms Tail-Drop Router FIFO (0% random loss)</td><td class="num">250.0M</td><td class="num">163.78M</td><td class="num hi-cyan">239.19 Mbps</td><td class="num hi-green">95.7%</td><td class="num hi-green">1.04×</td><td class="num">Congestion decoupled, zero blowup</td></tr>
         </tbody>
       </table>
     </div>
@@ -1134,25 +1134,25 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td>1,000 Interactive Msgs @ 4ms · 0% Lossless</td><td class="num">119.3 ms</td><td class="num">100.1</td><td class="num">100.3</td><td class="num">100.3</td><td class="num hi-green">100.6 ms</td><td class="num">148.8 / 152.7</td><td class="num hi-green">100.0% · 0 penalty</td></tr>
-          <tr><td>1,000 Interactive Msgs @ 4ms · 1% Loss</td><td class="num">312.4 ms</td><td class="num">100.2</td><td class="num">118.5</td><td class="num">252.1</td><td class="num hi-cyan">336.0 ms</td><td class="num">372.1 / 376.1</td><td class="num hi-green">94.8% zero-retx</td></tr>
-          <tr><td>1,000 Interactive Msgs @ 4ms · 5% Loss</td><td class="num">-</td><td class="num">100.2</td><td class="num">123.7</td><td class="num">248.2</td><td class="num hi-cyan">312.2 ms</td><td class="num">332.2 / 336.3</td><td class="num hi-green">95.0% zero-retx</td></tr>
-          <tr><td>1,000 Interactive Msgs @ 4ms · 10% Loss</td><td class="num">564.0 ms</td><td class="num">100.2</td><td class="num">123.3</td><td class="num">268.2</td><td class="num hi-green">359.8 ms</td><td class="num">375.9 / 376.3</td><td class="num hi-green">94.0% · 1.6× lower</td></tr>
-          <tr><td>1,000 Interactive Msgs @ 4ms · 20% Loss</td><td class="num">986.4 ms</td><td class="num">100.5</td><td class="num">122.2</td><td class="num">204.5</td><td class="num hi-green">328.1 ms</td><td class="num">364.0 / 368.0</td><td class="num hi-green">97.0% · 3.0× lower</td></tr>
-          <tr><td>1,000 Interactive Msgs @ 4ms · 40% Loss</td><td class="num">1857.9 ms</td><td class="num">108.3</td><td class="num">141.3</td><td class="num">300.2</td><td class="num hi-cyan">432.1 ms</td><td class="num">468.1 / 472.1</td><td class="num">92.5% · 4.3× lower</td></tr>
-          <tr><td>1,000 Interactive Msgs @ 4ms · 60% Loss</td><td class="num">-</td><td class="num">104.2</td><td class="num">133.6</td><td class="num">323.4</td><td class="num hi-cyan">531.5 ms</td><td class="num">567.4 / 571.4</td><td class="num">93.6% zero-retx</td></tr>
-          <tr><td>1,000 Interactive Msgs @ 4ms · Video-Conf Heavy Burst</td><td class="num">637.1 ms</td><td class="num">100.2</td><td class="num">111.8</td><td class="num">168.2</td><td class="num hi-green">204.2 ms</td><td class="num">228.2 / 232.2</td><td class="num hi-green">100.0% · 3.1× lower</td></tr>
-          <tr><td>Non-FIN Single-Packet (1KB) · 1% / 20% Loss</td><td class="num">363 / 603</td><td class="num">101.2 / 101.2</td><td class="num">101.2 / 113.4</td><td class="num">101.2 / 195.8</td><td class="num hi-green">101.2 / 202.0</td><td class="num">Max 207.5 ms</td><td class="num hi-green">100.0% · 3.0×–3.6× lower</td></tr>
-          <tr><td>Non-FIN 16-Packet Burst (20KB) @ 20% Loss</td><td class="num">1026.4 ms</td><td class="num">104.8</td><td class="num">113.2</td><td class="num">118.2</td><td class="num hi-green">173.3 ms</td><td class="num">Max 315.8 ms</td><td class="num hi-green">98.3% · 5.9× lower</td></tr>
-          <tr><td>60fps 4KB Video Frames @ 20% Loss</td><td class="num">933.2 ms</td><td class="num">100.3</td><td class="num">104.2</td><td class="num">110.1</td><td class="num hi-green">151.8 ms</td><td class="num">Max 219.3 ms</td><td class="num hi-green">100.0% · 6.1× lower</td></tr>
-          <tr><td>60fps 4KB Video Frames @ 40% Loss</td><td class="num">2275.1 ms</td><td class="num">100.4</td><td class="num">106.8</td><td class="num">114.6</td><td class="num hi-green">219.3 ms</td><td class="num">Max 267.9 ms</td><td class="num hi-green">99.7% · 10.4× lower</td></tr>
-          <tr><td>60fps 4KB Video Frames @ Video-Conf Heavy Burst</td><td class="num">630.7 ms</td><td class="num">100.3</td><td class="num">103.6</td><td class="num">109.5</td><td class="num hi-green">175.3 ms</td><td class="num">Max 220.0 ms</td><td class="num hi-green">100.0% · 3.6× lower</td></tr>
-          <tr><td>Under Saturating Bulk @ 0%+50ms FIFO (Bulk 205.9M)</td><td class="num">121.9 ms</td><td class="num">100.2</td><td class="num">105.8</td><td class="num">135.6</td><td class="num hi-green">147.4 ms</td><td class="num">Max 168.3 ms</td><td class="num hi-green">Zero bloat (+16% bulk)</td></tr>
-          <tr><td>Under Saturating Bulk @ 20% Loss (Bulk 151.4M vs 0.6M)</td><td class="num">1164.6 ms</td><td class="num">191.6</td><td class="num">318.7</td><td class="num">717.8</td><td class="num hi-cyan">794.2 ms</td><td class="num">Max 826.2 ms</td><td class="num hi-green">252× Bulk · 1.5× P99</td></tr>
-          <tr><td>Simulated 3-Stage QUIC Waterfall @ 10% / 20% / GE4 (N=100)</td><td class="num">1749 / 1758 / 1521</td><td class="num">619.3–619.5</td><td class="num">622.9–625.5</td><td class="num">620.3–620.5</td><td class="num hi-green">637 / 879 / 652</td><td class="num">600ms floor</td><td class="num hi-green">2.00×–2.74× faster P99</td></tr>
-          <tr><td>Heavy Burst 12/150 · Wi-Fi 30ms Blackout · Heavy-Tailed</td><td class="num">451–553</td><td class="num">100.3</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">377–401 ms</td><td class="num">Tput 184–241M</td><td class="num hi-green">80.1%–101.0% Sh</td></tr>
-          <tr><td>Transoceanic 100M / 350ms RTT / 20% (175ms 1-way)</td><td class="num">-</td><td class="num">175.7</td><td class="num">207.7</td><td class="num">363.2</td><td class="num hi-cyan">515.0 ms</td><td class="num">543.0 / 547.0</td><td class="num hi-green">97.5% zero-retx</td></tr>
-          <tr><td>GEO Satellite 50M / 600ms RTT / 15% (300ms 1-way)</td><td class="num">-</td><td class="num">300.7</td><td class="num">330.4</td><td class="num">444.4</td><td class="num hi-amber">764.8 ms</td><td class="num">793.9 / 797.9</td><td class="num hi-green">98.2% zero-retx</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 0% Lossless</td><td class="num">119.3 ms</td><td class="num">100.1</td><td class="num">100.3</td><td class="num">100.2</td><td class="num hi-green">100.6 ms</td><td class="num">152.8 / 156.9</td><td class="num hi-green">100.0% · 0 penalty</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 1% Loss</td><td class="num">312.5 ms</td><td class="num">100.2</td><td class="num">118.6</td><td class="num">256.0</td><td class="num hi-cyan">336.1 ms</td><td class="num">372.1 / 376.1</td><td class="num hi-green">94.7% zero-retx</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 5% Loss</td><td class="num">-</td><td class="num">100.2</td><td class="num">124.5</td><td class="num">236.2</td><td class="num hi-cyan">351.9 ms</td><td class="num">371.9 / 375.9</td><td class="num hi-green">96.0% zero-retx</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 10% Loss</td><td class="num">703.0 ms</td><td class="num">100.2</td><td class="num">121.5</td><td class="num">228.1</td><td class="num hi-green">320.3 ms</td><td class="num">356.2 / 360.2</td><td class="num hi-green">96.1% · 2.2× lower</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 20% Loss</td><td class="num">1401.7 ms</td><td class="num">100.3</td><td class="num">120.2</td><td class="num">200.1</td><td class="num hi-green">308.0 ms</td><td class="num">344.0 / 348.0</td><td class="num hi-green">97.3% · 4.6× lower</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 40% Loss</td><td class="num">1913.6 ms</td><td class="num">108.0</td><td class="num">139.0</td><td class="num">280.3</td><td class="num hi-cyan">384.1 ms</td><td class="num">420.1 / 424.5</td><td class="num">92.0% · 5.0× lower</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · 60% Loss</td><td class="num">-</td><td class="num">104.4</td><td class="num">133.3</td><td class="num">324.2</td><td class="num hi-cyan">532.2 ms</td><td class="num">568.2 / 572.2</td><td class="num">93.6% zero-retx</td></tr>
+          <tr><td>1,000 Interactive Msgs @ 4ms · Video-Conf Heavy Burst</td><td class="num">735.5 ms</td><td class="num">100.2</td><td class="num">121.7</td><td class="num">212.2</td><td class="num hi-green">370.8 ms</td><td class="num">381.8 / 385.8</td><td class="num hi-green">96.4% · 2.0× lower</td></tr>
+          <tr><td>Non-FIN Single-Packet (1KB) · 1% / 20% Loss</td><td class="num">363 / 603</td><td class="num">101.2 / 101.2</td><td class="num">101.2 / 102.4</td><td class="num">101.3 / 109.6</td><td class="num hi-green">101.4 / 110.3</td><td class="num">Max 110.3 ms</td><td class="num hi-green">100.0% · 3.6×–5.5× lower</td></tr>
+          <tr><td>Non-FIN 16-Packet Burst (20KB) @ 20% Loss</td><td class="num">1241.8 ms</td><td class="num">106.0</td><td class="num">115.4</td><td class="num">117.8</td><td class="num hi-green">198.5 ms</td><td class="num">Max 341.0 ms</td><td class="num hi-green">98.3% · 6.3× lower</td></tr>
+          <tr><td>60fps 4KB Video Frames @ 20% Loss</td><td class="num">1102.4 ms</td><td class="num">100.3</td><td class="num">103.7</td><td class="num">109.3</td><td class="num hi-green">147.3 ms</td><td class="num">Max 220.4 ms</td><td class="num hi-green">100.0% · 7.5× lower</td></tr>
+          <tr><td>60fps 4KB Video Frames @ 40% Loss</td><td class="num">2157.7 ms</td><td class="num">100.4</td><td class="num">105.2</td><td class="num">111.5</td><td class="num hi-green">145.4 ms</td><td class="num">Max 220.4 ms</td><td class="num hi-green">100.0% · 14.8× lower</td></tr>
+          <tr><td>60fps 4KB Video Frames @ Video-Conf Heavy Burst</td><td class="num">677.2 ms</td><td class="num">100.3</td><td class="num">103.2</td><td class="num">109.2</td><td class="num hi-green">168.0 ms</td><td class="num">Max 219.2 ms</td><td class="num hi-green">100.0% · 4.0× lower</td></tr>
+          <tr><td>Under Saturating Bulk @ 0%+50ms FIFO (Bulk 206.2M vs 149.8M)</td><td class="num">373.6 ms</td><td class="num">100.3</td><td class="num">105.6</td><td class="num">135.2</td><td class="num hi-green">146.2 ms</td><td class="num">Max 148.9 ms</td><td class="num hi-green">2.6× P99 · +38% bulk</td></tr>
+          <tr><td>Under Saturating Bulk @ 20% Loss (Bulk 148.2M vs 0.4M)</td><td class="num">926.4 ms</td><td class="num">160.5</td><td class="num">307.3</td><td class="num">748.7</td><td class="num hi-cyan">908.7 ms</td><td class="num">Max 948.7 ms</td><td class="num hi-green">370× Bulk</td></tr>
+          <tr><td>Simulated 3-Stage QUIC Waterfall @ 10% / 20% / GE4 (N=100)</td><td class="num">4312 / 4834 / 4021</td><td class="num">619.5–620.1</td><td class="num">623.0–623.5</td><td class="num">620.4–621.9</td><td class="num hi-green">660 / 663 / 653</td><td class="num">600ms floor</td><td class="num hi-green">6.16×–7.29× faster P99</td></tr>
+          <tr><td>Heavy Burst 12/150 · Wi-Fi 30ms Blackout · Heavy-Tailed</td><td class="num">385–481</td><td class="num">100.3</td><td class="num">-</td><td class="num">-</td><td class="num hi-cyan">377–401 ms</td><td class="num">Tput 192–241M</td><td class="num hi-green">85.9%–100.8% Sh</td></tr>
+          <tr><td>Transoceanic 100M / 350ms RTT / 20% (175ms 1-way)</td><td class="num">-</td><td class="num">175.6</td><td class="num">201.2</td><td class="num">324.3</td><td class="num hi-cyan">511.8 ms</td><td class="num">539.8 / 543.8</td><td class="num hi-green">97.6% zero-retx</td></tr>
+          <tr><td>GEO Satellite 50M / 600ms RTT / 15% (300ms 1-way)</td><td class="num">-</td><td class="num">300.7</td><td class="num">331.3</td><td class="num">436.5</td><td class="num hi-amber">770.0 ms</td><td class="num">798.0 / 802.0</td><td class="num hi-green">98.2% zero-retx</td></tr>
         </tbody>
       </table>
     </div>
@@ -1176,7 +1176,7 @@
           <tr><td><strong>Extreme 70% Loss</strong></td><td class="wrap">70% loss + 15% reorder (span 200) + 5% duplicates (20,000 packets)</td><td class="num hi-green">100.000% (20,000 / 20,000)</td><td>PASS</td></tr>
           <tr><td><strong>2,000,000-Packet Endurance</strong></td><td class="wrap">1M pkts @ 15% loss + 1M pkts @ 40% loss, monitoring live heap</td><td class="num hi-green">100.000% &amp; 100.000% · 2.05 MB live heap (1200-byte payloads)</td><td>PASS</td></tr>
           <tr><td><strong>Edge &amp; Fuzz Safety</strong></td><td class="wrap">32-bit wraparound (across 2<sup>32</sup>) / ±50k malformed fuzzing / 35% overload fallback</td><td class="num hi-green">100.0% · 0 panics · 64.4% direct</td><td>PASS</td></tr>
-          <tr><td><strong>SIMD Coding Speed</strong></td><td class="wrap">1,400B payloads, ARM64 NEON assembly nibble-table MAC (1 / 4 / 8 goroutines; AMD64 SSSE3/AVX2 + pure-Go fallback)</td><td class="num hi-cyan">10%: 1-Core Enc 22.6 / Dec 24.6G · 8-Core 56.3G; 50%: 8-Core 16.9G</td><td>PASS</td></tr>
+          <tr><td><strong>SIMD Coding Speed</strong></td><td class="wrap">1,400B payloads, ARM64 NEON assembly nibble-table MAC (1 / 4 / 8 goroutines; AMD64 SSSE3/AVX2 + pure-Go fallback)</td><td class="num hi-cyan">10%: 1-Core Enc 21.6 / Dec 22.5G · 8-Core 53.4G; 50%: 8-Core 15.1G</td><td>PASS</td></tr>
         </tbody>
       </table>
     </div>
@@ -1188,11 +1188,11 @@
     <div class="bug-card">
       <h4>Bug 1: Enabling FEC Initially Made Throughput Worse</h4>
       <p><strong>Cause</strong>: <code>quic-go</code> defaults to NewReno, halving <code>cwnd</code> on every random loss.<br/>
-      <strong>Fix</strong>: Implemented FEC-aware BBRv2 coupled directly with <code>MarkFECRecovered</code>.</p>
+      <strong>Fix</strong>: Implemented FEC-aware BBRv3 coupled directly with <code>MarkFECRecovered</code>.</p>
     </div>
     <div class="bug-card">
       <h4>Bug 2: Rare 15 Mbps Stall During 6-Second 20% Loss Runs</h4>
-      <p><strong>Cause</strong>: The 10-slot BBRv2 max bandwidth filter advanced every <code>10 ms</code> instead of once per RTT round—meaning 10 slots held only <code>100 ms</code> (half of one 200 ms RTT). Any 100 ms ACK pause overwrote all 10 slots and latched <code>maxBW</code> at 15 Mbps.<br/>
+      <p><strong>Cause</strong>: The 10-slot BBRv3 max bandwidth filter advanced every <code>10 ms</code> instead of once per RTT round—meaning 10 slots held only <code>100 ms</code> (half of one 200 ms RTT). Any 100 ms ACK pause overwrote all 10 slots and latched <code>maxBW</code> at 15 Mbps.<br/>
       <strong>Fix</strong>: Strictly indexed <code>bwWindow[roundCount % 10]</code> taking the max within each RTT round. The failing run immediately jumped from <strong>15.4 Mbps to 168–172 Mbps (85% Shannon)</strong>.</p>
     </div>
     <div class="bug-card">
@@ -1230,7 +1230,7 @@
           <li><code>internal/fec/gf256.go</code>, <code>gf256_arm64.s</code>, <code>gf256_amd64.s</code> — GF(2<sup>8</sup>) tables &amp; NEON / SSSE3+AVX2 SIMD XOR/MAC kernels (with pure-Go fallback)</li>
           <li><code>internal/fec/engine.go</code> — Braid-QUIC codec, <code>ConfigForLoss</code> closed-form formulas &amp; burst-tail flush</li>
           <li><code>internal/wire/fec_frame.go</code>, <code>frame_type.go</code>, <code>frame_parser.go</code>, <code>transport_parameters.go</code> — <code>0xff0f</code> negotiation &amp; <code>0xfe01/0xfe02/0xfe03</code> frames</li>
-          <li><code>internal/congestion/bbrv2_sender.go</code> — IETF BBRv3-aligned FEC-aware congestion control (<code>Drain 0.35</code>, <code>ProbeBW_DOWN 0.90</code>, 15% headroom, exponential <code>ProbeUp</code>, randomized <code>ProbeCruise</code>, L4S <code>ecnAlpha</code>; exports <code>BBRv3Sender</code> alias)</li>
+          <li><code>internal/congestion/bbrv3_sender.go</code> — IETF BBRv3 FEC-aware congestion control (<code>Drain 0.35</code>, <code>ProbeBW_DOWN 0.90</code>, 15% headroom, exponential <code>ProbeUp</code>, randomized <code>ProbeCruise</code>, L4S <code>ecnAlpha</code>)</li>
           <li><code>internal/ackhandler/sent_packet_handler.go</code>, <code>wire_loss.go</code>, <code>sent_packet_history.go</code> — <code>MarkFECRecovered</code>, ACK-gap physical loss, active-window EWMA blending &amp; effective sample size <code>N_eff</code></li>
           <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 key export, 1.0σ UCB sizing, burst timer, pacer wiring &amp; stats</li>
         </ul>
@@ -1238,7 +1238,7 @@
       <div class="card">
         <h3>Go Usage Example</h3>
         <pre><code>cfg := &amp;quic.Config{
-    EnableBBRv2: true, // Enable built-in BBRv3 congestion control (EnableBBRv2 kept for compatibility)
+    EnableBBRv3: true, // Enable built-in BBRv3 congestion control
     EnableFEC:   true, // Negotiate 1-RTT encrypted adaptive FEC (Formula 8 + ConfigForLoss)
 
     // Recommended for high-BDP links (&gt;= 2.5x BDP):
@@ -1255,7 +1255,7 @@
       <ol style="margin:6px 0 0;">
         <li><strong>Extreme 600 ms GEO satellite (15% loss) and 300 ms / 50% loss tail</strong>: In always-adaptive mode, P50 stays within +0.7–12 ms of physical one-way delay and 81%–98.2% of messages avoid retransmission, while the worst erasure clusters still fall back cleanly to one QUIC 1.375× RTT time-threshold retransmission.</li>
         <li><strong>Sub-RTT cold-start bursts</strong>: Before the first 12 resolved packets return from the wire (the very first RTT of a new connection), adaptive FEC starts from <code>initialAdaptiveLoss = 0.08</code> (~16% redundancy); if a 40%+ loss connection terminates within 1.5 RTTs, full loss adaptation only engages after the first ACK-gap batch arrives.</li>
-        <li><strong>Multi-second outages (&gt; 255 packets)</strong>: Because <code>WinLen</code> is a compact 1-byte field (max 255), zero-retransmission blackout recovery caps around ~150 consecutive packets; longer link blackouts fall back cleanly to QUIC ARQ. (On CPU throughput, built-in ARM64 NEON and AMD64 SSSE3/AVX2 assembly achieves 22.6 / 24.6 Gbps single-core and 56.3 Gbps across 8 cores at 10% loss, with portable pure-Go fallback elsewhere.)</li>
+        <li><strong>Multi-second outages (&gt; 255 packets)</strong>: Because <code>WinLen</code> is a compact 1-byte field (max 255), zero-retransmission blackout recovery caps around ~150 consecutive packets; longer link blackouts fall back cleanly to QUIC ARQ. (On CPU throughput, built-in ARM64 NEON and AMD64 SSSE3/AVX2 assembly achieves 21.6 / 22.5 Gbps single-core and 53.4 Gbps across 8 cores at 10% loss, with portable pure-Go fallback elsewhere.)</li>
       </ol>
     </div>
   </section>

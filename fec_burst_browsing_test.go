@@ -62,11 +62,11 @@ func TestBurst_B1_NonFIN_PersistentStreamBursts(t *testing.T) {
 
 	for i, tc := range cases {
 		sOff := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, tc.loss, tc.cfg, false, 0, tc.numBursts, tc.burstSize, 60*time.Millisecond, false, int64(9500+i))
-		t.Logf("%-26s | BBRv2 OFF  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
+		t.Logf("%-26s | BBRv3 OFF  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
 			tc.name, sOff.p50, sOff.avg, sOff.p95, sOff.p99, sOff.maxMs, sOff.noRetxPct, sOff.fecRec)
 
 		sOn := runStreamLatencyBench(t, 250.0, 100*time.Millisecond, tc.loss, tc.cfg, true, tc.c, tc.numBursts, tc.burstSize, 60*time.Millisecond, false, int64(9500+i))
-		t.Logf("%-26s | BBRv2+FEC  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
+		t.Logf("%-26s | BBRv3+FEC  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %6.1f%% | %6d",
 			tc.name, sOn.p50, sOn.avg, sOn.p95, sOn.p99, sOn.maxMs, sOn.noRetxPct, sOn.fecRec)
 		require.LessOrEqual(t, sOn.p99, sOff.p99*1.05)
 	}
@@ -107,7 +107,7 @@ func TestBurst_B2_MultiStageDependent_QUICWaterfall(t *testing.T) {
 			MaxStreamReceiveWindow:         32 * 1024 * 1024,
 			InitialConnectionReceiveWindow: 32 * 1024 * 1024,
 			MaxConnectionReceiveWindow:     64 * 1024 * 1024,
-			EnableBBRv2:                    true,
+			EnableBBRv3:                    true,
 			EnableFEC:                      enableFEC,
 			DisablePathMTUDiscovery:        true,
 		}
@@ -272,9 +272,9 @@ func TestBurst_B2_MultiStageDependent_QUICWaterfall(t *testing.T) {
 	for i, wc := range wCases {
 		r := results[i]
 		require.NoError(t, r.err, "channel %s failed", wc.name)
-		t.Logf("%-17s | BBRv2 OFF  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | -",
+		t.Logf("%-17s | BBRv3 OFF  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | -",
 			wc.name, r.p50Off, r.avgOff, r.p95Off, r.p99Off, r.maxOff)
-		t.Logf("%-17s | BBRv2+FEC  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %.2fx / %.2fx",
+		t.Logf("%-17s | BBRv3+FEC  | %7.1f | %7.1f | %7.1f | %7.1f | %7.1f | %.2fx / %.2fx",
 			wc.name, r.p50On, r.avgOn, r.p95On, r.p99On, r.maxOn, r.avgOff/r.avgOn, r.p99Off/r.p99On)
 		require.Less(t, r.avgOn, r.avgOff)
 	}

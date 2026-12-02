@@ -162,7 +162,7 @@ func runLFN250Transfer(
 	sizeBytes int,
 	fwdLoss, revLoss float64,
 	configureCli func(*lfn250Conn),
-	enableBBRv2, enableFEC bool,
+	enableBBRv3, enableFEC bool,
 	redundancy float64,
 	seed int64,
 ) lfnResult {
@@ -193,7 +193,7 @@ func runLFN250Transfer(
 		MaxStreamReceiveWindow:         64 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 48 * 1024 * 1024,
 		MaxConnectionReceiveWindow:     96 * 1024 * 1024,
-		EnableBBRv2:                    enableBBRv2,
+		EnableBBRv3:                    enableBBRv3,
 		EnableFEC:                      enableFEC,
 		DisablePathMTUDiscovery:        true,
 	}
@@ -304,7 +304,7 @@ func TestLFN250M_1_FullSpectrum(t *testing.T) {
 	}
 	const size = 4 * 1024 * 1024 // 4 MB encrypted stream
 	t.Logf("=== LFN-1: 250 Mbps / 200 ms RTT (BDP=6.25 MB) | 4 MB Encrypted QUIC Stream ===")
-	t.Logf("  Loss  | Shannon | BBRv2 Only (Mbps / ms)  | BBRv2+FEC (Mbps / ms / Sh%%)  | WireX | FECRec / RetxSaved")
+	t.Logf("  Loss  | Shannon | BBRv3 Only (Mbps / ms)  | BBRv3+FEC (Mbps / ms / Sh%%)  | WireX | FECRec / RetxSaved")
 	t.Logf("  ------+---------+-------------------------+------------------------------+-------+-------------------")
 
 	cases := []struct {
@@ -330,7 +330,7 @@ func TestLFN250M_1_FullSpectrum(t *testing.T) {
 				rFEC.goodputMbps, rFEC.dur.Milliseconds(), rFEC.shannonPct,
 				rFEC.wireRatio, rFEC.fecRec, rFEC.retxSaved)
 		} else {
-			t.Logf("  %4.0f%% | %5.1fM  |   (BBRv2 >20s collapse) | %6.2fM / %5dms (%5.1f%%)  | %4.2fx | %4d / %4d",
+			t.Logf("  %4.0f%% | %5.1fM  |   (BBRv3 >20s collapse) | %6.2fM / %5dms (%5.1f%%)  | %4.2fx | %4d / %4d",
 				tc.loss*100, 250.0*(1-tc.loss),
 				rFEC.goodputMbps, rFEC.dur.Milliseconds(), rFEC.shannonPct,
 				rFEC.wireRatio, rFEC.fecRec, rFEC.retxSaved)
@@ -406,7 +406,7 @@ func TestLFN250M_2_TortureMatrix(t *testing.T) {
 			InitialConnectionReceiveWindow: 24 * 1024 * 1024,
 			MaxConnectionReceiveWindow:     48 * 1024 * 1024,
 			EnableDatagrams:                true,
-			EnableBBRv2:                    true,
+			EnableBBRv3:                    true,
 			EnableFEC:                      true,
 			DisablePathMTUDiscovery:        true,
 		}
@@ -576,7 +576,7 @@ func TestLFN250M_4_LatencyDistribution(t *testing.T) {
 			MaxStreamReceiveWindow:         32 * 1024 * 1024,
 			InitialConnectionReceiveWindow: 24 * 1024 * 1024,
 			MaxConnectionReceiveWindow:     48 * 1024 * 1024,
-			EnableBBRv2:                    true,
+			EnableBBRv3:                    true,
 			EnableFEC:                      enableFEC,
 			DisablePathMTUDiscovery:        true,
 		}
@@ -657,9 +657,9 @@ func TestLFN250M_4_LatencyDistribution(t *testing.T) {
 		seed := int64(8100 + idx*13)
 		p50Off, avgOff, p95Off, p99Off, _ := runStreamLat(tc.loss, false, 0, seed)
 		p50On, avgOn, p95On, p99On, rec := runStreamLat(tc.loss, true, tc.red, seed)
-		t.Logf("  %4.0f%% | BBRv2 OFF  | %8.1f | %8.1f | %8.1f | %8.1f | +%5.1fms (P99 +%5.1fms) | %5d",
+		t.Logf("  %4.0f%% | BBRv3 OFF  | %8.1f | %8.1f | %8.1f | %8.1f | +%5.1fms (P99 +%5.1fms) | %5d",
 			tc.loss*100, p50Off, avgOff, p95Off, p99Off, avgOff-100.0, p99Off-100.0, 0)
-		t.Logf("  %4.0f%% | BBRv2+FEC  | %8.1f | %8.1f | %8.1f | %8.1f | +%5.1fms (P99 +%5.1fms) | %5d",
+		t.Logf("  %4.0f%% | BBRv3+FEC  | %8.1f | %8.1f | %8.1f | %8.1f | +%5.1fms (P99 +%5.1fms) | %5d",
 			tc.loss*100, p50On, avgOn, p95On, p99On, avgOn-100.0, p99On-100.0, rec)
 	}
 
@@ -681,7 +681,7 @@ func TestLFN250M_4_LatencyDistribution(t *testing.T) {
 		cfg := &Config{
 			InitialPacketSize:       1400,
 			EnableDatagrams:         true,
-			EnableBBRv2:             true,
+			EnableBBRv3:             true,
 			EnableFEC:               true,
 			DisablePathMTUDiscovery: true,
 		}
@@ -799,7 +799,7 @@ func TestLFN_5_MultiEnv_HighRTT_HighLoss(t *testing.T) {
 			MaxStreamReceiveWindow:         64 * 1024 * 1024,
 			InitialConnectionReceiveWindow: 48 * 1024 * 1024,
 			MaxConnectionReceiveWindow:     96 * 1024 * 1024,
-			EnableBBRv2:                    true,
+			EnableBBRv3:                    true,
 			EnableFEC:                      true,
 			DisablePathMTUDiscovery:        true,
 		}
@@ -898,7 +898,7 @@ func TestLFN_5_MultiEnv_HighRTT_HighLoss(t *testing.T) {
 			MaxStreamReceiveWindow:         32 * 1024 * 1024,
 			InitialConnectionReceiveWindow: 24 * 1024 * 1024,
 			MaxConnectionReceiveWindow:     48 * 1024 * 1024,
-			EnableBBRv2:                    true,
+			EnableBBRv3:                    true,
 			EnableFEC:                      true,
 			DisablePathMTUDiscovery:        true,
 		}

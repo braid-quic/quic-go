@@ -1392,8 +1392,8 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 		h.hist.RemovePathProbe(pn)
 	}
 	h.congestionMutex.Lock()
-	if bbr, ok := h.congestion.(*congestion.BBRv2Sender); ok {
-		h.congestion = congestion.NewBBRv2Sender(h.rttStats, initialMaxDatagramSize, bbr.FECMode(), h.qlogger)
+	if bbr, ok := h.congestion.(*congestion.BBRv3Sender); ok {
+		h.congestion = congestion.NewBBRv3Sender(h.rttStats, initialMaxDatagramSize, bbr.FECMode(), h.qlogger)
 	} else {
 		h.congestion = congestion.NewCubicSender(
 			congestion.DefaultClock{},
@@ -1428,7 +1428,7 @@ func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionCont
 }
 
 // SetInternalCongestionControl replaces the congestion controller with an internal
-// quic-go implementation (e.g. BBRv2Sender). Safe for concurrent use.
+// quic-go implementation (e.g. BBRv3Sender). Safe for concurrent use.
 func (h *sentPacketHandler) SetInternalCongestionControl(cc congestion.SendAlgorithmWithDebugInfos) {
 	if cc == nil {
 		return
@@ -1443,11 +1443,11 @@ func (h *sentPacketHandler) SetInternalCongestionControl(cc congestion.SendAlgor
 	h.congestionMutex.Unlock()
 }
 
-// UseBBRv2 installs BBRv2Sender (or updates its FEC mode if already installed).
+// UseBBRv3 installs BBRv3Sender (or updates its FEC mode if already installed).
 // Safe for concurrent use from outside the connection run loop.
-func (h *sentPacketHandler) UseBBRv2(initialMaxDatagramSize protocol.ByteCount, fecMode bool) {
+func (h *sentPacketHandler) UseBBRv3(initialMaxDatagramSize protocol.ByteCount, fecMode bool) {
 	h.congestionMutex.Lock()
-	if bbr, ok := h.congestion.(*congestion.BBRv2Sender); ok {
+	if bbr, ok := h.congestion.(*congestion.BBRv3Sender); ok {
 		bbr.SetFECMode(fecMode)
 		h.congestionMutex.Unlock()
 		return
@@ -1458,7 +1458,7 @@ func (h *sentPacketHandler) UseBBRv2(initialMaxDatagramSize protocol.ByteCount, 
 	if initialMaxDatagramSize == 0 {
 		initialMaxDatagramSize = protocol.InitialPacketSize
 	}
-	h.congestion = congestion.NewBBRv2Sender(h.rttStats, initialMaxDatagramSize, fecMode, h.qlogger)
+	h.congestion = congestion.NewBBRv3Sender(h.rttStats, initialMaxDatagramSize, fecMode, h.qlogger)
 	h.congestionMutex.Unlock()
 }
 

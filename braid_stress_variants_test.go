@@ -246,7 +246,7 @@ func TestStressVar_1_FullDuplexBidirectional_AsymLossAndReorder(t *testing.T) {
 		MaxStreamReceiveWindow:         32 << 20,
 		InitialConnectionReceiveWindow: 24 << 20,
 		MaxConnectionReceiveWindow:     48 << 20,
-		EnableBBRv2:                    true,
+		EnableBBRv3:                    true,
 		EnableFEC:                      true,
 		EnableDatagrams:                true,
 		DisablePathMTUDiscovery:        true,
@@ -475,7 +475,7 @@ func TestStressVar_2_SharedBottleneck_CompetingFlows(t *testing.T) {
 					MaxStreamReceiveWindow:         48 << 20,
 					InitialConnectionReceiveWindow: 36 << 20,
 					MaxConnectionReceiveWindow:     72 << 20,
-					EnableBBRv2:                    true,
+					EnableBBRv3:                    true,
 					EnableFEC:                      enableFEC,
 					DisablePathMTUDiscovery:        true,
 				}
@@ -577,7 +577,7 @@ func TestStressVar_2_SharedBottleneck_CompetingFlows(t *testing.T) {
 
 	runCompetition("2xAutoFEC_0pctLoss_50msFIFO", 0.0, true, true)
 	runCompetition("2xAutoFEC_15pctLoss_50msFIFO", 0.15, true, true)
-	runCompetition("AutoFEC_vs_PlainBBRv2_0pctLoss_50msFIFO", 0.0, true, false)
+	runCompetition("AutoFEC_vs_PlainBBRv3_0pctLoss_50msFIFO", 0.0, true, false)
 }
 
 // ============================================================================
@@ -622,7 +622,7 @@ func TestStressVar_3_DynamicBandwidthAndRTTShift_Handover(t *testing.T) {
 		MaxStreamReceiveWindow:         48 << 20,
 		InitialConnectionReceiveWindow: 36 << 20,
 		MaxConnectionReceiveWindow:     72 << 20,
-		EnableBBRv2:                    true,
+		EnableBBRv3:                    true,
 		EnableFEC:                      true,
 		DisablePathMTUDiscovery:        true,
 	}
@@ -756,7 +756,7 @@ func TestStressVar_4_ActivePathMigration_UnderFECAndLoss(t *testing.T) {
 		MaxStreamReceiveWindow:         32 << 20,
 		InitialConnectionReceiveWindow: 24 << 20,
 		MaxConnectionReceiveWindow:     48 << 20,
-		EnableBBRv2:                    true,
+		EnableBBRv3:                    true,
 		EnableFEC:                      true,
 		DisablePathMTUDiscovery:        true,
 	}
@@ -827,7 +827,7 @@ func TestStressVar_4_ActivePathMigration_UnderFECAndLoss(t *testing.T) {
 			require.NoError(t, p2.Probe(ctx))
 			require.NoError(t, p2.Switch())
 			require.True(t, cliConn.sentPacketHandler.(interface{ CongestionFECMode() bool }).CongestionFECMode(),
-				"BBRv2 FEC mode must survive path migration")
+				"BBRv3 FEC mode must survive path migration")
 		}
 		if !migrated3 && off >= 2*totalBytes/3 {
 			migrated3 = true
@@ -836,7 +836,7 @@ func TestStressVar_4_ActivePathMigration_UnderFECAndLoss(t *testing.T) {
 			require.NoError(t, p3.Probe(ctx))
 			require.NoError(t, p3.Switch())
 			require.True(t, cliConn.sentPacketHandler.(interface{ CongestionFECMode() bool }).CongestionFECMode(),
-				"BBRv2 FEC mode must survive second path migration")
+				"BBRv3 FEC mode must survive second path migration")
 		}
 	}
 	require.NoError(t, st.Close())
@@ -893,7 +893,7 @@ func TestStressVar_5_DatagramStorm_BurstLossAndReorder_ZeroDup(t *testing.T) {
 			MaxStreamReceiveWindow:         16 << 20,
 			InitialConnectionReceiveWindow: 12 << 20,
 			MaxConnectionReceiveWindow:     24 << 20,
-			EnableBBRv2:                    true,
+			EnableBBRv3:                    true,
 			EnableFEC:                      enableFEC,
 			EnableDatagrams:                true,
 			DisablePathMTUDiscovery:        true,
@@ -1059,7 +1059,7 @@ func TestStressVar_6_PolicerAndStreamChurnChaos(t *testing.T) {
 		InitialConnectionReceiveWindow: 16 << 20,
 		MaxConnectionReceiveWindow:     32 << 20,
 		MaxIncomingStreams:             128,
-		EnableBBRv2:                    true,
+		EnableBBRv3:                    true,
 		EnableFEC:                      true,
 		DisablePathMTUDiscovery:        true,
 	}

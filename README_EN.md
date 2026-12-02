@@ -31,7 +31,7 @@ The standalone technical whitepaper—covering step-by-step derivations of all 9
   - Hardened decoder: fixed-capacity 256-column overflow-safe Gaussian elimination, RFC 1982 wrap-safe 32-bit sequence numbers, constant memory (about `2 MB` of live heap per encoder + decoder pair at a full-MTU 1200-byte payload, allocated lazily only once FEC is activated), and `maxWinLen`-guarded eviction.
 - **Tight Coupling with Loss Recovery & BBRv3**:
   - Incoming `0xfe03` (`FEC_RECOVERED`) frames call `sentPacketHandler.MarkFECRecovered(pn)` to release `bytesInFlight`, acknowledge contained stream frames (canceling spurious retransmissions), and prevent false congestion events.
-  - The built-in congestion controller (`internal/congestion/bbrv2_sender.go`, preserving `BBRv2Sender` / `EnableBBRv2` names for API compatibility with `BBRv3Sender` alias) is aligned to **IETF BBRv3** (`Drain 0.35`, `ProbeBW_DOWN 0.90`, 15% `inflight_hi` headroom, exponential `1,2,4,8...` MSS `ProbeBW_UP` probing with `2.25x` cwnd gain, randomized `ProbeCruise`, L4S `ecnAlpha` proportional backoff, and lower-bound reset on `ProbeRTT` exit), paired with a smooth logistic queuing-delay confidence weight (`w_rand`, with 2-RTT peak hold) to distinguish random link loss from bottleneck FIFO congestion.
+  - Built-in **IETF BBRv3** congestion control (`internal/congestion/bbrv3_sender.go`: `Drain 0.35`, `ProbeBW_DOWN 0.90`, 15% `inflight_hi` headroom, exponential `1,2,4,8...` MSS `ProbeBW_UP` probing with `2.25x` cwnd gain, randomized `ProbeCruise`, L4S `ecnAlpha` proportional backoff, and lower-bound reset on `ProbeRTT` exit), paired with a smooth logistic queuing-delay confidence weight (`w_rand`, with 2-RTT peak hold) to distinguish random link loss from bottleneck FIFO congestion.
   - Burst-tail protection: flushes tight GF(2^8) tail repairs immediately on `STREAM FIN`, and after an RTT-adaptive silence debounce (`2–10 ms`) for non-FIN bursts (WebSocket, RPC, 60fps video) with 0% extra overhead during continuous bulk downloads.
 
 ---
@@ -42,7 +42,7 @@ The standalone technical whitepaper—covering step-by-step derivations of all 9
 
 ```go
 cfg := &quic.Config{
-	EnableBBRv2: true, // Enable Braid-QUIC BBRv2 congestion control
+	EnableBBRv3: true, // Enable Braid-QUIC BBRv3 congestion control
 	EnableFEC:   true, // Negotiate encrypted 1-RTT adaptive FEC (0xff0f; redundancy is always auto-adaptive)
 
 	// Recommended for high-BDP links (e.g. 250 Mbps / 200 ms RTT -> BDP = 6.25 MB):
@@ -61,14 +61,14 @@ cliCfg := &quic.Config{
 	ChromeParrot:          true,
 	EnableFEC:             true,
 	OmitFECTransportParam: true,
-	EnableBBRv2:           true,
+	EnableBBRv3:           true,
 }
 
 // Server (never exposes 0xff0f to active probers)
 srvCfg := &quic.Config{
 	EnableFEC:             true,
 	OmitFECTransportParam: true,
-	EnableBBRv2:           true,
+	EnableBBRv3:           true,
 }
 
 // Once the encrypted 1-RTT control channel confirms mutual FEC support:
@@ -77,9 +77,9 @@ if err := conn.ActivateFEC(); err != nil {
 }
 ```
 
-You can also select built-in BBRv2 without FEC:
+You can also select built-in BBRv3 without FEC:
 ```go
-conn.UseBBRv2(false)
+conn.UseBBRv3(false)
 ```
 
 Inspect runtime FEC counters via `conn.ConnectionStats()`:
@@ -94,13 +94,13 @@ Inspect runtime FEC counters via `conn.ConnectionStats()`:
 
 | Test Scenario | Baseline (BBRv3, No FEC) | **Braid-QUIC (Always-Adaptive)** | Notes |
 | :--- | :---: | :---: | :--- |
-| **6s Sustained Bulk (0% / 1% / 10% / 20% / 40% / 60% loss)** | ~1.9 Mbps @ 20% | **96.7% / 94.5% / 89.8% / 88.7% / 85.2% / 71.1% Shannon** | Goodput 241.9 / 233.8 / 202.0 / 177.3 / **127.8** / 71.1 Mbps; wire ratio 0.96×–2.82× |
-| **50 ms Tail-Drop FIFO Bottleneck (0% random loss)** | 169.3–223.6 Mbps | **238.8–240.9 Mbps (95.5%–96.3% link util)** | Wire ratio **1.03×–1.04×** (no congestion amplification) |
-| **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% / Heavy Burst)** | 312 / 564 / 986 / 1,858 / 637 ms | **336 / 360 / 328 / 432 / 204 ms** | 100 ms 1-way floor; P50 100.2–108.3 ms; 92.5%–100.0% zero-retx |
-| **60fps 4 KB Video Frames P99 (20% / 40% / heavy burst)** | 933 / 2,275 / 631 ms | **151.8 / 219.3 / 175.3 ms** | 99.7%–100.0% zero-retx (up to 10.4×–17.4× lower P99) |
-| **Latency Under Saturating Bulk (0%+50ms FIFO / 20% loss)** | 0.6M bulk, P99 1,165 ms @ 20% | **0% FIFO: 205.9M bulk + P99 147.4 ms; 20%: 151.4M bulk** | Zero bufferbloat under full load |
-| **Simulated 3-Stage Web Waterfall P99 (QUIC multi-stream, 10% / 20% / GE4, N=100)** | 1,749 / 1,758 / 1,521 ms | **637.1 / 878.9 / 651.9 ms** | 600 ms 3-RTT floor (P50 steady at **619.3–619.5 ms**) |
-| **SIMD Codec Throughput & 2M-Packet Endurance (ARM64 NEON)** | - | **1-Core Enc 22.6 / Dec 24.6 Gbps; 8-Core E2E 56.3 Gbps (10% loss)** | 2M pkts 100.000% recovery, 0 byte errors; **2.05 MB** live heap at 1200B payload |
+| **6s Sustained Bulk (0% / 1% / 10% / 20% / 40% / 60% loss)** | ~1.9 Mbps @ 20% | **97.5% / 93.5% / 90.5% / 88.2% / 79.2% / 63.9% Shannon** | Goodput 243.9 / 231.5 / 203.7 / 176.5 / 118.8 / 63.9 Mbps; wire ratio 0.97×–3.26× |
+| **50 ms Tail-Drop FIFO Bottleneck (0% random loss)** | 163.8 Mbps (65.5%) | **239.2 Mbps (95.7% link util)** | Wire ratio **1.04×** (no congestion amplification) |
+| **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% / Heavy Burst)** | 313 / 703 / 1,402 / 1,914 / 736 ms | **336 / 320 / 308 / 384 / 371 ms** | 100 ms 1-way floor; P50 100.2–108.0 ms; 92.0%–97.3% zero-retx |
+| **60fps 4 KB Video Frames P99 (20% / 40% / heavy burst)** | 1,102 / 2,158 / 677 ms | **147.3 / 145.4 / 168.0 ms** | **100.0% zero-retx** (14.8× lower P99 @ 40% loss) |
+| **Latency Under Saturating Bulk (0%+50ms FIFO / 20% loss)** | 0% FIFO: 149.8M, P99 374ms; 20%: 0.4M | **0% FIFO: 206.2M + P99 146.2 ms; 20%: 148.2M** | +38% to 370× bulk speed with zero bufferbloat |
+| **Simulated 3-Stage Web Waterfall P99 (QUIC multi-stream, 10% / 20% / GE4, N=100)** | 4,312 / 4,834 / 4,021 ms | **659.7 / 663.2 / 653.1 ms** | 600 ms 3-RTT floor (P50 **619.5–620.1 ms**, **6.2×–7.3×** faster P99) |
+| **SIMD Codec Throughput & 2M-Packet Endurance (ARM64 NEON)** | - | **1-Core Enc 21.6 / Dec 22.5 Gbps; 8-Core E2E 53.4 Gbps (10% loss)** | 2M pkts 100.000% recovery, 0 byte errors; **2.05 MB** live heap at 1200B payload |
 
 ---
 
@@ -134,9 +134,9 @@ go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
 - `internal/fec/braid_codec_stress_test.go`, `braid_codec_variants_test.go` — Codec endurance, channel-loss variant, and throughput torture tests
 - `internal/handshake/tls_conn_utls.go`, `crypto_setup.go` — Unified `ExportKeyingMaterial` across stdlib `crypto/tls` and uTLS (`ChromeParrot`)
 - `internal/wire/fec_frame.go`, `frame_type.go`, `frame_parser.go`, `transport_parameters.go` — 1-RTT encrypted FEC wire frames, atomic parser toggle, and `0xff0f` negotiation
-- `internal/congestion/bbrv2_sender.go`, `bbrv2_sender_test.go` — IETF BBRv3-aligned FEC-aware congestion controller (`BBRv2Sender` compat name + `BBRv3Sender` alias)
+- `internal/congestion/bbrv3_sender.go`, `bbrv3_sender_test.go` — IETF BBRv3 FEC-aware congestion controller and unit tests
 - `internal/ackhandler/sent_packet_handler.go`, `wire_loss.go`, `wire_loss_test.go`, `sent_packet_history.go` — `MarkFECRecovered`, ACK-gap physical wire-loss estimator, active-window EWMA blending, and effective sample size `N_eff`
-- `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC connection integration, `ActivateFEC()`, `UseBBRv2`, one-sided `1.0σ` UCB sizing, and stats
+- `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC connection integration, `ActivateFEC()`, `UseBBRv3`, one-sided `1.0σ` UCB sizing, and stats
 - `fec_chrome_parrot_test.go`, `fec_e2e_test.go`, `fec_packer_test.go`, `fec_controller_test.go` — E2E and `ChromeParrot` integration tests
 - `braid_e2e_stress_test.go`, `braid_stress_variants_test.go`, `fec_burst_browsing_test.go`, `fec_p99_latency_stress_test.go`, `fec_lfn_250m_200ms_test.go`, `fec_comprehensive_stress_test.go` — Full-scenario E2E stress test suites (skipped under `-short`)
 

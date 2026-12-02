@@ -12,10 +12,10 @@ import (
 	"github.com/apernet/quic-go/qlogwriter"
 )
 
-type bbrv2Mode uint8
+type bbrv3Mode uint8
 
 const (
-	bbrStartup bbrv2Mode = iota
+	bbrStartup bbrv3Mode = iota
 	bbrDrain
 	bbrProbeBW
 	bbrProbeRTT
@@ -35,7 +35,7 @@ const (
 	bbrStartupPacingGain     = 2.77 // 2 / ln(2) rounded down to BBRv3's 2.77
 	bbrStartupCwndGain       = 2.0
 	bbrDrainPacingGain       = 0.35 // BBRv3 Drain gain (1 / 2.89) drains Startup queue in ~1 RTT
-	bbrProbeBWDownPacingGain = 0.90 // BBRv3 ProbeBW_DOWN gain (raised from BBRv2's 0.75)
+	bbrProbeBWDownPacingGain = 0.90 // BBRv3 ProbeBW_DOWN gain (raised from BBRv3's 0.75)
 	bbrProbeBWUpPacingGain   = 1.25
 	bbrProbeBWCwndGain       = 2.0
 	bbrProbeBWUpCwndGain     = 2.25 // BBRv3 ProbeBW_UP cwnd gain avoids cwnd-capping 1.25x probes
@@ -58,10 +58,10 @@ type bwSample struct {
 	bw    Bandwidth
 }
 
-// BBRv2Sender implements IETF BBRv3 (draft-ietf-ccwg-bbr) congestion control for quic-go
+// BBRv3Sender implements IETF BBRv3 (draft-ietf-ccwg-bbr) congestion control for quic-go
 // with native pacer integration and optional Braid-QUIC FEC-aware non-congestion loss
-// tolerance. The type name BBRv2Sender is retained for API compatibility.
-type BBRv2Sender struct {
+// tolerance.
+type BBRv3Sender struct {
 	rttStats        *utils.RTTStats
 	pacer           *pacer
 	qlogger         qlogwriter.Recorder
@@ -69,7 +69,7 @@ type BBRv2Sender struct {
 	fecMode         atomic.Bool          // when true, paired with encrypted 1-RTT FEC (uses RTT inflation + ECN, not raw loss)
 	clock           func() monotime.Time // monotime.Now, replaceable in tests
 
-	mode        bbrv2Mode
+	mode        bbrv3Mode
 	probePhase  bbrProbeBWPhase
 	cycleStart  monotime.Time
 	probeRTTEnd monotime.Time
@@ -126,25 +126,21 @@ type BBRv2Sender struct {
 	cwndGain           float64
 }
 
-// BBRv3Sender aliases BBRv2Sender (which implements IETF BBRv3).
-type BBRv3Sender = BBRv2Sender
+var _ SendAlgorithmWithDebugInfos = &BBRv3Sender{}
 
-var _ SendAlgorithmWithDebugInfos = &BBRv2Sender{}
-
-// NewBBRv2Sender creates a BBRv3 congestion controller (retained under the NewBBRv2Sender
-// constructor name for API compatibility).
+// NewBBRv3Sender creates a BBRv3 congestion controller.
 // Set fecMode=true when paired with encrypted 1-RTT FEC so random link losses recovered
 // by FEC do not collapse cwnd (congestion is detected via RTT inflation and ECN).
-func NewBBRv2Sender(
+func NewBBRv3Sender(
 	rttStats *utils.RTTStats,
 	initialMaxDatagramSize protocol.ByteCount,
 	fecMode bool,
 	qlogger qlogwriter.Recorder,
-) *BBRv2Sender {
+) *BBRv3Sender {
 	initCwnd := protocol.ByteCount(bbrInitialCWND) * initialMaxDatagramSize
 	p := newPacer()
 	p.SetMaxDatagramSize(initialMaxDatagramSize)
-	b := &BBRv2Sender{
+	b := &BBRv3Sender{
 		rttStats:         rttStats,
 		pacer:            p,
 		qlogger:          qlogger,
@@ -168,17 +164,7 @@ func NewBBRv2Sender(
 	return b
 }
 
-// NewBBRv3Sender creates a BBRv3 congestion controller.
-func NewBBRv3Sender(
-	rttStats *utils.RTTStats,
-	initialMaxDatagramSize protocol.ByteCount,
-	fecMode bool,
-	qlogger qlogwriter.Recorder,
-) *BBRv3Sender {
-	return NewBBRv2Sender(rttStats, initialMaxDatagramSize, fecMode, qlogger)
-}
-
-func (b *BBRv2Sender) SetMaxDatagramSize(s protocol.ByteCount) {
+func (b *BBRv3Sender) SetMaxDatagramSize(s protocol.ByteCount) {
 	b.maxDatagramSize = s
 	b.pacer.SetMaxDatagramSize(s)
 	minC := protocol.ByteCount(bbrMinCWND) * s
@@ -187,7 +173,7 @@ func (b *BBRv2Sender) SetMaxDatagramSize(s protocol.ByteCount) {
 	}
 }
 
-func (b *BBRv2Sender) currentMinRTT() time.Duration {
+func (b *BBRv3Sender) currentMinRTT() time.Duration {
 	if b.minRTT > 0 {
 		return b.minRTT
 	}
@@ -200,7 +186,7 @@ func (b *BBRv2Sender) currentMinRTT() time.Duration {
 	return 50 * time.Millisecond
 }
 
-func (b *BBRv2Sender) effectiveBW() Bandwidth {
+func (b *BBRv3Sender) effectiveBW() Bandwidth {
 	bw := b.maxBW
 	if b.bwLo > 0 && b.bwLo < bw {
 		bw = b.bwLo
@@ -213,7 +199,7 @@ func (b *BBRv2Sender) effectiveBW() Bandwidth {
 	return bw
 }
 
-func (b *BBRv2Sender) pacingRate() Bandwidth {
+func (b *BBRv3Sender) pacingRate() Bandwidth {
 	bw := b.effectiveBW()
 	if b.mode == bbrStartup && b.bwLo == 0 {
 		// During Startup, cwnd is sized at bbrStartupCwndGain * BDP (2.0x), so the
@@ -234,7 +220,7 @@ func (b *BBRv2Sender) pacingRate() Bandwidth {
 	return rate
 }
 
-func (b *BBRv2Sender) bdp(gain float64) protocol.ByteCount {
+func (b *BBRv3Sender) bdp(gain float64) protocol.ByteCount {
 	bw := b.effectiveBW()
 	rtt := b.currentMinRTT()
 	// bytes = (bw [bits/s] / 8) * rtt [s] * gain
@@ -247,15 +233,15 @@ func (b *BBRv2Sender) bdp(gain float64) protocol.ByteCount {
 	return bdpBytes
 }
 
-func (b *BBRv2Sender) TimeUntilSend(_ protocol.ByteCount) monotime.Time {
+func (b *BBRv3Sender) TimeUntilSend(_ protocol.ByteCount) monotime.Time {
 	return b.pacer.TimeUntilSend(b.pacingRate())
 }
 
-func (b *BBRv2Sender) HasPacingBudget(now monotime.Time) bool {
+func (b *BBRv3Sender) HasPacingBudget(now monotime.Time) bool {
 	return b.pacer.Budget(now, b.pacingRate()) >= b.maxDatagramSize
 }
 
-func (b *BBRv2Sender) OnPacketSent(
+func (b *BBRv3Sender) OnPacketSent(
 	sentTime monotime.Time,
 	_ protocol.ByteCount,
 	packetNumber protocol.PacketNumber,
@@ -277,11 +263,11 @@ func (b *BBRv2Sender) OnPacketSent(
 	}
 }
 
-func (b *BBRv2Sender) CanSend(bytesInFlight protocol.ByteCount) bool {
+func (b *BBRv3Sender) CanSend(bytesInFlight protocol.ByteCount) bool {
 	return bytesInFlight < b.GetCongestionWindow()
 }
 
-func (b *BBRv2Sender) GetCongestionWindow() protocol.ByteCount {
+func (b *BBRv3Sender) GetCongestionWindow() protocol.ByteCount {
 	minC := protocol.ByteCount(bbrMinCWND) * b.maxDatagramSize
 	if b.mode == bbrProbeRTT {
 		target := b.bdp(0.5)
@@ -296,13 +282,13 @@ func (b *BBRv2Sender) GetCongestionWindow() protocol.ByteCount {
 	return b.cwnd
 }
 
-func (b *BBRv2Sender) InSlowStart() bool { return b.mode == bbrStartup }
+func (b *BBRv3Sender) InSlowStart() bool { return b.mode == bbrStartup }
 
-func (b *BBRv2Sender) InRecovery() bool { return false }
+func (b *BBRv3Sender) InRecovery() bool { return false }
 
-func (b *BBRv2Sender) OnRetransmissionTimeout(_ bool) {}
+func (b *BBRv3Sender) OnRetransmissionTimeout(_ bool) {}
 
-func (b *BBRv2Sender) MaybeExitSlowStart() {}
+func (b *BBRv3Sender) MaybeExitSlowStart() {}
 
 // randomLossConfidence evaluates the smooth C^infinity logistic 2D queuing-delay confidence:
 //
@@ -321,11 +307,11 @@ func randomLossConfidence(latestRTT, minRTT time.Duration) float64 {
 	return 1.0 / (1.0 + math.Exp(6.0*(rq-0.85)))
 }
 
-func (b *BBRv2Sender) updateBWFilter(sample Bandwidth, isAppLimited bool) {
+func (b *BBRv3Sender) updateBWFilter(sample Bandwidth, isAppLimited bool) {
 	if sample == 0 {
 		return
 	}
-	// IETF BBRv2 §4.3.2: an app-limited sample may raise maxBW, but must never
+	// IETF BBRv3 §4.3.2: an app-limited sample may raise maxBW, but must never
 	// lower maxBW or overwrite a pipe-filling Bandwidth measurement.
 	if isAppLimited && sample < b.maxBW {
 		return
@@ -350,7 +336,7 @@ func (b *BBRv2Sender) updateBWFilter(sample Bandwidth, isAppLimited bool) {
 }
 
 // OnPacketAcked updates delivery rate, RTT, and cwnd using the real acknowledged byte count.
-func (b *BBRv2Sender) OnPacketAcked(ackedPacketNumber protocol.PacketNumber, ackedBytes, priorInFlight protocol.ByteCount, eventTime monotime.Time) {
+func (b *BBRv3Sender) OnPacketAcked(ackedPacketNumber protocol.PacketNumber, ackedBytes, priorInFlight protocol.ByteCount, eventTime monotime.Time) {
 	now := eventTime
 	if now.IsZero() {
 		now = b.clock()
@@ -359,11 +345,11 @@ func (b *BBRv2Sender) OnPacketAcked(ackedPacketNumber protocol.PacketNumber, ack
 }
 
 // OnPacketAckedWithSize is retained as an alias for tests and callers without eventTime.
-func (b *BBRv2Sender) OnPacketAckedWithSize(ackedPacketNumber protocol.PacketNumber, ackedBytes, priorInFlight protocol.ByteCount) {
+func (b *BBRv3Sender) OnPacketAckedWithSize(ackedPacketNumber protocol.PacketNumber, ackedBytes, priorInFlight protocol.ByteCount) {
 	b.onPacketAckedAt(ackedPacketNumber, ackedBytes, priorInFlight, b.clock())
 }
 
-func (b *BBRv2Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, ackedBytes, priorInFlight protocol.ByteCount, now monotime.Time) {
+func (b *BBRv3Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, ackedBytes, priorInFlight protocol.ByteCount, now monotime.Time) {
 	b.priorInFlight = priorInFlight
 	if priorInFlight > b.roundPeakInFlight {
 		b.roundPeakInFlight = priorInFlight
@@ -483,7 +469,7 @@ func (b *BBRv2Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 	}
 }
 
-func (b *BBRv2Sender) nextRandUint32() uint32 {
+func (b *BBRv3Sender) nextRandUint32() uint32 {
 	// xorshift64* — lock-free per-connection jitter for BBRv3 ProbeBW desynchronization.
 	x := b.prngState
 	if x == 0 {
@@ -498,7 +484,7 @@ func (b *BBRv2Sender) nextRandUint32() uint32 {
 
 // pickProbeWait selects BBRv3's randomized ProbeBW_CRUISE duration and Reno-coexistence
 // round budget so competing flows at a shared bottleneck do not phase-lock their probes.
-func (b *BBRv2Sender) pickProbeWait() {
+func (b *BBRv3Sender) pickProbeWait() {
 	// Randomized time interval in [1.5s, 2.5s], floored at 6*minRTT on high-RTT links.
 	jitterMs := time.Duration(b.nextRandUint32()%1000) * time.Millisecond
 	b.bwProbeWait = max(1500*time.Millisecond+jitterMs, 6*b.currentMinRTT())
@@ -510,7 +496,7 @@ func (b *BBRv2Sender) pickProbeWait() {
 }
 
 // raiseInflightHiSlope updates BBRv3's exponential ProbeBW_UP slope (1, 2, 4, 8... MSS/RTT).
-func (b *BBRv2Sender) raiseInflightHiSlope() {
+func (b *BBRv3Sender) raiseInflightHiSlope() {
 	growthPkts := protocol.ByteCount(1) << min(b.probeUpRounds, bbrMaxProbeUpRounds)
 	b.probeUpRounds = min(b.probeUpRounds+1, bbrMaxProbeUpRounds)
 	cwndPkts := max(b.cwnd/b.maxDatagramSize, 1)
@@ -519,7 +505,7 @@ func (b *BBRv2Sender) raiseInflightHiSlope() {
 
 // inflightWithHeadroom returns BBRv3's 15%-headroom-bounded inflight_hi used during
 // ProbeBW_CRUISE and ProbeBW_DOWN to leave room for competing flows and micro-bursts.
-func (b *BBRv2Sender) inflightWithHeadroom() protocol.ByteCount {
+func (b *BBRv3Sender) inflightWithHeadroom() protocol.ByteCount {
 	if b.inflightHi == protocol.MaxByteCount {
 		return protocol.MaxByteCount
 	}
@@ -530,12 +516,12 @@ func (b *BBRv2Sender) inflightWithHeadroom() protocol.ByteCount {
 	return max(b.inflightHi-headroom, bbrMinCWND*b.maxDatagramSize)
 }
 
-func (b *BBRv2Sender) resetLowerBounds() {
+func (b *BBRv3Sender) resetLowerBounds() {
 	b.bwLo = 0
 	b.inflightLo = protocol.MaxByteCount
 }
 
-func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration) {
+func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration) {
 	total := b.roundAcked + b.roundLost
 	lossRate := 0.0
 	ecnRatio := 0.0
@@ -728,16 +714,16 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 	b.roundMaxBW = 0
 }
 
-func (b *BBRv2Sender) growStartupWindow(increment, priorInFlight protocol.ByteCount) {
+func (b *BBRv3Sender) growStartupWindow(increment, priorInFlight protocol.ByteCount) {
 	// Require meaningful window usage so app-limited flows cannot inflate cwnd
 	// indefinitely, while keeping enough headroom (cwnd/3) for a full-window ACK
-	// batch to achieve BBRv2's 2.77x per-RTT Startup growth without stalling mid-batch.
+	// batch to achieve BBRv3's 2.77x per-RTT Startup growth without stalling mid-batch.
 	if b.mode == bbrStartup && priorInFlight >= b.cwnd/3 {
 		b.cwnd = max(b.cwnd+increment, b.bdp(b.cwndGain)+3*b.maxDatagramSize)
 	}
 }
 
-func (b *BBRv2Sender) updateCwnd() {
+func (b *BBRv3Sender) updateCwnd() {
 	hiCap := b.inflightHi
 	// BBRv3 §4.3.3.6: enforce 15% headroom below inflight_hi during ProbeBW_CRUISE
 	// and ProbeBW_DOWN; release headroom in ProbeBW_REFILL and ProbeBW_UP to probe.
@@ -748,7 +734,7 @@ func (b *BBRv2Sender) updateCwnd() {
 	b.cwnd = max(target, bbrMinCWND*b.maxDatagramSize)
 }
 
-func (b *BBRv2Sender) OnCongestionEvent(_ protocol.PacketNumber, _ protocol.ByteCount, _ protocol.ByteCount) {
+func (b *BBRv3Sender) OnCongestionEvent(_ protocol.PacketNumber, _ protocol.ByteCount, _ protocol.ByteCount) {
 	b.roundLost++
 	if b.fecMode.Load() {
 		// In Braid-QUIC FEC mode, isolated random drops are recovered by encrypted 1-RTT FEC;
@@ -774,7 +760,7 @@ func (b *BBRv2Sender) OnCongestionEvent(_ protocol.PacketNumber, _ protocol.Byte
 	}
 }
 
-func (b *BBRv2Sender) OnECNCongestionEvent(_ protocol.PacketNumber) {
+func (b *BBRv3Sender) OnECNCongestionEvent(_ protocol.PacketNumber) {
 	b.ecnEvents++
 	// BBRv3 §4.5.6.3: proportional L4S/DCTCP ECN backoff using ecnAlpha:
 	//   factor = 1 - bbrECNFactor * ecnAlpha
@@ -784,7 +770,7 @@ func (b *BBRv2Sender) OnECNCongestionEvent(_ protocol.PacketNumber) {
 	b.backOffOncePerRound(factor)
 }
 
-func (b *BBRv2Sender) backOffOncePerRound(factor float64) {
+func (b *BBRv3Sender) backOffOncePerRound(factor float64) {
 	if b.backedOffThisRound {
 		return
 	}
@@ -796,31 +782,31 @@ func (b *BBRv2Sender) backOffOncePerRound(factor float64) {
 	b.inflightLo = max(b.bdp(1.0), protocol.ByteCount(float64(b.cwnd)*factor))
 }
 
-func (b *BBRv2Sender) OnSpuriousLoss(_ protocol.PacketNumber) {
+func (b *BBRv3Sender) OnSpuriousLoss(_ protocol.PacketNumber) {
 	b.resetLowerBounds()
 }
 
 // SetFECMode enables or disables FEC-aware congestion control (should only be enabled
 // after both peers negotiate encrypted 1-RTT FEC during the handshake).
-func (b *BBRv2Sender) SetFECMode(enabled bool) {
+func (b *BBRv3Sender) SetFECMode(enabled bool) {
 	b.fecMode.Store(enabled)
 }
 
 // FECMode reports whether FEC-aware congestion control is currently active.
-func (b *BBRv2Sender) FECMode() bool {
+func (b *BBRv3Sender) FECMode() bool {
 	return b.fecMode.Load()
 }
 
 // SetWireLossRate supplies the unbiased physical link loss rate for delivery-rate
 // compensation in FEC mode.
-func (b *BBRv2Sender) SetWireLossRate(rate float64) {
+func (b *BBRv3Sender) SetWireLossRate(rate float64) {
 	if rate >= 0 && rate <= 1 {
 		b.wireLossEst = rate
 	}
 }
 
 // OnFECRecovered accounts for bytes recovered by encrypted 1-RTT FEC during Startup.
-func (b *BBRv2Sender) OnFECRecovered(bytes, priorInFlight protocol.ByteCount) {
+func (b *BBRv3Sender) OnFECRecovered(bytes, priorInFlight protocol.ByteCount) {
 	if !b.fecMode.Load() {
 		return
 	}

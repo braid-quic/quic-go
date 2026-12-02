@@ -337,13 +337,13 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	if s.config.EnableBBRv2 || s.config.EnableFEC {
+	if s.config.EnableBBRv3 || s.config.EnableFEC {
 		if setter, ok := s.sentPacketHandler.(interface {
 			SetInternalCongestionControl(internalCongestion.SendAlgorithmWithDebugInfos)
 		}); ok {
-			// Start BBRv2 in standard mode (fecMode=false); FEC-aware mode is enabled only
+			// Start BBRv3 in standard mode (fecMode=false); FEC-aware mode is enabled only
 			// after handshake completion or Conn.ActivateFEC confirms mutual FEC support.
-			setter.SetInternalCongestionControl(internalCongestion.NewBBRv2Sender(s.rttStats, s.config.initialPacketSize(), false, s.qlogger))
+			setter.SetInternalCongestionControl(internalCongestion.NewBBRv3Sender(s.rttStats, s.config.initialPacketSize(), false, s.qlogger))
 		}
 	}
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
@@ -491,13 +491,13 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
-	if s.config.EnableBBRv2 || s.config.EnableFEC {
+	if s.config.EnableBBRv3 || s.config.EnableFEC {
 		if setter, ok := s.sentPacketHandler.(interface {
 			SetInternalCongestionControl(internalCongestion.SendAlgorithmWithDebugInfos)
 		}); ok {
-			// Start BBRv2 in standard mode (fecMode=false); FEC-aware mode is enabled only
+			// Start BBRv3 in standard mode (fecMode=false); FEC-aware mode is enabled only
 			// after handshake completion or Conn.ActivateFEC confirms mutual FEC support.
-			setter.SetInternalCongestionControl(internalCongestion.NewBBRv2Sender(s.rttStats, s.config.initialPacketSize(), false, s.qlogger))
+			setter.SetInternalCongestionControl(internalCongestion.NewBBRv3Sender(s.rttStats, s.config.initialPacketSize(), false, s.qlogger))
 		}
 	}
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.config.initialPacketSize())))
@@ -3519,7 +3519,7 @@ func (c *Conn) exportFECSecret() ([]byte, error) {
 // resistance).
 //
 // Requires Config.EnableFEC to be true. Redundancy is always auto-adapted from observed
-// wire loss and queuing delay. It also installs or updates BBRv2 in FEC-aware mode and
+// wire loss and queuing delay. It also installs or updates BBRv3 in FEC-aware mode and
 // enables FEC-aware loss detection. Calling ActivateFEC when FEC is already active is a no-op.
 func (c *Conn) ActivateFEC() error {
 	if c.fec == nil {
@@ -3535,22 +3535,22 @@ func (c *Conn) ActivateFEC() error {
 	c.frameParser.SetSupportsFEC(true)
 	c.fec.Activate(secret)
 	if cc, ok := c.sentPacketHandler.(interface {
-		UseBBRv2(protocol.ByteCount, bool)
+		UseBBRv3(protocol.ByteCount, bool)
 		SetFECEnabled(bool)
 	}); ok {
-		cc.UseBBRv2(protocol.ByteCount(c.InitialPacketSize()), true)
+		cc.UseBBRv3(protocol.ByteCount(c.InitialPacketSize()), true)
 		cc.SetFECEnabled(true)
 	}
 	return nil
 }
 
-// UseBBRv2 installs quic-go's built-in BBRv2 congestion controller (or updates its
-// FEC mode if BBRv2 is already active).
-func (c *Conn) UseBBRv2(fecMode bool) {
+// UseBBRv3 installs quic-go's built-in BBRv3 congestion controller (or updates its
+// FEC mode if BBRv3 is already active).
+func (c *Conn) UseBBRv3(fecMode bool) {
 	if setter, ok := c.sentPacketHandler.(interface {
-		UseBBRv2(protocol.ByteCount, bool)
+		UseBBRv3(protocol.ByteCount, bool)
 	}); ok {
-		setter.UseBBRv2(protocol.ByteCount(c.InitialPacketSize()), fecMode)
+		setter.UseBBRv3(protocol.ByteCount(c.InitialPacketSize()), fecMode)
 	}
 }
 

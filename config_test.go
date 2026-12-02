@@ -145,7 +145,7 @@ func configWithNonZeroNonFunctionFields(t *testing.T, chromeParrot bool) *Config
 			f.Set(reflect.ValueOf(true))
 		case "OmitFECTransportParam":
 			f.Set(reflect.ValueOf(true))
-		case "EnableBBRv2":
+		case "EnableBBRv3":
 			f.Set(reflect.ValueOf(true))
 		case "ChromeParrot":
 			f.Set(reflect.ValueOf(chromeParrot))
