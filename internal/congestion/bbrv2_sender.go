@@ -31,17 +31,26 @@ const (
 )
 
 const (
-	bbrStartupPacingGain = 2.77
-	bbrStartupCwndGain   = 2.0
-	bbrDrainPacingGain   = 0.35 // BBRv3 Drain gain (1 / 2.89) drains Startup queue in ~1 RTT
-	bbrProbeBWCwndGain   = 2.0
-	bbrBeta              = 0.7
-	bbrLossThresh        = 0.02 // 2% loss threshold (standard BBRv2)
-	bbrMinRTTWindow      = 10 * time.Second
-	bbrProbeRTTDuration  = 200 * time.Millisecond
-	bbrBWFilterRounds    = 10
-	bbrInitialCWND       = 32 // packets
-	bbrMinCWND           = 4  // packets
+	// IETF BBRv3 (draft-ietf-ccwg-bbr) core constants:
+	bbrStartupPacingGain     = 2.77 // 2 / ln(2) rounded down to BBRv3's 2.77
+	bbrStartupCwndGain       = 2.0
+	bbrDrainPacingGain       = 0.35 // BBRv3 Drain gain (1 / 2.89) drains Startup queue in ~1 RTT
+	bbrProbeBWDownPacingGain = 0.90 // BBRv3 ProbeBW_DOWN gain (raised from BBRv2's 0.75)
+	bbrProbeBWUpPacingGain   = 1.25
+	bbrProbeBWCwndGain       = 2.0
+	bbrProbeBWUpCwndGain     = 2.25 // BBRv3 ProbeBW_UP cwnd gain avoids cwnd-capping 1.25x probes
+	bbrHeadroom              = 0.15 // BBRv3 15% headroom below inflight_hi in Cruise/Down
+	bbrBeta                  = 0.70
+	bbrLossThresh            = 0.02 // 2% loss threshold (BBRv3 §4.5.6)
+	bbrECNThresh             = 0.50 // 50% ECN marking threshold for Startup/ProbeUp exit
+	bbrECNGain               = 1.0 / 16.0
+	bbrECNFactor             = 1.0 - bbrBeta // 0.30 (matches bbrBeta at ecnAlpha=1.0; proportional under L4S)
+	bbrMaxProbeUpRounds      = 30
+	bbrMinRTTWindow          = 10 * time.Second
+	bbrProbeRTTDuration      = 200 * time.Millisecond
+	bbrBWFilterRounds        = 10
+	bbrInitialCWND           = 32 // packets
+	bbrMinCWND               = 4  // packets
 )
 
 type bwSample struct {
@@ -49,8 +58,9 @@ type bwSample struct {
 	bw    Bandwidth
 }
 
-// BBRv2Sender implements a BBRv2 congestion controller for quic-go with native pacer
-// integration and optional FEC-aware non-congestion loss tolerance.
+// BBRv2Sender implements IETF BBRv3 (draft-ietf-ccwg-bbr) congestion control for quic-go
+// with native pacer integration and optional Braid-QUIC FEC-aware non-congestion loss
+// tolerance. The type name BBRv2Sender is retained for API compatibility.
 type BBRv2Sender struct {
 	rttStats        *utils.RTTStats
 	pacer           *pacer
@@ -89,16 +99,26 @@ type BBRv2Sender struct {
 	cwnd          protocol.ByteCount
 	priorInFlight protocol.ByteCount
 
+	// BBRv3 ProbeBW_UP exponential inflight_hi probing & randomized cruise interval
+	probeUpRounds      uint32
+	probeUpAcked       protocol.ByteCount
+	probeUpCnt         protocol.ByteCount
+	roundsSinceBWProbe uint32
+	bwProbeMaxRounds   uint32
+	bwProbeWait        time.Duration
+	prngState          uint64
+
 	// Startup plateau detection
 	fullBW        Bandwidth
 	fullBWCount   int
 	fullBWReached bool
 
-	// Per-round loss tracking
+	// Per-round loss & BBRv3 L4S ECN tracking
 	roundAcked         uint64
 	roundLost          uint64
 	backedOffThisRound bool
 	ecnEvents          uint64
+	ecnAlpha           float64 // BBRv3 EWMA ECN marking ratio (init 1.0 for RFC 3168 compatibility)
 	wireLossEst        float64 // unbiased physical wire loss rate from sentPacketHandler
 	recentMaxQ         time.Duration
 	recentMaxQAt       monotime.Time
@@ -106,9 +126,13 @@ type BBRv2Sender struct {
 	cwndGain           float64
 }
 
+// BBRv3Sender aliases BBRv2Sender (which implements IETF BBRv3).
+type BBRv3Sender = BBRv2Sender
+
 var _ SendAlgorithmWithDebugInfos = &BBRv2Sender{}
 
-// NewBBRv2Sender creates a BBRv2 congestion controller.
+// NewBBRv2Sender creates a BBRv3 congestion controller (retained under the NewBBRv2Sender
+// constructor name for API compatibility).
 // Set fecMode=true when paired with encrypted 1-RTT FEC so random link losses recovered
 // by FEC do not collapse cwnd (congestion is detected via RTT inflation and ECN).
 func NewBBRv2Sender(
@@ -121,23 +145,37 @@ func NewBBRv2Sender(
 	p := newPacer()
 	p.SetMaxDatagramSize(initialMaxDatagramSize)
 	b := &BBRv2Sender{
-		rttStats:        rttStats,
-		pacer:           p,
-		qlogger:         qlogger,
-		maxDatagramSize: initialMaxDatagramSize,
-		clock:           monotime.Now,
-		mode:            bbrStartup,
-		cwnd:            initCwnd,
-		inflightHi:      protocol.MaxByteCount,
-		inflightLo:      protocol.MaxByteCount,
-		pacingGain:      bbrStartupPacingGain,
-		cwndGain:        bbrStartupCwndGain,
+		rttStats:         rttStats,
+		pacer:            p,
+		qlogger:          qlogger,
+		maxDatagramSize:  initialMaxDatagramSize,
+		clock:            monotime.Now,
+		mode:             bbrStartup,
+		cwnd:             initCwnd,
+		inflightHi:       protocol.MaxByteCount,
+		inflightLo:       protocol.MaxByteCount,
+		ecnAlpha:         1.0,
+		bwProbeWait:      1500 * time.Millisecond,
+		bwProbeMaxRounds: 63,
+		prngState:        uint64(monotime.Now()) ^ 0x9e3779b97f4a7c15,
+		pacingGain:       bbrStartupPacingGain,
+		cwndGain:         bbrStartupCwndGain,
 	}
 	b.fecMode.Store(fecMode)
 	if qlogger != nil {
 		qlogger.RecordEvent(qlog.CongestionStateUpdated{State: qlog.CongestionStateSlowStart})
 	}
 	return b
+}
+
+// NewBBRv3Sender creates a BBRv3 congestion controller.
+func NewBBRv3Sender(
+	rttStats *utils.RTTStats,
+	initialMaxDatagramSize protocol.ByteCount,
+	fecMode bool,
+	qlogger qlogwriter.Recorder,
+) *BBRv3Sender {
+	return NewBBRv2Sender(rttStats, initialMaxDatagramSize, fecMode, qlogger)
 }
 
 func (b *BBRv2Sender) SetMaxDatagramSize(s protocol.ByteCount) {
@@ -406,12 +444,26 @@ func (b *BBRv2Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 	b.lastAckTime = now
 
 	// During Startup on high-BDP LFNs (e.g. 250 Mbps / 200 ms = 6.25 MB), grow cwnd at
-	// BBRv2/v3's 2.77x Startup gain per RTT (~2x MSS per ACK) so we reach 250 Mbps in ~2 RTTs,
+	// BBRv3's 2.77x Startup gain per RTT (~2x MSS per ACK) so we reach 250 Mbps in ~2 RTTs,
 	// but stop inflating cwnd once a standing queue exceeds qThresh so Startup never builds
 	// hundreds of milliseconds of bufferbloat.
 	startupQThresh := max(24*time.Millisecond, time.Duration(float64(b.minRTT)*0.12))
 	if b.minRTT == 0 || latestRTT == 0 || latestRTT <= b.minRTT+startupQThresh {
 		b.growStartupWindow(2*ackedBytes, priorInFlight)
+	}
+
+	// BBRv3 §4.3.3.4: raise inflight_hi incrementally during ProbeBW_UP as packets are
+	// acknowledged while cwnd-limited, following the exponential slope 1, 2, 4, 8... MSS/round.
+	if b.mode == bbrProbeBW && b.probePhase == probeBWUp && b.inflightHi < protocol.MaxByteCount && b.probeUpCnt > 0 {
+		if priorInFlight >= b.cwnd-b.maxDatagramSize || priorInFlight >= b.inflightHi-b.maxDatagramSize {
+			b.probeUpAcked += ackedBytes
+			stepBytes := b.probeUpCnt * b.maxDatagramSize
+			if b.probeUpAcked >= stepBytes {
+				delta := (b.probeUpAcked / stepBytes) * b.maxDatagramSize
+				b.probeUpAcked %= stepBytes
+				b.inflightHi += delta
+			}
+		}
 	}
 
 	// Check round boundary
@@ -431,12 +483,76 @@ func (b *BBRv2Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 	}
 }
 
+func (b *BBRv2Sender) nextRandUint32() uint32 {
+	// xorshift64* — lock-free per-connection jitter for BBRv3 ProbeBW desynchronization.
+	x := b.prngState
+	if x == 0 {
+		x = 0x9e3779b97f4a7c15
+	}
+	x ^= x >> 12
+	x ^= x << 25
+	x ^= x >> 27
+	b.prngState = x
+	return uint32((x * 0x2545f4914f6cdd1d) >> 32)
+}
+
+// pickProbeWait selects BBRv3's randomized ProbeBW_CRUISE duration and Reno-coexistence
+// round budget so competing flows at a shared bottleneck do not phase-lock their probes.
+func (b *BBRv2Sender) pickProbeWait() {
+	// Randomized time interval in [1.5s, 2.5s], floored at 6*minRTT on high-RTT links.
+	jitterMs := time.Duration(b.nextRandUint32()%1000) * time.Millisecond
+	b.bwProbeWait = max(1500*time.Millisecond+jitterMs, 6*b.currentMinRTT())
+	// Reno-coexistence round cap in [2, 63] (BBRv3 §4.3.3.3).
+	bdpPkts := uint32(max(b.bdp(1.0)/b.maxDatagramSize, 4))
+	renoRounds := min(uint32(63), max(uint32(8), bdpPkts/2))
+	b.bwProbeMaxRounds = renoRounds - (b.nextRandUint32() % 2)
+	b.roundsSinceBWProbe = 0
+}
+
+// raiseInflightHiSlope updates BBRv3's exponential ProbeBW_UP slope (1, 2, 4, 8... MSS/RTT).
+func (b *BBRv2Sender) raiseInflightHiSlope() {
+	growthPkts := protocol.ByteCount(1) << min(b.probeUpRounds, bbrMaxProbeUpRounds)
+	b.probeUpRounds = min(b.probeUpRounds+1, bbrMaxProbeUpRounds)
+	cwndPkts := max(b.cwnd/b.maxDatagramSize, 1)
+	b.probeUpCnt = max(cwndPkts/growthPkts, 1)
+}
+
+// inflightWithHeadroom returns BBRv3's 15%-headroom-bounded inflight_hi used during
+// ProbeBW_CRUISE and ProbeBW_DOWN to leave room for competing flows and micro-bursts.
+func (b *BBRv2Sender) inflightWithHeadroom() protocol.ByteCount {
+	if b.inflightHi == protocol.MaxByteCount {
+		return protocol.MaxByteCount
+	}
+	headroom := protocol.ByteCount(float64(b.inflightHi) * bbrHeadroom)
+	if b.inflightHi <= headroom {
+		return bbrMinCWND * b.maxDatagramSize
+	}
+	return max(b.inflightHi-headroom, bbrMinCWND*b.maxDatagramSize)
+}
+
+func (b *BBRv2Sender) resetLowerBounds() {
+	b.bwLo = 0
+	b.inflightLo = protocol.MaxByteCount
+}
+
 func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration) {
 	total := b.roundAcked + b.roundLost
 	lossRate := 0.0
+	ecnRatio := 0.0
 	if total > 0 {
 		lossRate = float64(b.roundLost) / float64(total)
+		ecnRatio = min(1.0, float64(b.ecnEvents)/float64(total))
 	}
+	// BBRv3 §4.5.6.3: update L4S/DCTCP ECN alpha EWMA once per round when ECN was observed.
+	if b.ecnEvents > 0 || (total > 0 && b.ecnAlpha < 1.0) {
+		b.ecnAlpha += bbrECNGain * (ecnRatio - b.ecnAlpha)
+		if b.ecnAlpha < 0 {
+			b.ecnAlpha = 0
+		} else if b.ecnAlpha > 1 {
+			b.ecnAlpha = 1
+		}
+	}
+	ecnTooHigh := (total > 0 && ecnRatio >= bbrECNThresh) || (total == 0 && b.ecnEvents > 0)
 
 	// RTT inflation congestion signal (crucial when fecMode=true!):
 	// Trigger before a finite 50ms FIFO bottleneck overflows (+24ms or +12% of minRTT).
@@ -460,8 +576,8 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 		} else if !roundAppLimited {
 			b.fullBWCount++
 		}
-		// Exit Startup on BW plateau, ECN, RTT inflation (FEC mode), or loss > threshold (non-FEC)
-		shouldExit := b.fullBWCount >= 3 || b.ecnEvents > 0
+		// Exit Startup on BW plateau, ECN >= threshold, RTT inflation (FEC mode), or loss > threshold (non-FEC)
+		shouldExit := b.fullBWCount >= 3 || ecnTooHigh
 		if b.fecMode.Load() {
 			// Exit promptly once a standing queue forms and bandwidth stops accelerating,
 			// or immediately if queuing delay exceeds 2*qThresh so Startup never runs away.
@@ -487,6 +603,7 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			b.pacingGain = 1.0
 			b.cwndGain = bbrProbeBWCwndGain
 			b.cycleStart = now
+			b.pickProbeWait()
 		}
 
 	case bbrProbeBW:
@@ -496,15 +613,18 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 		if rttInflated && !roundAppLimited && b.roundMaxBW > 0 && b.roundMaxBW < b.effectiveBW() {
 			b.bwLo = max(b.roundMaxBW, Bandwidth(float64(b.effectiveBW())*bbrBeta))
 		}
-		// BBRv2 4-phase ProbeBW cycle
+		// IETF BBRv3 4-phase ProbeBW cycle
 		switch b.probePhase {
 		case probeBWDown:
-			if b.priorInFlight <= b.bdp(1.0) || now.Sub(b.cycleStart) > b.currentMinRTT() {
+			if b.priorInFlight <= b.bdp(1.0) || b.priorInFlight <= b.inflightWithHeadroom() || now.Sub(b.cycleStart) > b.currentMinRTT() {
 				b.probePhase = probeBWCruise
 				b.pacingGain = 1.0
+				b.cwndGain = bbrProbeBWCwndGain
 				b.cycleStart = now
+				b.pickProbeWait()
 			}
 		case probeBWCruise:
+			b.roundsSinceBWProbe++
 			// In FEC mode, if a creeping queue (> 12ms or 6% minRTT) builds during Cruise,
 			// drain immediately at 0.90x before the queue reaches fecController's 17ms w_rand
 			// knee, without ratcheting bwLo down (true capacity drops still tighten bwLo on
@@ -512,16 +632,16 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			cruiseQThresh := max(12*time.Millisecond, time.Duration(float64(b.minRTT)*0.06))
 			if b.fecMode.Load() && b.minRTT > 0 && latestRTT > 0 && qDelay > cruiseQThresh {
 				b.probePhase = probeBWDown
-				b.pacingGain = 0.90
+				b.pacingGain = bbrProbeBWDownPacingGain
+				b.cwndGain = bbrProbeBWCwndGain
 				b.cycleStart = now
 				break
 			}
-			// BBRv3 cadence: cruise for at least 1.5s (or 6 RTTs) instead of 2*minRTT so
-			// ProbeUp does not repeatedly build self-inflicted queues that suppress w_rand.
-			cruiseDur := max(1500*time.Millisecond, 6*b.currentMinRTT())
-			if now.Sub(b.cycleStart) > cruiseDur {
+			// BBRv3 randomized time / Reno-coexistence round trigger for ProbeBW_REFILL.
+			if now.Sub(b.cycleStart) > b.bwProbeWait || (b.bwProbeMaxRounds > 0 && b.roundsSinceBWProbe >= b.bwProbeMaxRounds) {
 				b.probePhase = probeBWRefill
 				b.pacingGain = 1.0
+				b.cwndGain = bbrProbeBWCwndGain
 				b.inflightLo = protocol.MaxByteCount
 				// Only release bwLo back to the 10-round maxBW once the queue is no longer standing;
 				// otherwise a sharp Bandwidth drop (e.g. 250M -> 50M) would repeatedly re-blast at 5x rate.
@@ -532,31 +652,39 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			}
 		case probeBWRefill:
 			b.probePhase = probeBWUp
-			b.pacingGain = 1.25
-			// Raise inflightHi when probing up so a transient early blackout/jitter never latches cwnd low!
-			if b.inflightHi < protocol.MaxByteCount {
-				raised := max(protocol.ByteCount(float64(b.inflightHi)*1.5), b.bdp(2.0))
-				if raised > b.inflightHi {
-					b.inflightHi = raised
-				}
-			}
+			b.pacingGain = bbrProbeBWUpPacingGain
+			b.cwndGain = bbrProbeBWUpCwndGain
+			b.probeUpRounds = 0
+			b.probeUpAcked = 0
+			b.raiseInflightHiSlope()
 			b.cycleStart = now
 		case probeBWUp:
-			// Grow inflightHi continuously during ProbeUp when no congestion signal is present
-			if !rttInflated && b.ecnEvents == 0 && b.inflightHi < protocol.MaxByteCount {
-				b.inflightHi = max(protocol.ByteCount(float64(b.inflightHi)*1.25), b.bdp(2.0))
+			// BBRv3 §4.3.3.4: advance exponential inflight_hi slope (1, 2, 4, 8... MSS/round)
+			// while probing upward without congestion.
+			if !rttInflated && !ecnTooHigh && b.inflightHi < protocol.MaxByteCount {
+				b.raiseInflightHiSlope()
+				// On high-BDP uncongested FEC links, ensure inflightHi can recover out of a
+				// transient early dip toward 2x BDP without stalling ProbeUp.
+				if b.fecMode.Load() && b.probeUpRounds >= 2 && b.inflightHi < b.bdp(2.0) {
+					b.inflightHi = min(b.bdp(2.0), b.inflightHi+max(b.bdp(0.25), protocol.ByteCount(1<<b.probeUpRounds)*b.maxDatagramSize))
+				}
 			}
-			// In FEC mode, exit ProbeUp gently once queue touches ~14ms (below fecController's
-			// 17ms w_rand midpoint) or after 1 RTT so self-probing never falsely looks like
-			// bottleneck congestion while real finite FIFO queues still trigger w_rand -> 0.
+			// In FEC mode, congestion is signaled by RTT inflation / ECN (not raw loss).
+			// In standard BBRv3 (non-FEC), congestion is signaled by loss > 2% or ECN,
+			// so a pure routing-delay increase never collapses inflight_hi before ProbeRTT.
+			fecCongested := b.fecMode.Load() && rttInflated
 			probeQThresh := max(14*time.Millisecond, time.Duration(float64(b.minRTT)*0.07))
 			probeQHit := b.fecMode.Load() && b.minRTT > 0 && latestRTT > 0 && qDelay >= probeQThresh
-			if rttInflated || probeQHit || b.ecnEvents > 0 || (!b.fecMode.Load() && lossRate > bbrLossThresh && b.roundLost >= 2) || now.Sub(b.cycleStart) > b.currentMinRTT() {
-				if rttInflated || b.ecnEvents > 0 {
+			lossTooHigh := !b.fecMode.Load() && lossRate > bbrLossThresh && b.roundLost >= 2
+			probedEnough := now.Sub(b.cycleStart) > b.currentMinRTT() && (b.inflightHi == protocol.MaxByteCount || b.priorInFlight >= b.bdp(1.25))
+			if fecCongested || probeQHit || ecnTooHigh || lossTooHigh || probedEnough || now.Sub(b.cycleStart) > 2*b.currentMinRTT() {
+				if fecCongested || ecnTooHigh || lossTooHigh {
 					b.inflightHi = max(b.bdp(1.0), protocol.ByteCount(float64(b.priorInFlight)*bbrBeta))
 				}
 				b.probePhase = probeBWDown
-				b.pacingGain = 0.90
+				b.pacingGain = bbrProbeBWDownPacingGain
+				b.cwndGain = bbrProbeBWCwndGain
+				b.probeUpCnt = 0
 				b.cycleStart = now
 			}
 		}
@@ -567,6 +695,7 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			b.probeRTTEnd = 0 // armed once in-flight drains to the ProbeRTT target window
 			b.probeRTTMin = 0
 			b.pacingGain = 1.0
+			b.cwndGain = bbrProbeBWCwndGain
 			b.cycleStart = now
 		}
 
@@ -581,11 +710,13 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				b.minRTT = b.probeRTTMin
 			}
 			b.minRTTStamp = now
+			b.resetLowerBounds()
 			b.mode = bbrProbeBW
 			b.probePhase = probeBWCruise
 			b.pacingGain = 1.0
 			b.cwndGain = bbrProbeBWCwndGain
 			b.cycleStart = now
+			b.pickProbeWait()
 		}
 	}
 
@@ -607,7 +738,13 @@ func (b *BBRv2Sender) growStartupWindow(increment, priorInFlight protocol.ByteCo
 }
 
 func (b *BBRv2Sender) updateCwnd() {
-	target := min(b.bdp(b.cwndGain)+3*b.maxDatagramSize, b.inflightHi, b.inflightLo)
+	hiCap := b.inflightHi
+	// BBRv3 §4.3.3.6: enforce 15% headroom below inflight_hi during ProbeBW_CRUISE
+	// and ProbeBW_DOWN; release headroom in ProbeBW_REFILL and ProbeBW_UP to probe.
+	if b.mode == bbrProbeBW && (b.probePhase == probeBWCruise || b.probePhase == probeBWDown) {
+		hiCap = b.inflightWithHeadroom()
+	}
+	target := min(b.bdp(b.cwndGain)+3*b.maxDatagramSize, hiCap, b.inflightLo)
 	b.cwnd = max(target, bbrMinCWND*b.maxDatagramSize)
 }
 
@@ -618,11 +755,11 @@ func (b *BBRv2Sender) OnCongestionEvent(_ protocol.PacketNumber, _ protocol.Byte
 		// do NOT halve cwnd on individual packet loss! Congestion is handled by RTT inflation & ECN.
 		return
 	}
-	// Standard BBRv2: only tighten bwLo / inflightLo when per-round loss exceeds lossThresh (2%)
+	// Standard BBRv3: only tighten bwLo / inflightLo when per-round loss exceeds lossThresh (2%)
 	total := b.roundAcked + b.roundLost
 	if total >= 10 && float64(b.roundLost)/float64(total) > bbrLossThresh {
-		b.backOffOncePerRound()
-		// IETF BBRv2 §4.3.1.2: exit Startup immediately on sustained loss rather than
+		b.backOffOncePerRound(bbrBeta)
+		// IETF BBRv3 §4.3.1.2: exit Startup immediately on sustained loss rather than
 		// continuing to pace at 2.77x until roundEndPN arrives, which overflows finite
 		// tail-drop buffers and creates excessive stream receive gaps.
 		if b.mode == bbrStartup && b.roundLost >= 8 {
@@ -639,10 +776,15 @@ func (b *BBRv2Sender) OnCongestionEvent(_ protocol.PacketNumber, _ protocol.Byte
 
 func (b *BBRv2Sender) OnECNCongestionEvent(_ protocol.PacketNumber) {
 	b.ecnEvents++
-	b.backOffOncePerRound()
+	// BBRv3 §4.5.6.3: proportional L4S/DCTCP ECN backoff using ecnAlpha:
+	//   factor = 1 - bbrECNFactor * ecnAlpha
+	// At ecnAlpha == 1.0 (initial / classic RFC 3168 ECN), factor == bbrBeta (0.70);
+	// under L4S low-mark steady state, backoff softens smoothly toward 1.0.
+	factor := max(bbrBeta, 1.0-bbrECNFactor*b.ecnAlpha)
+	b.backOffOncePerRound(factor)
 }
 
-func (b *BBRv2Sender) backOffOncePerRound() {
+func (b *BBRv2Sender) backOffOncePerRound(factor float64) {
 	if b.backedOffThisRound {
 		return
 	}
@@ -650,13 +792,12 @@ func (b *BBRv2Sender) backOffOncePerRound() {
 	if b.bwLo == 0 {
 		b.bwLo = b.maxBW
 	}
-	b.bwLo = Bandwidth(float64(b.bwLo) * bbrBeta)
-	b.inflightLo = max(b.bdp(1.0), protocol.ByteCount(float64(b.cwnd)*bbrBeta))
+	b.bwLo = Bandwidth(float64(b.bwLo) * factor)
+	b.inflightLo = max(b.bdp(1.0), protocol.ByteCount(float64(b.cwnd)*factor))
 }
 
 func (b *BBRv2Sender) OnSpuriousLoss(_ protocol.PacketNumber) {
-	b.bwLo = 0
-	b.inflightLo = protocol.MaxByteCount
+	b.resetLowerBounds()
 }
 
 // SetFECMode enables or disables FEC-aware congestion control (should only be enabled

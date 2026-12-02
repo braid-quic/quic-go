@@ -29,9 +29,9 @@
   - 滑动窗口内同时使用稀疏异或（`crypto/subtle.XORBytes`）与 GF(2^8) 向量编码（ARM64 NEON / AMD64 SSSE3+AVX2 查表乘加汇编 + 纯 Go 回退），并用小数累加器平滑交替发送**长窗口修复包**（保吞吐与抗突发）和**短窗口修复包**（压低交互延迟）。
   - 所有运行参数（冗余率、窗宽、XOR/GF 采样度数、短窗占比、尾部补发个数、突发静默等待时间）全部由闭式数学公式连续求值，不写死分段档位。
   - 解码器加固：固定 256 列溢出安全的高斯消元行（零截断）、RFC 1982 32 位序号回绕安全、恒定内存（满 MTU 1200 字节载荷下，一对编码器 + 解码器常驻堆约 `2 MB`，仅在确认激活 FEC 后分配）及按历史最大窗宽保护的内存清理。
-- **与丢包恢复、BBRv2 拥塞控制打通**：
+- **与丢包恢复、BBRv3 拥塞控制打通**：
   - 收到 `0xfe03` 恢复通知后调用 `sentPacketHandler.MarkFECRecovered(pn)` 立即释放 `bytesInFlight`、确认对应流帧以取消虚假重传，避免触发误判拥塞。
-  - BBRv2（`internal/congestion/bbrv2_sender.go`）采用按 RTT 轮次记录的 10 轮最大带宽滤波器，并结合平滑 Logistic 排队延迟权重 `w_rand`（带 2-RTT 峰值保持）区分随机丢包和路由器有限队列拥塞，防止堵车时误加冗余。
+  - 内置拥塞控制器（`internal/congestion/bbrv2_sender.go`，对外保留 `BBRv2Sender` / `EnableBBRv2` 兼容命名并提供 `BBRv3Sender` 别名）已对齐 **IETF BBRv3**（`Drain 0.35`、`ProbeBW_DOWN 0.90`、15% `inflight_hi` headroom、`ProbeBW_UP` 指数斜率 `1,2,4,8...` MSS 探测与 `2.25×` cwnd gain、随机化 `ProbeCruise`、L4S `ecnAlpha` 比例退避与 `ProbeRTT` 退出重置下界），并结合平滑 Logistic 排队延迟权重 `w_rand`（带 2-RTT 峰值保持）区分随机丢包和路由器有限队列拥塞，防止堵车时误加冗余。
   - 正常上网短突发保护：流带 `STREAM FIN` 时零等待补发尾部修复包；不带 `FIN` 的长连接突发（WebSocket、RPC、60fps 视频帧）在静默 `2–10 ms`（随 RTT 自适应）后单次补发紧凑尾包，持续大文件下载期间零额外开销。
 
 ---

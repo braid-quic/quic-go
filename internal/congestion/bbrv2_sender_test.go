@@ -100,8 +100,9 @@ func TestBBRv2OneBackoffPerRound(t *testing.T) {
 	afterBurst := Bandwidth(float64(b.maxBW) * bbrBeta)
 	require.Equal(t, afterBurst, b.bwLo)
 	b.onRoundComplete(d.now, 0)
+	expectedFactor := max(bbrBeta, 1.0-bbrECNFactor*b.ecnAlpha)
 	b.OnECNCongestionEvent(20)
-	require.Equal(t, Bandwidth(float64(afterBurst)*bbrBeta), b.bwLo)
+	require.Equal(t, Bandwidth(float64(afterBurst)*expectedFactor), b.bwLo)
 }
 
 func TestBBRv2StartupGrowthRequiresWindowUsage(t *testing.T) {
@@ -260,4 +261,103 @@ func TestBBRv2AdaptsToSuddenBandwidthDropWithRTTInflation(t *testing.T) {
 	b.onRoundComplete(d.now, 130*time.Millisecond)
 	require.Less(t, b.effectiveBW(), b.maxBW, "effectiveBW must tighten toward observed delivery rate when RTT is inflated")
 	require.GreaterOrEqual(t, b.effectiveBW(), BandwidthFromDelta(6_000_000, time.Second))
+}
+
+func TestBBRv3HeadroomAppliedInCruiseAndReleasedInRefill(t *testing.T) {
+	d := newBBRTestDriver(false)
+	b := d.b
+	b.mode = bbrProbeBW
+	b.minRTT = 100 * time.Millisecond
+	b.maxBW = BandwidthFromDelta(10_000_000, time.Second) // BDP = 1 MB
+	b.inflightHi = 200_000
+	b.cwndGain = bbrProbeBWCwndGain
+
+	b.probePhase = probeBWCruise
+	b.updateCwnd()
+	expectedCruise := protocol.ByteCount(float64(b.inflightHi) * (1.0 - bbrHeadroom))
+	require.Equal(t, expectedCruise, b.cwnd, "ProbeBW_CRUISE must apply BBRv3 15% headroom below inflightHi")
+
+	b.probePhase = probeBWRefill
+	b.updateCwnd()
+	require.Equal(t, b.inflightHi, b.cwnd, "ProbeBW_REFILL must release headroom up to full inflightHi")
+}
+
+func TestBBRv3ProbeUpExponentialInflightHiGrowth(t *testing.T) {
+	d := newBBRTestDriver(false)
+	b := d.b
+	b.mode = bbrProbeBW
+	b.probePhase = probeBWRefill
+	b.minRTT = 50 * time.Millisecond
+	b.minRTTStamp = d.now
+	b.maxBW = BandwidthFromDelta(2_400_000, time.Second) // BDP = 120 KB = 100 MSS
+	b.inflightHi = 120_000
+	b.cwnd = 120_000
+	b.cycleStart = d.now
+
+	// Refill -> ProbeUp sets cwndGain = 2.25 and slope 1 MSS/round.
+	b.onRoundComplete(d.now, 50*time.Millisecond)
+	require.Equal(t, probeBWUp, b.probePhase)
+	require.Equal(t, bbrProbeBWUpPacingGain, b.pacingGain)
+	require.Equal(t, bbrProbeBWUpCwndGain, b.cwndGain)
+	require.Equal(t, uint32(1), b.probeUpRounds)
+	firstCnt := b.probeUpCnt
+
+	// Acknowledge one full cwnd while cwnd-limited: inflightHi increases by ~1 MSS.
+	before := b.inflightHi
+	for range 100 {
+		d.pn++
+		b.OnPacketSent(d.now, 0, d.pn, 1200, true)
+		d.now = d.now.Add(time.Millisecond)
+		d.rttStats.UpdateRTT(50*time.Millisecond, 0)
+		b.OnPacketAcked(d.pn, 1200, b.cwnd, d.now)
+	}
+	require.Greater(t, b.inflightHi, before, "ProbeBW_UP must grow inflightHi as cwnd-limited ACKs arrive")
+
+	// Next ProbeUp round doubles the growth slope (halves probeUpCnt).
+	b.raiseInflightHiSlope()
+	require.Less(t, b.probeUpCnt, firstCnt, "BBRv3 ProbeBW_UP must double inflightHi growth slope each round")
+}
+
+func TestBBRv3ECNAlphaProportionalBackoff(t *testing.T) {
+	d := newBBRTestDriver(false)
+	b := d.b
+	b.mode = bbrProbeBW
+	b.probePhase = probeBWCruise
+	b.minRTT = 50 * time.Millisecond
+	b.minRTTStamp = d.now
+	b.maxBW = BandwidthFromDelta(10_000_000, time.Second)
+
+	// Simulate 40 rounds of low L4S ECN marking (~5% CE marks).
+	for range 40 {
+		b.roundAcked = 95
+		b.roundLost = 0
+		b.ecnEvents = 5
+		b.onRoundComplete(d.now, 50*time.Millisecond)
+	}
+	require.Less(t, b.ecnAlpha, 0.25, "ecnAlpha must track sustained low L4S ECN ratio")
+
+	// Under low ecnAlpha, an ECN event backs off gently (~3-7%) instead of a hard 30% cut.
+	b.bwLo = 0
+	b.OnECNCongestionEvent(1)
+	require.Greater(t, b.bwLo, Bandwidth(float64(b.maxBW)*0.90), "L4S ECN backoff must be proportional to ecnAlpha")
+	require.Less(t, b.bwLo, b.maxBW)
+}
+
+func TestBBRv3ProbeRTTExitResetsLowerBounds(t *testing.T) {
+	const rtt = 100 * time.Millisecond
+	d := newBBRTestDriver(false)
+	b := d.b
+	b.mode = bbrProbeRTT
+	b.minRTT = rtt
+	b.maxBW = BandwidthFromDelta(10_000_000, time.Second)
+	b.bwLo = BandwidthFromDelta(5_000_000, time.Second)
+	b.inflightLo = 50_000
+	b.probeRTTEnd = d.now
+	b.probeRTTMin = rtt
+
+	d.now = d.now.Add(10 * time.Millisecond)
+	b.onRoundComplete(d.now, rtt)
+	require.Equal(t, bbrProbeBW, b.mode)
+	require.Zero(t, b.bwLo, "exiting ProbeRTT must reset bwLo per BBRv3 §4.3.4.5")
+	require.Equal(t, protocol.MaxByteCount, b.inflightLo, "exiting ProbeRTT must reset inflightLo per BBRv3 §4.3.4.5")
 }
