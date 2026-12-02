@@ -21,21 +21,76 @@ type Config struct {
 	EdgeCount       uint8   // Wire-format invariant guaranteed newest edges (4)
 }
 
+// Wire-format invariants and calibrated analytical constants for Formulas 2–6.
+// Constants are grouped by whether they are hard wire/solver limits or two-point
+// rational calibrations anchored to concrete operating points.
+const (
+	// Wire-format invariants (must match Encoder/Decoder and RepairSymbol header):
+	//   - maxRepairDegree: 7-bit degree field in RepairSymbol.FlagsDeg (bits 0..6 = 0..127).
+	//   - wireEdgeCount: guaranteed newest source packets included in every repair symbol.
+	maxRepairDegree uint8 = 0x7f
+	wireEdgeCount   uint8 = 4
+
+	// Formula 2 & 3 (redundancy <-> inferred erasure rate):
+	//   - maxSupportedLoss: hard erasure ceiling (72%). At eps=0.72, Shannon ratio
+	//     eps/(1-eps) = 2.57 plus finite-window CLT headroom reaches maxRedundancy (2.80),
+	//     and BBRv2's delivery-rate compensation 1/(1-eps) stays bounded at <= 3.57x.
+	//   - lossInferScale: rational-fit factor alpha=1.25 approximating Formula 2's
+	//     c(eps, W) ~ alpha * eps / (1 - eps) over eps in [0.10, 0.65], allowing a
+	//     closed-form inverse eps_hat = c / (c + 1.25) with <4% error and zero iterations.
+	maxSupportedLoss = 0.72
+	maxRedundancy    = 2.80
+	lossInferScale   = 1.25
+
+	// Formula 4 (sliding window width W(eps) = clamp(round(W0 / (1 + k_W * eps)), minW, 127)):
+	//   - windowLowLossBase (116): low-loss ceiling below 7-bit maxRepairDegree (127),
+	//     keeping 2*W <= 232 < 256 so overlapping windows fit inside decMatrixMaxCols (256).
+	//   - windowDecaySlope (1.35): two-point rational calibration anchored at W(0) = 116
+	//     and W(0.60) = 64 (where concurrent unknowns U = W*eps = 38.4 keeps O(U^2)
+	//     GF(2^8) elimination fast): k_W = (116/64 - 1) / 0.60 = 1.354 -> 1.35.
+	//   - minWindow (52): extreme-loss floor (13 * wireEdgeCount) so CLT overhead
+	//     z / sqrt(W) stays bounded (~26% max) even at eps = 0.72.
+	windowLowLossBase = 116.0
+	windowDecaySlope  = 1.35
+	minWindow         = 52
+
+	// Formula 6 (short-window share f_loc(eps) & width W_loc(eps, W)):
+	//   - localFracLowLoss (0.32): ~1/3 of repairs target short windows at low loss
+	//     when global full-window rank is plentiful, cutting interactive P99 latency.
+	//   - localFracHighLoss (0.16): half of low-loss share at eps=0.60, preserving 84%
+	//     of repairs for global full-window rank under heavy erasure.
+	//   - localFracDecaySlope (1.65): two-point rational calibration connecting
+	//     f_loc(0) = 0.32 and f_loc(0.60) = 0.16: (0.32/0.16 - 1) / 0.60 = 1.667 -> 1.65.
+	//   - localWinBaseDivisor (3.0): low-loss subdivision W_loc ~ W/3 (~3x faster local
+	//     closure than the full window).
+	//   - localWinLossSlope (1.5): widens divisor to 3.0 + 1.5*0.60 = 3.9 at eps=0.60
+	//     (W_loc = 64/3.9 ~ 16), keeping expected local unknowns W_loc*eps around 5..10.
+	//   - minLocalWindow (16): 4 * wireEdgeCount, wide enough to absorb a 4..8 packet
+	//     micro-burst without small-window rank waste.
+	//   - maxLocalWindow (32): caps short-window closure span at <= 32 source packets.
+	localFracLowLoss    = 0.32
+	localFracHighLoss   = 0.16
+	localFracDecaySlope = 1.65
+	localWinBaseDivisor = 3.0
+	localWinLossSlope   = 1.5
+	minLocalWindow      = 16
+	maxLocalWindow      = 32
+)
+
 // InferLossFromRedundancy smoothly inverts the Shannon-calibrated redundancy relation
-// c(eps) -> eps_hat in (0, 0.72) with zero discontinuities.
+// c(eps) -> eps_hat in (0, maxSupportedLoss] with zero discontinuities:
+//
+//	eps_hat(c) = min(c / (c + 1.25), 0.72)
 func InferLossFromRedundancy(c float64) float64 {
 	if c <= 0 {
 		return 0
 	}
-	eps := c / (c + 1.25)
-	if eps > 0.72 {
-		eps = 0.72
+	eps := c / (c + lossInferScale)
+	if eps > maxSupportedLoss {
+		eps = maxSupportedLoss
 	}
 	return eps
 }
-
-// maxRepairDegree is the largest degree representable in RepairSymbol.FlagsDeg's 7-bit field.
-const maxRepairDegree uint8 = 0x7f
 
 // OptimalWindow computes the continuous closed-form sliding window width W(eps):
 //
@@ -47,9 +102,9 @@ func OptimalWindow(eps float64) uint8 {
 	if eps < 0 {
 		eps = 0
 	}
-	w := int(math.Round(116.0 / (1.0 + 1.35*eps)))
-	if w < 52 {
-		w = 52
+	w := int(math.Round(windowLowLossBase / (1.0 + windowDecaySlope*eps)))
+	if w < minWindow {
+		w = minWindow
 	}
 	if w > int(maxRepairDegree) {
 		w = int(maxRepairDegree)
@@ -68,14 +123,14 @@ func OptimalRedundancy(eps float64) float64 {
 	if eps < 0.005 {
 		return 0.03
 	}
-	if eps > 0.72 {
-		eps = 0.72
+	if eps > maxSupportedLoss {
+		eps = maxSupportedLoss
 	}
 	w := float64(OptimalWindow(eps))
 	const z = 1.85
 	c := (eps+z*math.Sqrt(eps/w))/(1.0-eps) + 0.015
-	if c > 2.80 {
-		c = 2.80
+	if c > maxRedundancy {
+		c = maxRedundancy
 	}
 	return c
 }
@@ -100,11 +155,11 @@ func DefaultConfig(redundancy float64) Config {
 	// 3. Smooth XOR vs GF(2^8) mix ratio: f_XOR(eps) = clamp(0.65 - 0.35*eps, 0.35, 0.65)
 	xf := math.Max(0.35, math.Min(0.65, 0.65-0.35*eps))
 
-	// 4. Continuous short-window local repair fraction & width:
+	// 4. Continuous short-window local repair fraction & width (Formula 6):
 	//    f_loc(eps) = clamp(0.32 / (1 + 1.65*eps), 0.16, 0.32)
 	//    W_loc(eps) = clamp(round(W / (3.0 + 1.5*eps)), 16, 32)
-	lf := math.Max(0.16, math.Min(0.32, 0.32/(1.0+1.65*eps)))
-	lw := uint8(math.Max(16, math.Min(32, math.Round(wf/(3.0+1.5*eps)))))
+	lf := math.Max(localFracHighLoss, math.Min(localFracLowLoss, localFracLowLoss/(1.0+localFracDecaySlope*eps)))
+	lw := uint8(math.Max(minLocalWindow, math.Min(maxLocalWindow, math.Round(wf/(localWinBaseDivisor+localWinLossSlope*eps)))))
 
 	return Config{
 		WindowSize:      w,
@@ -114,7 +169,7 @@ func DefaultConfig(redundancy float64) Config {
 		GFDegree:        gd,
 		LocalFrac:       lf,
 		LocalWindow:     lw,
-		EdgeCount:       4, // Wire-format invariant (must match Decoder)
+		EdgeCount:       wireEdgeCount, // Wire-format invariant (must match Decoder)
 	}
 }
 

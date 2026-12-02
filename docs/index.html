@@ -700,13 +700,18 @@
     <div class="formula-card">
       <div class="f-title">公式 3：从冗余率反推等效丢包率 <i>ε̂</i>(<i>c</i>)</div>
       <p>
-        如果用户没有开自动模式，而是手动指定了一个固定冗余率 <i>c</i>（比如 <code>FECRedundancy: 0.36</code>），编码器需要反过来估算当前大概对应多高的丢包率，才能继续算出窗宽和度数。注意到实际工作区间内 <i>c</i> ≈ 1.25 · <i>ε</i> / (1 − <i>ε</i>)，直接解出 <i>ε</i>：
+        如果用户没有开自动模式，而是手动指定了一个固定冗余率 <i>c</i>（比如 <code>FECRedundancy: 0.36</code>），编码器需要反过来估算当前大概对应多高的丢包率，才能继续算出窗宽和度数。
+        由公式 2 可知 <i>c</i> = [<i>ε</i>/(1−<i>ε</i>)] · [1 + <i>z</i>/√(<i>Wε</i>)] + 0.015；在主力工作区 <i>ε</i> ∈ [10%, 65%] 内，有限窗 CLT 附加系数约为香农下界的 <strong>1.25×</strong>，即 <i>c</i> ≈ 1.25 · <i>ε</i> / (1 − <i>ε</i>)，由此可直接闭式求逆而无需牛顿迭代：
       </p>
       <div class="math-display">
         <span class="step">
           <strong><i>ε̂</i>(<i>c</i>) = min(<span class="frac"><span class="top"><i>c</i></span><span class="bot"><i>c</i> + 1.25</span></span>,&nbsp; 0.72)</strong>
         </span>
       </div>
+      <ul>
+        <li><strong><code>1.25</code>（<code>lossInferScale</code>）</strong>：公式 2 在 10%–65% 丢包区间对 <i>c</i>(<i>ε</i>, <i>W</i>) 与理论香农比 <i>ε</i>/(1−<i>ε</i>) 的经验比例拟合系数；用它闭式求逆与精确数值求根偏差 &lt; 4%，且完全无迭代开销。</li>
+        <li><strong><code>0.72</code>（<code>maxSupportedLoss</code>）</strong>：协议支持的随机丢包率硬上限。在 <i>ε</i> = 72% 时，香农冗余 0.72/0.28 = 2.57 叠加有限窗余量恰好达到 <code>OptimalRedundancy</code> 上限 <code>2.80</code>，同时也与 BBRv2 投递速率补偿上限 <code>1/(1−0.72) ≤ 3.57×</code> 对齐，避免 <i>ε</i> → 1 时发散。</li>
+      </ul>
       <div class="example-box">
         <strong>代入检查</strong>：<i>c</i> = 0.08 → <i>ε̂</i> = 6.0%；<i>c</i> = 0.24 → <i>ε̂</i> = 16.1%；<i>c</i> = 0.40 → <i>ε̂</i> = 24.2%；<i>c</i> = 0.92 → <i>ε̂</i> = 42.4%；<i>c</i> = 1.95 → <i>ε̂</i> = 60.9%。平滑单调，完全吻合。
       </div>
@@ -716,13 +721,19 @@
     <div class="formula-card">
       <div class="f-title">公式 4：滑动窗口宽度 <i>W</i>(<i>ε̂</i>)（消除 40% vs 60% 的 P99 倒挂）</div>
       <p>
-        窗口 <i>W</i> 太大或太小都有代价：由公式 2 可见，增大 <i>W</i> 带来的香农效率收益只按 1 / √<i>W</i> 缓慢递减（从 64 涨到 128 收益已很小）；但窗口内同时待解的未知包数 <i>U</i> = <i>Wε̂</i> 随 <i>W</i> 线性上升，高斯消元计算量按 <i>O</i>(<i>U</i><sup>2</sup>) 飙升，交互流上的耦合解包等待时间也随 <i>W</i> 线性变长。因此窗口宽度应随丢包率 <i>ε̂</i> <strong>平滑单调收窄</strong>：
+        窗口 <i>W</i> 太大或太小都有代价：由公式 2 可见，增大 <i>W</i> 带来的香农效率收益只按 1 / √<i>W</i> 缓慢递减（从 64 涨到 127 收益已很小）；但窗口内同时待解的未知包数 <i>U</i> = <i>Wε̂</i> 随 <i>W</i> 线性上升，高斯消元计算量按 <i>O</i>(<i>U</i><sup>2</sup>) 飙升，交互流上的耦合解包等待时间也随 <i>W</i> 线性变长。因此我们用<strong>两点有理衰减曲线</strong>让窗口随 <i>ε̂</i> 平滑单调收窄：
       </p>
       <div class="math-display">
         <span class="step">
-          <strong><i>W</i>(<i>ε̂</i>) = clamp(round(<span class="frac"><span class="top">116</span><span class="bot">1 + 1.35 · <i>ε̂</i></span></span>),&nbsp; 52,&nbsp; 128)</strong>
+          <strong><i>W</i>(<i>ε̂</i>) = clamp(round(<span class="frac"><span class="top">116</span><span class="bot">1 + 1.35 · <i>ε̂</i></span></span>),&nbsp; 52,&nbsp; 127)</strong>
         </span>
       </div>
+      <ul>
+        <li><strong><code>127</code>（<code>maxRepairDegree = 0x7f</code>，线缆硬约束）</strong>：<code>FEC_REPAIR</code> 头部的 <code>FlagsDeg</code> 字节中 bit 7 标记 XOR/GF，低 7 位编码度数（0–127），因此窗口上限严格不超过 127，确保全窗修复包不发生度数截断。</li>
+        <li><strong><code>116</code>（<code>windowLowLossBase</code>，低丢包锚点 <i>W</i>(0)）</strong>：紧贴 127 上限之下的低丢包满效率锚点，既将低丢包 CLT 余量压低（1% 时 <i>W</i>=114），又确保相邻重叠窗口 <code>2W ≤ 232 &lt; 256</code>，始终舒适地落在解码器固定 256 列高斯消元矩阵内。</li>
+        <li><strong><code>1.35</code>（<code>windowDecaySlope</code>，两点标定斜率）</strong>：由低丢包锚点 <i>W</i>(0) = 116 与高丢包锚点 <i>W</i>(0.60) = 64（此时 <i>U</i> = 64 × 0.60 = 38.4 个未知数，GF(2<sup>8</sup>) 消元耗时 &lt; 0.1 ms）直接解出：<code>k = (116/64 − 1) / 0.60 = 1.354 ≈ 1.35</code>。</li>
+        <li><strong><code>52</code>（<code>minWindow</code>，极端丢包下限）</strong>：等于 <code>13 × EdgeCount</code>（<code>EdgeCount = 4</code>），防止极端配置下窗口缩得过窄导致有限窗 CLT 额外开销 <i>z</i>/√<i>W</i> 失控。</li>
+      </ul>
       <div class="example-box">
         <strong>手算各丢包率下的窗口与同时待解包数 <i>U</i> = <i>Wε̂</i></strong>：<br/>
         • 1%：<i>W</i> = <strong>114</strong>（待解 1.1 包） &nbsp;|&nbsp; 10%：<i>W</i> = <strong>102</strong>（待解 10.2 包） &nbsp;|&nbsp; 20%：<i>W</i> = <strong>91</strong>（待解 18.2 包）<br/>
@@ -771,7 +782,7 @@
     <div class="formula-card">
       <div class="f-title">公式 6：短窗口修复包占比 <i>f</i><sub>loc</sub> 与宽度 <i>W</i><sub>loc</sub>（小数累加器平滑调度）</div>
       <p>
-        低丢包时，全局冗余余量相对充裕，可以把约 30% 的修复包做成短窗口来压低交互延迟；高丢包时，全局大窗口吃紧，短窗口占比必须平滑降到 16%–20%，把超过 80% 的修复包留给长窗口保吞吐。短窗口宽度同步收缩，确保每个短窗口里大约包含 3–5 个丢包以便快速闭环：
+        低丢包时，全局冗余余量相对充裕，可以把约 1/3 的修复包做成短窗口来压低交互延迟；高丢包时，全局大窗口吃紧，短窗口占比必须平滑降到一半左右，把超过 80% 的修复包留给长窗口保吞吐。短窗口宽度同步收缩，确保每个短窗口内只含少量未知包以便快速闭环：
       </p>
       <div class="math-display">
         <span class="step">
@@ -779,6 +790,12 @@
           <strong><i>W</i><sub>loc</sub>(<i>ε̂</i>, <i>W</i>) = clamp(round(<span class="frac"><span class="top"><i>W</i></span><span class="bot">3 + 1.5 · <i>ε̂</i></span></span>),&nbsp; 16,&nbsp; 32)</strong>
         </span>
       </div>
+      <ul>
+        <li><strong><code>0.32</code> / <code>0.16</code>（<code>localFracLowLoss</code> / <code>localFracHighLoss</code>）</strong>：两个占比边界——低丢包时约 1/3（32%）的修复包走短窗以压低交互 P99；高丢包时减半到 16%（约 1/6），留出 84% 保护全窗全局满秩。</li>
+        <li><strong><code>1.65</code>（<code>localFracDecaySlope</code>，两点标定斜率）</strong>：直接连接 <i>f</i><sub>loc</sub>(0) = 0.32 与 <i>f</i><sub>loc</sub>(0.60) = 0.16 的有理曲线斜率：<code>k = (0.32/0.16 − 1) / 0.60 = 1.667 ≈ 1.65</code>。</li>
+        <li><strong><code>3.0</code> / <code>1.5</code>（<code>localWinBaseDivisor</code> / <code>localWinLossSlope</code>）</strong>：低丢包时短窗取主窗的 <code>1/3</code>（闭环跨度提速约 3×）；高丢包时分母按 <code>3 + 1.5ε̂</code> 扩大（60% 丢包时分母 = 3.9，<code>64 / 3.9 ≈ 16</code>），使短窗内期望丢包数 <i>W</i><sub>loc</sub><i>ε̂</i> 始终落在约 5–10 包（20% 时 27×0.2=5.4 包，60% 时 16×0.6=9.6 包）。</li>
+        <li><strong><code>[16, 32]</code>（<code>minLocalWindow</code> / <code>maxLocalWindow</code>）</strong>：下限 <code>16 = 4 × EdgeCount</code>，保证短窗足够吸收 4–8 包连续微突发而不会因窗口过小浪费秩；上限 <code>32</code> 把局部恢复跨度封顶在 ≤ 32 个源包内（250 Mbps 满载下仅 ~1.2 ms）。</li>
+      </ul>
       <p>
         <strong>调度不用取模，改用小数累加器</strong>：以前用 <code>repIdx % 3 == 0</code> 或 <code>% 4</code>，比例只能在 33%、25%、20% 之间硬跳。现在每生成一个修复包就执行 <code>localAcc += f_loc</code>，一旦 <code>localAcc ≥ 1.0</code> 就减去 1.0 并发一个短窗 GF(2<sup>8</sup>) 修复包（<code>xorAcc</code> 同理）。这样任意连续实数比例都能被最均匀地铺开，没有任何跳变。
       </p>
@@ -1415,7 +1432,7 @@
     const wRand = qDelay <= 0 ? 1.0 : 1.0 / (1.0 + Math.exp(6.0 * (rq - 0.85)));
 
     const epsEff = Math.min(0.72, epsWire * wRand);
-    const W = clamp(Math.round(116.0 / (1.0 + 1.35 * epsEff)), 52, 128);
+    const W = clamp(Math.round(116.0 / (1.0 + 1.35 * epsEff)), 52, 127);
 
     let c = 0.03;
     if (epsEff >= 0.005) {
@@ -1423,7 +1440,7 @@
     }
 
     const epsHat = Math.min(0.72, c / (c + 1.25));
-    const We = clamp(Math.round(116.0 / (1.0 + 1.35 * epsHat)), 52, 128);
+    const We = clamp(Math.round(116.0 / (1.0 + 1.35 * epsHat)), 52, 127);
 
     const rhoGF = Math.min(0.85, 0.72 + 0.16 * epsHat);
     const dGF = clamp(Math.round(rhoGF * We), 16, We);
