@@ -99,11 +99,11 @@ Inspect runtime FEC counters via `conn.ConnectionStats()`:
 
 | Test Scenario | Baseline (BBRv2, No FEC) | **Braid-QUIC** | Notes |
 | :--- | :---: | :---: | :--- |
-| **6s Sustained Bulk (0% / 1% / 10% / 20% / 40% / 60% loss)** | 3.5 Mbps @ 20% | **97.8% / 88.3% / 87.2% / 85.0% / 80.5% / 91.0% Shannon** | 58–175 MB per run; wire ratio 1.13×–2.58× |
-| **50 ms Tail-Drop FIFO Bottleneck (0% random loss)** | 141.3 Mbps (56.5%) | **238–244 Mbps (95%–98% link util)** | Wire ratio **1.00×–1.08×** (no congestion amplification) |
-| **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% loss)** | 312 / 970 / 1,540 / 4,345 ms | **180 / 176 / 173 / 344 ms** | 100 ms 1-way floor; 96.5%–100.0% zero-retx |
-| **60fps 4 KB Video Frames P99 (20% / 40% / heavy burst)** | 1,332 / 4,497 / 673 ms | **110.1 / 117.5 / 109.9 ms** | 99.7%–100.0% zero-retx |
-| **Simulated 3-Stage Web Waterfall P99 (QUIC multi-stream, 20% loss, N=100)** | 1,903.1 ms | **926.8 ms** | 600 ms 3-RTT floor (Avg 657.9 ms, 2.05× P99 speedup) |
+| **6s Sustained Bulk (0% / 1% / 10% / 20% / 40% / 60% loss)** | 1.9–3.5 Mbps @ 20% | **97.8% / 100.0% / 84.4% / 84.7% / 78.7% / 75.4% Shannon** | 54–177 MB per run; wire ratio 0.91×–2.89× |
+| **50 ms Tail-Drop FIFO Bottleneck (0% random loss)** | 195.6 Mbps (78.2%) | **247.3 Mbps (98.9% link util)** | Wire ratio **1.01×** (no congestion amplification) |
+| **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% loss)** | 312 / 716 / 1,021 / 2,004 ms | **184 / 176 / 204 / 364 ms** | 100 ms 1-way floor; 93.3%–100.0% zero-retx |
+| **60fps 4 KB Video Frames P99 (20% / 40% / heavy burst)** | 821.5 / 2,030.0 / 737.7 ms | **117.2 / 133.6 / 116.4 ms** | 99.3%–100.0% zero-retx |
+| **Simulated 3-Stage Web Waterfall P99 (QUIC multi-stream, 20% loss, N=100)** | 2,099.3 ms | **837.5 ms** | 600 ms 3-RTT floor (Avg 632.9 ms, P95 628.1 ms, 2.51× P99 speedup) |
 | **1,000,000-Packet Codec Endurance (15% & 40% loss)** | - | **100.000% & 100.000% recovery** | 0 byte errors; **about 2 MB** live heap per encoder + decoder pair at 1200-byte payloads |
 
 ---
