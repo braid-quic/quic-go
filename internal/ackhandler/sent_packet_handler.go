@@ -140,9 +140,12 @@ type sentPacketHandler struct {
 
 	enableECN  bool
 	ecnTracker ecnHandler
-	fecEnabled atomic.Bool
-	fecDormant atomic.Bool // true when auto-FEC is at 0%-loss floor (c <= 0.035): restore fast retransmit
-	wireLoss   *wireLossEstimator
+	fecEnabled       atomic.Bool
+	fecDormant       atomic.Bool // true when auto-FEC is at 0%-loss floor (c <= 0.035): restore fast retransmit
+	wireLoss         *wireLossEstimator
+	fecDecodeWait    time.Duration // EWMA of receiver-side FEC decode + notification delay above minRTT
+	fecDecodeWaitVar time.Duration // EWMA mean deviation of fecDecodeWait (RFC 6298 style)
+	fecDecodeSamples uint32        // number of FEC recovery timing samples absorbed
 
 	perspective protocol.Perspective
 
@@ -960,10 +963,27 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 		}
 	}
 
+	baseRTT := max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT())
 	lossDelay := max(
-		max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT())*time.Duration(8+timeThresholdEighths)/8,
+		baseRTT*time.Duration(8+timeThresholdEighths)/8,
 		protocol.TimerGranularity,
 	)
+	// When FEC is active and we have measured >= 8 real FEC recovery delays, adapt the
+	// loss-detection grace period from actual receiver decoding wait (mean + 3*dev,
+	// bounded to [max(15ms, baseRTT/8), baseRTT/2]) instead of a fixed 0.375*RTT:
+	// bulk downloads (~3ms decode) fall back ~50ms sooner on unrecovered bursts while
+	// sparse interactive streams get up to 0.50*RTT grace without spurious retx.
+	if space == protocol.PacketNumberSpaceAppData && h.fecEnabled.Load() && !h.fecDormant.Load() && h.fecDecodeSamples >= 8 && baseRTT > 0 {
+		grace := h.fecDecodeWait + 3*h.fecDecodeWaitVar
+		minGrace := max(15*time.Millisecond, baseRTT/8)
+		maxGrace := baseRTT / 2
+		if grace < minGrace {
+			grace = minGrace
+		} else if grace > maxGrace {
+			grace = maxGrace
+		}
+		lossDelay = max(baseRTT+grace, protocol.TimerGranularity)
+	}
 
 	// Packets sent before this time are deemed lost.
 	lostSendTime := now.Add(-lossDelay)
@@ -1466,9 +1486,10 @@ func (h *sentPacketHandler) UseBBRv3(initialMaxDatagramSize protocol.ByteCount, 
 }
 
 // ensureWireLoss lazily initializes h.wireLoss on the connection run loop
-// whenever FEC is enabled, avoiding any data race with concurrent SetFECEnabled calls.
+// whenever FEC or loss-tolerant BBRv3 mode is enabled, avoiding any data race with
+// concurrent SetFECEnabled / UseBBRv3 calls.
 func (h *sentPacketHandler) ensureWireLoss() *wireLossEstimator {
-	if !h.fecEnabled.Load() {
+	if !h.fecEnabled.Load() && !h.CongestionFECMode() {
 		return nil
 	}
 	if h.wireLoss == nil {
@@ -1536,7 +1557,7 @@ func (h *sentPacketHandler) flushWireLossRate() {
 		return
 	}
 	wl.flush()
-	if h.fecEnabled.Load() {
+	if h.fecEnabled.Load() || h.CongestionFECMode() {
 		if wlCC, ok := h.getCongestionControl().(interface{ SetWireLossRate(float64) }); ok {
 			if r := wl.rate(); r >= 0 {
 				wlCC.SetWireLossRate(r)
@@ -1565,6 +1586,24 @@ func (h *sentPacketHandler) MarkFECRecovered(pn protocol.PacketNumber, now monot
 	}
 	if p.EncryptionLevel != protocol.Encryption1RTT || p.isPathProbePacket {
 		return false
+	}
+	if minRTT := h.rttStats.MinRTT(); minRTT > 0 && now.After(p.SendTime) {
+		decWait := max(time.Duration(0), now.Sub(p.SendTime)-minRTT)
+		if decWait > minRTT {
+			decWait = minRTT
+		}
+		if h.fecDecodeSamples == 0 {
+			h.fecDecodeWait = decWait
+			h.fecDecodeWaitVar = decWait / 2
+		} else {
+			diff := decWait - h.fecDecodeWait
+			if diff < 0 {
+				diff = -diff
+			}
+			h.fecDecodeWaitVar = (3*h.fecDecodeWaitVar + diff) / 4
+			h.fecDecodeWait = (7*h.fecDecodeWait + decWait) / 8
+		}
+		h.fecDecodeSamples++
 	}
 	if !p.wireLostRecorded {
 		if wl := h.ensureWireLoss(); wl != nil {

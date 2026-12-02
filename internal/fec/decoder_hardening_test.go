@@ -4,6 +4,7 @@ import (
 	"bytes"
 	mrand "math/rand"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -360,4 +361,146 @@ func TestCodec_SetSecretUsesAll32Bytes(t *testing.T) {
 	if d2.secret != e2.secret {
 		t.Fatal("Encoder and Decoder derived different secrets for the same 32-byte input")
 	}
+}
+
+func TestFormula3_ExactBisectionInverse(t *testing.T) {
+	for _, eps := range []float64{0.01, 0.05, 0.10, 0.20, 0.35, 0.50, 0.60, 0.65} {
+		c := OptimalRedundancy(eps)
+		got := InferLossFromRedundancy(c)
+		diff := got - eps
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 1e-4 {
+			t.Fatalf("eps=%.2f -> c=%.4f -> InferLossFromRedundancy=%.6f (err=%.6f > 1e-4)", eps, c, got, diff)
+		}
+	}
+	if got := InferLossFromRedundancy(maxRedundancy); got != maxSupportedLoss {
+		t.Fatalf("expected maxSupportedLoss (%.2f) at cap %.2f, got %.4f", maxSupportedLoss, maxRedundancy, got)
+	}
+}
+
+func TestConfigForLossWithMaxWindow(t *testing.T) {
+	uncapped := ConfigForLoss(0.20)
+	if uncapped.WindowSize != 91 || uncapped.LocalWindow != 28 {
+		t.Fatalf("unexpected uncapped 20%% geometry: W=%d W_loc=%d", uncapped.WindowSize, uncapped.LocalWindow)
+	}
+	capped32 := ConfigForLossWithMaxWindow(0.20, 32)
+	if capped32.WindowSize != 32 {
+		t.Fatalf("expected capped W=32, got %d", capped32.WindowSize)
+	}
+	if capped32.RedundancyRatio <= uncapped.RedundancyRatio {
+		t.Fatalf("smaller window must increase Formula 2 CLT redundancy: capped=%.4f uncapped=%.4f", capped32.RedundancyRatio, uncapped.RedundancyRatio)
+	}
+	if capped32.GFDegree > 32 || capped32.XORDegree > 16 || capped32.LocalWindow > 32 {
+		t.Fatalf("invalid capped32 degrees: %+v", capped32)
+	}
+	capped16 := ConfigForLossWithMaxWindow(0.40, 10) // clamped to minLocalWindow=16
+	if capped16.WindowSize != 16 || capped16.LocalWindow != 16 || capped16.LocalFrac != 0 {
+		t.Fatalf("unexpected capped16 geometry: %+v", capped16)
+	}
+	if capped16.XORDegree > 8 || capped16.GFDegree > 16 {
+		t.Fatalf("invalid capped16 degrees: %+v", capped16)
+	}
+}
+
+// TestAblation_XORDegreeHighLoss compares three XOR strategies at 20% and 40% loss:
+//   (A) Current hybrid: d_XOR = W/(2+3.5*eps), f_XOR = 0.65 - 0.35*eps
+//   (B) Pure GF(2^8): f_XOR = 0
+//   (C) Low-degree peeling XOR: d_XOR = max(4, round(1.5/eps)), f_XOR = 0.65 - 0.35*eps
+func TestAblation_XORDegreeHighLoss(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping XOR ablation benchmark in -short mode")
+	}
+	const (
+		totalPkts = 20000
+		pktLen    = 1400
+	)
+	for _, eps := range []float64{0.20, 0.40} {
+		base := ConfigForLoss(eps)
+		variants := []struct {
+			name string
+			cfg  Config
+		}{
+			{"A-CurrentHybrid", base},
+			{"B-PureGF256", func() Config { c := base; c.XORFrac = 0; return c }()},
+			{"C-PeelingDeg1.5/eps", func() Config {
+				c := base
+				d := uint8(max(4, int(1.5/eps+0.5)))
+				c.XORDegree = d
+				return c
+			}()},
+		}
+		for _, v := range variants {
+			enc := NewEncoder(v.cfg)
+			dec := NewDecoder(v.cfg.EdgeCount)
+			rng := uint64(0x9e3779b97f4a7c15) ^ uint64(eps*1000)
+			nextRand := func() float64 {
+				rng ^= rng >> 12
+				rng ^= rng << 25
+				rng ^= rng >> 27
+				return float64((rng*0x2545f4914f6cdd1d)>>11) / float64(1<<53)
+			}
+			lostCount := 0
+			recCount := 0
+			spans := make([]int, 0, int(float64(totalPkts)*eps))
+			var encNs, decNs int64
+			payload := make([]byte, pktLen)
+			for i := range totalPkts {
+				seq := enc.ReserveSeq()
+				payload[0] = byte(seq)
+				payload[1] = byte(seq >> 8)
+				t0 := timeNowNano()
+				reps := enc.AddSourcePacket(seq, payload, 0)
+				encNs += timeNowNano() - t0
+				if nextRand() >= eps {
+					t1 := timeNowNano()
+					recs, _ := dec.OnSourcePacket(seq, payload)
+					decNs += timeNowNano() - t1
+					for _, r := range recs {
+						recCount++
+						spans = append(spans, int(seq-r.Seq))
+					}
+				} else {
+					lostCount++
+				}
+				for _, sym := range reps {
+					if nextRand() >= eps {
+						t1 := timeNowNano()
+						recs := dec.OnRepairSymbol(sym)
+						decNs += timeNowNano() - t1
+						for _, r := range recs {
+							recCount++
+							spans = append(spans, int(seq-r.Seq))
+						}
+					}
+				}
+				_ = i
+			}
+			recPct := 100.0 * float64(recCount) / float64(max(1, lostCount))
+			encGbps := float64(totalPkts*pktLen*8) / float64(max(1, encNs))
+			decGbps := float64(totalPkts*pktLen*8) / float64(max(1, decNs))
+			var sumSpan int
+			for _, sp := range spans {
+				sumSpan += sp
+			}
+			avgSpan := float64(sumSpan) / float64(max(1, len(spans)))
+			p99Span := 0
+			if len(spans) > 0 {
+				// Quick partial sort via stdlib-free simple selection/copy? Actually slices is Go 1.21+.
+				p99Span = percentileInt(spans, 0.99)
+			}
+			t.Logf("[XOR-ABLATION eps=%.0f%% %-19s] dXOR=%2d fXOR=%.2f | Rec=%.3f%% (%d/%d) | AvgSpan=%.1f P99Span=%d pkts | Enc=%.2f Dec=%.2f Gbps",
+				eps*100, v.name, v.cfg.XORDegree, v.cfg.XORFrac, recPct, recCount, lostCount, avgSpan, p99Span, encGbps, decGbps)
+		}
+	}
+}
+
+func timeNowNano() int64 { return time.Now().UnixNano() }
+
+func percentileInt(s []int, q float64) int {
+	cp := append([]int(nil), s...)
+	slices.Sort(cp)
+	idx := min(len(cp)-1, int(float64(len(cp)-1)*q))
+	return cp[idx]
 }

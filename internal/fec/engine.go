@@ -32,16 +32,14 @@ const (
 	maxRepairDegree uint8 = 0x7f
 	wireEdgeCount   uint8 = 4
 
-	// Formula 2 & 3 (redundancy <-> inferred erasure rate):
-	//   - maxSupportedLoss: hard erasure ceiling (72%). At eps=0.72, Shannon ratio
-	//     eps/(1-eps) = 2.57 plus finite-window CLT headroom reaches maxRedundancy (2.80),
-	//     and BBRv3's delivery-rate compensation 1/(1-eps) stays bounded at <= 3.57x.
-	//   - lossInferScale: rational-fit factor alpha=1.25 approximating Formula 2's
-	//     c(eps, W) ~ alpha * eps / (1 - eps) over eps in [0.10, 0.65], allowing a
-	//     closed-form inverse eps_hat = c / (c + 1.25) with <4% error and zero iterations.
+	// Formula 2 & 3 (redundancy <-> erasure rate):
+	//   - maxSupportedLoss: hard erasure ceiling (72%). BBRv3's delivery-rate compensation
+	//     1/(1-eps) stays bounded at <= 3.57x.
+	//   - maxRedundancy: proactive redundancy ceiling (3.40 = 340%), comfortably above
+	//     Formula 2's uncapped value at 72% (c(0.72, 59) = 3.32) so full 1.85 sigma CLT
+	//     headroom is preserved across the entire supported loss range.
 	maxSupportedLoss = 0.72
-	maxRedundancy    = 2.80
-	lossInferScale   = 1.25
+	maxRedundancy    = 3.40
 
 	// Formula 4 (sliding window width W(eps) = clamp(round(W0 / (1 + k_W * eps)), minW, 127)):
 	//   - windowLowLossBase (116): low-loss ceiling below 7-bit maxRepairDegree (127),
@@ -78,19 +76,30 @@ const (
 	maxLocalWindow      = 32
 )
 
-// InferLossFromRedundancy smoothly inverts the Shannon-calibrated redundancy relation
-// c(eps) -> eps_hat in (0, maxSupportedLoss] with zero discontinuities:
-//
-//	eps_hat(c) = min(c / (c + 1.25), 0.72)
+// InferLossFromRedundancy numerically inverts Formula 2 (OptimalRedundancy) on
+// [0.005, maxSupportedLoss] via 24-step bisection (< 1e-6 error, zero fit constants).
+// Retained for standalone codec tests calling DefaultConfig(c); live QUIC connections
+// call ConfigForLoss / SetLossRateWithMaxWindow directly without inversion.
 func InferLossFromRedundancy(c float64) float64 {
 	if c <= 0 {
 		return 0
 	}
-	eps := c / (c + lossInferScale)
-	if eps > maxSupportedLoss {
-		eps = maxSupportedLoss
+	if c <= 0.03 {
+		return 0.005 * (c / 0.03)
 	}
-	return eps
+	if c >= maxRedundancy {
+		return maxSupportedLoss
+	}
+	lo, hi := 0.005, maxSupportedLoss
+	for range 24 {
+		mid := 0.5 * (lo + hi)
+		if OptimalRedundancy(mid) < c {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return 0.5 * (lo + hi)
 }
 
 // OptimalWindow computes the continuous closed-form sliding window width W(eps):
@@ -113,23 +122,32 @@ func OptimalWindow(eps float64) uint8 {
 	return uint8(w)
 }
 
-// OptimalRedundancy computes the first-principles CLT finite-window redundancy ratio
-// for an observed random link erasure rate eps:
+// OptimalRedundancy computes the finite-window CLT redundancy ratio for an observed
+// random link erasure rate eps using the default packet-count window OptimalWindow(eps):
 //
 //	sigma_L^2 + sigma_R^2 = W*eps*(1-eps) + c_min*W*eps*(1-eps) = W*eps
-//	c(eps, W) = eps/(1-eps) + z * sqrt(eps) / ((1-eps) * sqrt(W)) + floor
+//	c(eps, W) = (eps + z * sqrt(eps / W)) / (1 - eps) + 0.015
 //
-// with z = 1.85 (~96.8% single-window closure, >99.9% with sliding overlap).
+// with z = 1.85 (evaluated at the Shannon critical point c_min = eps/(1-eps)).
 func OptimalRedundancy(eps float64) float64 {
+	return OptimalRedundancyForWindow(eps, OptimalWindow(eps))
+}
+
+// OptimalRedundancyForWindow evaluates Formula 2 for an explicit window width w
+// (used when a low-pps stream caps the window by an RTT time budget).
+func OptimalRedundancyForWindow(eps float64, w uint8) float64 {
 	if eps < 0.005 {
 		return 0.03
 	}
 	if eps > maxSupportedLoss {
 		eps = maxSupportedLoss
 	}
-	w := float64(OptimalWindow(eps))
+	wf := float64(w)
+	if wf < float64(minLocalWindow) {
+		wf = float64(minLocalWindow)
+	}
 	const z = 1.85
-	c := (eps+z*math.Sqrt(eps/w))/(1.0-eps) + 0.015
+	c := (eps+z*math.Sqrt(eps/wf))/(1.0-eps) + 0.015
 	if c > maxRedundancy {
 		c = maxRedundancy
 	}
@@ -137,49 +155,73 @@ func OptimalRedundancy(eps float64) float64 {
 }
 
 // ConfigForLoss evaluates all Braid-QUIC coding parameters directly from the
-// effective random erasure rate eps_eff = wireLoss * w_rand, without any approximate
-// redundancy-to-loss inversion.
+// effective random erasure rate eps_eff, without any redundancy-to-loss inversion.
 func ConfigForLoss(eps float64) Config {
+	return ConfigForLossWithMaxWindow(eps, 0)
+}
+
+// ConfigForLossWithMaxWindow evaluates all Braid-QUIC coding parameters directly from
+// eps_eff while optionally capping the sliding window width to maxWin packets (e.g.
+// derived from an RTT time budget T_budget / pktInterval for low-pps interactive flows).
+// When capped, Formula 2 redundancy and degrees are recomputed consistently for the
+// effective window width.
+func ConfigForLossWithMaxWindow(eps float64, maxWin uint8) Config {
 	if eps < 0 {
 		eps = 0
 	}
 	if eps > maxSupportedLoss {
 		eps = maxSupportedLoss
 	}
-	return configForLossWithRedundancy(eps, OptimalRedundancy(eps))
+	w := OptimalWindow(eps)
+	if maxWin > 0 && maxWin < w {
+		if maxWin < minLocalWindow {
+			w = minLocalWindow
+		} else {
+			w = maxWin
+		}
+	}
+	return configForLossWithWindowAndRedundancy(eps, w, OptimalRedundancyForWindow(eps, w))
 }
 
 // DefaultConfig evaluates all Braid-QUIC coding parameters from continuous closed-form
 // analytical equations of the inferred erasure rate eps_hat = InferLossFromRedundancy(c).
 // Retained for standalone codec unit tests and simulations; QUIC connections always use
-// adaptive ConfigForLoss / SetLossRate.
+// adaptive ConfigForLossWithMaxWindow / SetLossRateWithMaxWindow.
 func DefaultConfig(redundancy float64) Config {
 	if redundancy <= 0 {
 		redundancy = 0.20
 	}
 	eps := InferLossFromRedundancy(redundancy)
-	return configForLossWithRedundancy(eps, redundancy)
+	return configForLossWithWindowAndRedundancy(eps, OptimalWindow(eps), redundancy)
 }
 
-func configForLossWithRedundancy(eps, redundancy float64) Config {
-	w := OptimalWindow(eps)
+func configForLossWithWindowAndRedundancy(eps float64, w uint8, redundancy float64) Config {
 	wf := float64(w)
 
 	// 1. GF(2^8) full-rank density: rho_GF(eps) = clamp(0.72 + 0.16*eps, 0.72, 0.85)
 	rhoGF := math.Min(0.85, 0.72+0.16*eps)
-	gd := uint8(math.Max(16, math.Min(wf, math.Round(rhoGF*wf))))
+	minGD := math.Min(16, wf)
+	gd := uint8(math.Max(minGD, math.Min(wf, math.Round(rhoGF*wf))))
 
-	// 2. Peeling-calibrated sparse XOR degree: d_XOR = clamp(round(W / (2 + 3.5*eps)), 12, W/2)
-	xd := uint8(math.Max(12, math.Min(wf*0.5, math.Round(wf/(2.0+3.5*eps)))))
+	// 2. Sparse XOR degree: d_XOR = clamp(round(W / (2 + 3.5*eps)), min(12, W/2), W/2)
+	minXD := math.Min(12, wf*0.5)
+	xd := uint8(math.Max(minXD, math.Min(wf*0.5, math.Round(wf/(2.0+3.5*eps)))))
 
 	// 3. Smooth XOR vs GF(2^8) mix ratio: f_XOR(eps) = clamp(0.65 - 0.35*eps, 0.35, 0.65)
 	xf := math.Max(0.35, math.Min(0.65, 0.65-0.35*eps))
 
 	// 4. Continuous short-window local repair fraction & width (Formula 6):
 	//    f_loc(eps) = clamp(0.32 / (1 + 1.65*eps), 0.16, 0.32)
-	//    W_loc(eps) = clamp(round(W / (3.0 + 1.5*eps)), 16, 32)
+	//    W_loc(eps) = clamp(round(W / (3.0 + 1.5*eps)), 16, min(32, W))
 	lf := math.Max(localFracHighLoss, math.Min(localFracLowLoss, localFracLowLoss/(1.0+localFracDecaySlope*eps)))
-	lw := uint8(math.Max(minLocalWindow, math.Min(maxLocalWindow, math.Round(wf/(localWinBaseDivisor+localWinLossSlope*eps)))))
+	maxLW := math.Min(float64(maxLocalWindow), wf)
+	minLW := math.Min(float64(minLocalWindow), wf)
+	lw := uint8(math.Max(minLW, math.Min(maxLW, math.Round(wf/(localWinBaseDivisor+localWinLossSlope*eps)))))
+	if lw >= w {
+		// When the time-capped main window is already at the short-window floor,
+		// all repairs operate over the tight main window directly.
+		lf = 0
+	}
 
 	return Config{
 		LossRate:        eps,
@@ -229,6 +271,85 @@ func (e *Encoder) AdaptiveTailFlushCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.tailFlushCountLocked()
+}
+
+// TailFlushCountForBurst computes the deficit number of tail repairs needed for a burst
+// of burstPkts source packets during which emittedInBurst proactive repairs were already
+// emitted, unifying tail sizing with Formula 2:
+//   - Single-packet burst (burstPkts == 1): exact survival P(src + k repairs lost) = eps^(k+1) <= 0.005.
+//   - Multi-packet burst (burstPkts >= 2): Formula 2 CLT target over n = min(burstPkts, W_loc)
+//     minus repairs already emitted in the burst (proportioned to the trailing window for
+//     long bursts), preventing both under-provisioning on 3-pkt video frames and over-flushing
+//     on long bursts.
+func (e *Encoder) TailFlushCountForBurst(burstPkts, emittedInBurst int) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.cfg.RedundancyRatio
+	if c <= 0 || burstPkts <= 0 {
+		return 0
+	}
+	eps := e.cfg.LossRate
+	if eps <= 0 {
+		eps = InferLossFromRedundancy(c)
+	}
+	if eps < 0.05 {
+		eps = 0.05
+	}
+	if eps > maxSupportedLoss {
+		eps = maxSupportedLoss
+	}
+	if burstPkts == 1 {
+		// Exact single-packet failure: P(1 source + k repairs all lost) = eps^(k+1) <= 0.005.
+		k := int(math.Ceil(math.Log(0.005)/math.Log(eps))) - 1
+		if k < 1 {
+			k = 1
+		}
+		if k > 11 {
+			k = 11
+		}
+		if emittedInBurst > 0 {
+			k -= emittedInBurst
+			if k < 0 {
+				k = 0
+			}
+		}
+		return k
+	}
+	wLoc := int(e.cfg.LocalWindow)
+	if wLoc <= 0 {
+		wLoc = 24
+	}
+	n := burstPkts
+	emittedTail := emittedInBurst
+	if n > wLoc {
+		// Scale emitted repairs proportionally to the trailing wLoc-packet window.
+		emittedTail = int(math.Floor(float64(emittedInBurst) * float64(wLoc) / float64(n)))
+		n = wLoc
+	}
+	nf := float64(n)
+	target := int(math.Ceil((nf*eps + 1.85*math.Sqrt(nf*eps)) / (1.0 - eps)))
+	deficit := target - emittedTail
+	if deficit < 0 {
+		deficit = 0
+	}
+	if deficit == 0 && burstPkts <= wLoc && emittedInBurst == 0 {
+		deficit = 1
+	}
+	if deficit > 12 {
+		deficit = 12
+	}
+	return deficit
+}
+
+// DebitAccumulator gently credits the proactive fractional accumulator after a
+// time-triggered sparse-stream repair so low-pps flows do not immediately double-emit.
+func (e *Encoder) DebitAccumulator(delta float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.acc -= delta
+	if e.acc < 0 {
+		e.acc = 0
+	}
 }
 
 // RepairSymbol is the 8-byte compact metadata + dynamic-length payload carried inside
@@ -396,13 +517,26 @@ func (e *Encoder) SetSecret(secret []byte) {
 	}
 }
 
-// SetLossRate dynamically re-evaluates redundancy and all continuous analytical
-// coding geometry parameters directly from the effective random erasure rate eps_eff,
-// without breaking the stream or inverting redundancy back into loss.
-func (e *Encoder) SetLossRate(eps float64) {
+// RedundancyRatio returns the encoder's currently active proactive redundancy ratio.
+func (e *Encoder) RedundancyRatio() float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	def := ConfigForLoss(eps)
+	return e.cfg.RedundancyRatio
+}
+
+// SetLossRate dynamically re-evaluates redundancy and all continuous analytical
+// coding geometry parameters directly from the effective random erasure rate eps_eff.
+func (e *Encoder) SetLossRate(eps float64) {
+	e.SetLossRateWithMaxWindow(eps, 0)
+}
+
+// SetLossRateWithMaxWindow updates the encoder geometry from eps_eff with an optional
+// RTT time-budget cap maxWin on the sliding window width, returning the active
+// redundancy ratio.
+func (e *Encoder) SetLossRateWithMaxWindow(eps float64, maxWin uint8) float64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	def := ConfigForLossWithMaxWindow(eps, maxWin)
 	e.cfg.LossRate = def.LossRate
 	e.cfg.RedundancyRatio = def.RedundancyRatio
 	e.cfg.WindowSize = def.WindowSize
@@ -411,6 +545,7 @@ func (e *Encoder) SetLossRate(eps float64) {
 	e.cfg.GFDegree = def.GFDegree
 	e.cfg.LocalFrac = def.LocalFrac
 	e.cfg.LocalWindow = def.LocalWindow
+	return def.RedundancyRatio
 }
 
 // SetRedundancy dynamically adjusts proactive redundancy and re-evaluates all continuous
@@ -421,8 +556,8 @@ func (e *Encoder) SetRedundancy(ratio float64) {
 	if ratio < 0 {
 		ratio = 0
 	}
-	if ratio > 3.0 {
-		ratio = 3.0
+	if ratio > 3.5 {
+		ratio = 3.5
 	}
 	e.cfg.RedundancyRatio = ratio
 	if ratio > 0 {
@@ -522,12 +657,24 @@ func (e *Encoder) AddSourcePacketScoped(seq uint32, plaintext []byte, flushTail 
 // min(burstPkts, LocalWindow) packets of an idle-ended non-FIN traffic burst (WebSocket, RPC,
 // 60fps video frame, HTTP/3 chunk). Never called during continuous bulk downloads!
 func (e *Encoder) FlushBurstTail(burstPkts int) []RepairSymbol {
+	return e.FlushBurstTailCount(burstPkts, -1)
+}
+
+// FlushBurstTailCount emits up to count dense GF(2^8) repair symbols covering the trailing
+// min(burstPkts, LocalWindow) packets. When count < 0, uses AdaptiveTailFlushCount().
+func (e *Encoder) FlushBurstTailCount(burstPkts, count int) []RepairSymbol {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.sourceSpan == 0 || e.cfg.RedundancyRatio <= 0 || burstPkts <= 0 {
+	if e.sourceSpan == 0 || e.cfg.RedundancyRatio <= 0 || burstPkts <= 0 || count == 0 {
 		return nil
 	}
-	k := e.tailFlushCountLocked()
+	k := count
+	if k < 0 {
+		k = e.tailFlushCountLocked()
+	}
+	if k > 12 {
+		k = 12
+	}
 	tailCap := e.cfg.LocalWindow
 	if tailCap == 0 {
 		tailCap = 24
@@ -618,6 +765,8 @@ func (e *Encoder) buildRepairLocked(winR uint32) (RepairSymbol, bool) {
 	}
 	if isLocal && winLen > localCap {
 		winLen = localCap
+	} else {
+		isLocal = false
 	}
 	wl := winR - uint32(winLen) + 1
 

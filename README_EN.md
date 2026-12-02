@@ -21,18 +21,21 @@ The standalone technical whitepaper—covering step-by-step derivations of all 9
 ## Key Features
 
 - **Encrypted 1-RTT QUIC Wire Extension & Zero-Fingerprint Mode**:
-  - **Standard negotiation**: transport parameter `0xff0f` (`enable_fec`) negotiates support during the TLS 1.3 handshake (backward-compatible with standard QUIC peers).
+  - **Standard negotiation**: transport parameter `0xff0f` (`enable_fec`) negotiates support during the TLS 1.3 handshake (backward-compatible with standard QUIC peers; note that Initial packets use DCID-derived keys readable to passive observers, so stealth deployments should use the zero-fingerprint mode below).
   - **Stealth / Hysteria 2 zero-fingerprint mode**: when `ChromeParrot` or `Config.OmitFECTransportParam` is set, `0xff0f` is completely omitted from both Initial ClientHello and Server EncryptedExtensions. After negotiating FEC inside an encrypted 1-RTT application control channel (e.g., Hysteria 2 HTTP/3 `/auth` header `Hysteria-FEC: 1`), both peers call `conn.ActivateFEC()` to enable adaptive FEC seamlessly.
-  - Encrypted 1-RTT frames: `0xfe01` (`FEC_SOURCE`), `0xfe02` (`FEC_REPAIR`, 8-byte compact metadata + dynamic payload length), and `0xfe03` (`FEC_RECOVERED`, up to 96 recovered source sequence numbers per frame).
-  - Per-connection 32-byte coding secret exported via TLS 1.3 `ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)` across both stdlib `crypto/tls` and uTLS (`ChromeParrot`).
-- **Formula-Driven Sliding-Window Codec (`internal/fec`)**:
+  - Encrypted 1-RTT frames: `0xfe01` (`FEC_SOURCE`, 4B varint type + 1–4B seq = 5–8 bytes), `0xfe02` (`FEC_REPAIR`, 8B compact metadata / 13–14B total frame header + dynamic payload length), and `0xfe03` (`FEC_RECOVERED`, up to 96 recovered source sequence numbers per frame).
+  - Per-connection 32-byte coding seed exported via TLS 1.3 `ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)` across both stdlib `crypto/tls` and uTLS (`ChromeParrot`) to decorrelate sampling graphs across connections.
+- **Continuous Parametric Sliding-Window Codec (`internal/fec`)**:
   - Combines sparse XOR (`crypto/subtle.XORBytes`) and SIMD-accelerated GF(2^8) (ARM64 NEON / AMD64 SSSE3+AVX2 nibble-table assembly with portable fallback) repair symbols across both long windows (for throughput and burst recovery) and short windows (for millisecond-level interactive latency), scheduled smoothly with fractional accumulators.
-  - All parameters (redundancy ratio, window width, XOR/GF degrees, short-window share, tail-flush count, and burst-end debounce) are evaluated from continuous closed-form equations with zero hardcoded loss buckets.
+  - All parameters (redundancy ratio, RTT-time-capped window width `min(W(ε), 0.65·minRTT/Δt_pkt)`, XOR/GF degrees, short-window share, tail-flush count, and two-stage smooth burst-end debounce) are evaluated from smooth continuous empirical curves with zero step-function buckets.
   - Hardened decoder: fixed-capacity 256-column overflow-safe Gaussian elimination, RFC 1982 wrap-safe 32-bit sequence numbers, constant memory (about `2 MB` of live heap per encoder + decoder pair at a full-MTU 1200-byte payload, allocated lazily only once FEC is activated), and `maxWinLen`-guarded eviction.
 - **Tight Coupling with Loss Recovery & BBRv3**:
-  - Incoming `0xfe03` (`FEC_RECOVERED`) frames call `sentPacketHandler.MarkFECRecovered(pn)` to release `bytesInFlight`, acknowledge contained stream frames (canceling spurious retransmissions), and prevent false congestion events.
-  - Built-in **IETF BBRv3** congestion control (`internal/congestion/bbrv3_sender.go`: `Drain 0.35`, `ProbeBW_DOWN 0.90`, 15% `inflight_hi` headroom, exponential `1,2,4,8...` MSS `ProbeBW_UP` probing with `2.25x` cwnd gain, randomized `ProbeCruise`, L4S `ecnAlpha` proportional backoff, and lower-bound reset on `ProbeRTT` exit), paired with a smooth logistic queuing-delay confidence weight (`w_rand`, with 2-RTT peak hold) to distinguish random link loss from bottleneck FIFO congestion.
-  - Burst-tail protection: flushes tight GF(2^8) tail repairs immediately on `STREAM FIN`, and after an RTT-adaptive silence debounce (`2–10 ms`) for non-FIN bursts (WebSocket, RPC, 60fps video) with 0% extra overhead during continuous bulk downloads.
+  - **Instant Retransmission Cancellation + Adaptive FEC Grace + Dormant Fast Retransmit**: Incoming `0xfe03` (`FEC_RECOVERED`) frames call `sentPacketHandler.MarkFECRecovered(pn)` to free `bytesInFlight`, acknowledge contained stream frames immediately, and measure real receiver decode wait `decWait`. While FEC is active, loss detection adapts its time grace from `mean + 3·dev` (`[max(15ms, RTT/8), RTT/2]`) instead of fixed `1.375× RTT`; once auto-FEC drops to its 0%-loss floor (`c <= 3.5%`), Dormant-FEC Fast Retransmit restores RFC 9002's 3-packet fast retransmit.
+  - **Built-in IETF BBRv3 + Below-Capacity `Drain/Down` Sampling + Zero-Queue Policer Detection**: Full IETF BBRv3 (`internal/congestion/bbrv3_sender.go`: `Drain 0.35`, `ProbeBW_DOWN 0.90`, 15% `inflight_hi` headroom, exponential `ProbeBW_UP`, randomized `ProbeCruise`, L4S `ecnAlpha`, lower-bound reset on `ProbeRTT`), enhanced with four safeguards: (1) raw-bandwidth Startup plateau detection & queue brake, (2) mid-round `ProbeBW_UP` stop-loss on `smoothedRTT`, (3) phase-tagged below-capacity `Drain/Down` packet-range sampling (`downLossCap`) that breaks the steady-state neutral fixed point on shallow FIFOs (`1.03×` steady wire on 10 ms FIFO) and CoDel 5 ms AQM (`Jain = 0.926`), and (4) 4-signature zero-queue policer detection with gentle `1.10x` probing.
+  - **Single-Source Random-Loss Baseline & Burst Sensing**:
+    - `BBRv3Sender` is the single source of truth for `randLossEst` shared directly with `fecController` (eliminating drift between FEC and CC): downward moves track unconditionally (`τ↓ = 0.35·RTT`), while upward moves are bounded by both `w_rand²` and `downLossCap` (`τ↑ = 0.50·RTT`, frozen during policer hold / probing).
+    - Paired with zero-allocation **excess burst variance `burstExcess()`** (window-to-window swing above binomial variance + back-to-back drop clustering `p_adj`) and a `0.5σ` UCB margin (`N_eff` clamped to `[12, 256]`): strictly 0 extra overhead on lossless and stationary BEC links while proactively cushioning Gilbert-Elliott bursts.
+  - **Deficit Burst-Tail Flush + Sparse Time-Triggered Repair**: Flushes net-deficit GF(2^8) tail repairs on `STREAM FIN` (exact `ε^(k+1) ≤ 0.005` for 1-pkt bursts; unified Formula 2 target minus proactive repairs for multi-pkt bursts), smoothly attenuates non-FIN periodic bursts (`T_debounce` + `T_ramp`) to eliminate the VoIP rate cliff, and adds an oldest-uncovered deadline (`clamp(0.18·minRTT, 10ms, 40ms)`) for sparse active streams—beating no-FEC across all quantiles at 1% loss with 0% bulk overhead.
 
 ---
 
@@ -94,13 +97,13 @@ Inspect runtime FEC counters via `conn.ConnectionStats()`:
 
 | Test Scenario | Baseline (BBRv3, No FEC) | **Braid-QUIC (Always-Adaptive)** | Notes |
 | :--- | :---: | :---: | :--- |
-| **6s Sustained Bulk (0% / 1% / 10% / 20% / 40% / 60% loss)** | ~1.9 Mbps @ 20% | **97.5% / 93.5% / 90.5% / 88.2% / 79.2% / 63.9% Shannon** | Goodput 243.9 / 231.5 / 203.7 / 176.5 / 118.8 / 63.9 Mbps; wire ratio 0.97×–3.26× |
-| **50 ms Tail-Drop FIFO Bottleneck (0% random loss)** | 163.8 Mbps (65.5%) | **239.2 Mbps (95.7% link util)** | Wire ratio **1.04×** (no congestion amplification) |
-| **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% / Heavy Burst)** | 313 / 703 / 1,402 / 1,914 / 736 ms | **336 / 320 / 308 / 384 / 371 ms** | 100 ms 1-way floor; P50 100.2–108.0 ms; 92.0%–97.3% zero-retx |
-| **60fps 4 KB Video Frames P99 (20% / 40% / heavy burst)** | 1,102 / 2,158 / 677 ms | **147.3 / 145.4 / 168.0 ms** | **100.0% zero-retx** (14.8× lower P99 @ 40% loss) |
-| **Latency Under Saturating Bulk (0%+50ms FIFO / 20% loss)** | 0% FIFO: 149.8M, P99 374ms; 20%: 0.4M | **0% FIFO: 206.2M + P99 146.2 ms; 20%: 148.2M** | +38% to 370× bulk speed with zero bufferbloat |
-| **Simulated 3-Stage Web Waterfall P99 (QUIC multi-stream, 10% / 20% / GE4, N=100)** | 4,312 / 4,834 / 4,021 ms | **659.7 / 663.2 / 653.1 ms** | 600 ms 3-RTT floor (P50 **619.5–620.1 ms**, **6.2×–7.3×** faster P99) |
-| **SIMD Codec Throughput & 2M-Packet Endurance (ARM64 NEON)** | - | **1-Core Enc 21.6 / Dec 22.5 Gbps; 8-Core E2E 53.4 Gbps (10% loss)** | 2M pkts 100.000% recovery, 0 byte errors; **2.05 MB** live heap at 1200B payload |
+| **6s Sustained Bulk (0% / 1% / 10% / 20% / 40% / 60% loss)** | Plain BBRv3 0.3–1.9 Mbps @ 20% | **96.6% / 86.5% / 86.1% / 80.8% / 80.6% / 77.5% Shannon** | 0%–40% all &gt;80.6% Shannon; goodput 241.6 / 214.0 / 193.8 / 161.6 / 120.9 / 77.5 Mbps |
+| **3-Way Gain Attribution (10% / 20% / 40% vs. Comp No-FEC)** | Comp BBRv3 (No FEC): 204.1 / 172.7 / 81.8M | **Braid: 189.6 / 164.0 / 122.2M; 60fps P99 2.4× / 4.6× / 9.9× lower** | 10%–20% bulk gain is from loss-tolerant CC; at 40% FEC leads +49% & cuts P99 across all loss |
+| **Router FIFO, 10 ms Shallow FIFO & CoDel 5 ms AQM (0% loss)** | 50 ms FIFO No-FEC 231.9 Mbps | **50 ms FIFO 226.6M (1.04×) · 10 ms Steady 1.03× · CoDel 5 ms Jain 0.926** | 50 ms 2-flow 15% Jain 0.967; Drain sampling breaks steady fixed point (see §9 for 10ms Startup) |
+| **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% / GE4)** | 312.3 / 711.2 / 836.2 / 1,908.3 / 567.4 ms | **292.6 / 368.3 / 364.4 / 508.4 / 326.0 ms** | 1% beats no-FEC at every quantile; 40% P99 cut 1,208 → 508 ms; 0% lossless P99 100.7 ms |
+| **60fps 4 KB Video P99 (20% / 40% / GE4) & VoIP Smoothness** | 1,010 / 1,626 / 730 ms | **233.8 / 600.5 / 218.0 ms** (Control: 210.7 / 235.1 ms) | 92.3%–99.3% zero-retx; VoIP 7.5→8.5→150ms ratio 1.84×→2.16×→6.11× (zero cliff) |
+| **3-Stage Web Waterfall & HTTP/3 Mixed Traffic P99 (10% / 20% / GE4)** | Waterfall 1,426 / 1,757 / 1,521 ms; HTTP/3 13,553 / 12,203 ms | **Waterfall P99 633 / 631 / 647 ms; HTTP/3 452 / 755 ms** | **2.25×–2.78×** faster waterfall P99 (N=100); **16.2×–30.0×** faster HTTP/3 P99 |
+| **SIMD Codec Throughput & 2M-Packet Endurance (ARM64 NEON)** | - | **1-Core Enc 23.3 / Dec 25.5 Gbps; 8-Core E2E 59.7 Gbps (10% loss)** | 50% loss 8-Core 17.7 Gbps; 2M pkts 100.000% recovery, 0 byte errors; **1.55–2.01 MB** heap |
 
 ---
 
@@ -134,9 +137,9 @@ go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
 - `internal/fec/braid_codec_stress_test.go`, `braid_codec_variants_test.go` — Codec endurance, channel-loss variant, and throughput torture tests
 - `internal/handshake/tls_conn_utls.go`, `crypto_setup.go` — Unified `ExportKeyingMaterial` across stdlib `crypto/tls` and uTLS (`ChromeParrot`)
 - `internal/wire/fec_frame.go`, `frame_type.go`, `frame_parser.go`, `transport_parameters.go` — 1-RTT encrypted FEC wire frames, atomic parser toggle, and `0xff0f` negotiation
-- `internal/congestion/bbrv3_sender.go`, `bbrv3_sender_test.go` — IETF BBRv3 FEC-aware congestion controller and unit tests
-- `internal/ackhandler/sent_packet_handler.go`, `wire_loss.go`, `wire_loss_test.go`, `sent_packet_history.go` — `MarkFECRecovered`, ACK-gap physical wire-loss estimator, active-window EWMA blending, and effective sample size `N_eff`
-- `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC connection integration, `ActivateFEC()`, `UseBBRv3`, one-sided `1.0σ` UCB sizing, and stats
+- `internal/congestion/bbrv3_sender.go`, `bbrv3_sender_test.go` — IETF BBRv3 FEC-aware congestion controller (decoupled `randLossEst`, zero-queue policer detector with `1.10x` gentle probing, mid-round `ProbeBW_UP` stop-loss) and unit tests
+- `internal/ackhandler/sent_packet_handler.go`, `wire_loss.go`, `wire_loss_test.go`, `sent_packet_history.go` — `MarkFECRecovered`, dormant-FEC fast retransmit, ACK-gap physical wire-loss estimator, active-window EWMA blending, `N_eff`, and `burstExcess` excess burst variance
+- `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC connection integration, `ActivateFEC()`, `UseBBRv3`, queue/policer-decoupled `randLossEst` + `burstExcessEst`, one-sided `0.5σ` UCB sizing, and stats
 - `fec_chrome_parrot_test.go`, `fec_e2e_test.go`, `fec_packer_test.go`, `fec_controller_test.go` — E2E and `ChromeParrot` integration tests
 - `braid_e2e_stress_test.go`, `braid_stress_variants_test.go`, `fec_burst_browsing_test.go`, `fec_p99_latency_stress_test.go`, `fec_lfn_250m_200ms_test.go`, `fec_comprehensive_stress_test.go` — Full-scenario E2E stress test suites (skipped under `-short`)
 

@@ -141,6 +141,20 @@ type BBRv3Sender struct {
 	recentMaxQAt         monotime.Time
 	pacingGain           float64
 	cwndGain             float64
+
+	// Phase-tagged below-capacity loss sampling (Drain & ProbeBW_DOWN):
+	// Measures exact physical wire loss of packets sent strictly while pacing
+	// below capacity (zero EWMA lag from Startup/Cruise), breaking the
+	// bandwidth-compensation neutral fixed point on shallow FIFOs and AQM.
+	downSampleActive  bool
+	downSampleSealed  bool
+	downPhaseStartPN  protocol.PacketNumber
+	downPhaseEndPN    protocol.PacketNumber
+	downPhaseSent     uint64
+	downPhaseAcked    uint64
+	downPhasePreRawBW Bandwidth
+	downPhasePreLoss  float64
+	downLossCap       float64 // upper-bound random loss from recent below-capacity sample (-1 if unset)
 }
 
 var _ SendAlgorithmWithDebugInfos = &BBRv3Sender{}
@@ -173,6 +187,7 @@ func NewBBRv3Sender(
 		prngState:        uint64(monotime.Now()) ^ 0x9e3779b97f4a7c15,
 		pacingGain:       bbrStartupPacingGain,
 		cwndGain:         bbrStartupCwndGain,
+		downLossCap:      -1,
 	}
 	b.fecMode.Store(fecMode)
 	if qlogger != nil {
@@ -278,6 +293,15 @@ func (b *BBRv3Sender) pacingRate() Bandwidth {
 	}
 	// Apply pacing gain with 1% headroom (0.99)
 	rate := Bandwidth(float64(bw) * b.pacingGain * 0.99)
+	// During Drain in FEC mode, ensure pacing drops strictly below the pre-Drain
+	// raw delivery rate so phase-tagged downLoss sampling cannot stay trapped above
+	// a shallow-buffer or policer ceiling.
+	if b.mode == bbrDrain && b.fecMode.Load() && b.downPhasePreRawBW > 0 {
+		drainCap := Bandwidth(float64(b.downPhasePreRawBW) * 0.70)
+		if drainCap > 0 && rate > drainCap {
+			rate = drainCap
+		}
+	}
 	// Ensure minimum pacing rate so small windows never stall
 	minRate := BandwidthFromDelta(protocol.ByteCount(bbrMinCWND)*b.maxDatagramSize, b.currentMinRTT())
 	if rate < minRate {
@@ -322,6 +346,13 @@ func (b *BBRv3Sender) OnPacketSent(
 	b.lastSentTime = sentTime
 	b.lastSentPN = packetNumber
 	b.roundSentBytes += uint64(bytes)
+	if b.downSampleActive && !b.downSampleSealed && (b.mode == bbrDrain || (b.mode == bbrProbeBW && b.probePhase == probeBWDown)) {
+		if b.downPhaseSent == 0 {
+			b.downPhaseStartPN = packetNumber
+		}
+		b.downPhaseEndPN = packetNumber
+		b.downPhaseSent++
+	}
 	if b.roundStartTime.IsZero() {
 		b.roundStartTime = sentTime
 	}
@@ -426,6 +457,15 @@ func (b *BBRv3Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 	}
 	b.roundAcked++
 
+	if b.downSampleActive {
+		if b.downPhaseSent > 0 && ackedPacketNumber >= b.downPhaseStartPN && (!b.downSampleSealed || ackedPacketNumber <= b.downPhaseEndPN) {
+			b.downPhaseAcked++
+		}
+		if b.downSampleSealed && ackedPacketNumber >= b.downPhaseEndPN+3 {
+			b.finishDownSample(now)
+		}
+	}
+
 	// Update MinRTT and track peak queuing delay over a 2-RTT hold window so w_rand stays
 	// phase-aligned with the lagged WireLossRate() EWMA after a FIFO queue burst drains!
 	latestRTT := b.rttStats.LatestRTT()
@@ -510,7 +550,8 @@ func (b *BBRv3Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 	// but stop inflating cwnd once a standing queue exceeds qThresh so Startup never builds
 	// hundreds of milliseconds of bufferbloat.
 	startupQThresh := max(24*time.Millisecond, time.Duration(float64(b.minRTT)*0.12))
-	if b.minRTT == 0 || latestRTT == 0 || latestRTT <= b.minRTT+startupQThresh {
+	startupWall := b.fecMode.Load() && b.startupFlatRawRounds >= 1 && b.wireLossEst > 0.20
+	if !startupWall && (b.minRTT == 0 || latestRTT == 0 || latestRTT <= b.minRTT+startupQThresh) {
 		b.growStartupWindow(2*ackedBytes, priorInFlight)
 	}
 
@@ -612,6 +653,73 @@ func (b *BBRv3Sender) resetLowerBounds() {
 	b.inflightLo = protocol.MaxByteCount
 }
 
+func (b *BBRv3Sender) beginDownSample() {
+	if !b.fecMode.Load() || b.downSampleActive {
+		return
+	}
+	b.downSampleActive = true
+	b.downSampleSealed = false
+	b.downPhaseStartPN = b.lastSentPN + 1
+	b.downPhaseEndPN = protocol.InvalidPacketNumber
+	b.downPhaseSent = 0
+	b.downPhaseAcked = 0
+	b.downPhasePreRawBW = max(b.roundRawMaxBW, b.prevRoundRawBW)
+	b.downPhasePreLoss = max(b.randLossEst, b.wireLossEst)
+}
+
+func (b *BBRv3Sender) sealDownSample() {
+	if !b.downSampleActive || b.downSampleSealed {
+		return
+	}
+	if b.downPhaseSent < 16 {
+		b.downSampleActive = false
+		return
+	}
+	b.downSampleSealed = true
+}
+
+func (b *BBRv3Sender) finishDownSample(now monotime.Time) {
+	sent := b.downPhaseSent
+	acked := min(b.downPhaseAcked, sent)
+	preRawBW := b.downPhasePreRawBW
+	preLoss := b.downPhasePreLoss
+	b.downSampleActive = false
+	b.downSampleSealed = false
+	if sent < 16 || !b.fecMode.Load() {
+		return
+	}
+	downLoss := 1.0 - float64(acked)/float64(sent)
+	// Conservative 2-sigma upper bound on the finite below-capacity sample prevents
+	// normal binomial variance on 40-60% BEC links from falsely lowering randLossEst.
+	downUpper := downLoss + 2.0*math.Sqrt(max(downLoss, 0.01)*(1.0-downLoss)/float64(sent))
+	b.downLossCap = downUpper
+	if !b.hasRandLoss {
+		return
+	}
+	// If a confirmed rate-dependent bottleneck later sees genuine physical random loss
+	// even while pacing below capacity, update randLossEst upward cleanly from downLoss.
+	if b.policerConfirmed && downLoss > b.randLossEst+0.03 {
+		b.randLossEst = downLoss
+		return
+	}
+	if b.randLossEst <= downUpper+0.06 || downUpper >= preLoss*0.70 {
+		return
+	}
+	// Below-capacity loss is provably far lower than Startup/Cruise loss: immediately
+	// lower randLossEst to the clean physical floor and cap Cruise upward drift.
+	b.randLossEst = downLoss
+	b.policerConfirmed = true
+	if preRawBW > 0 {
+		capBW := Bandwidth(float64(preRawBW) / (1.0 - min(downLoss, 0.72)))
+		if capBW > 0 && b.maxBW > Bandwidth(float64(capBW)*1.10) {
+			b.bwLo = capBW
+			b.clampBWWindow(capBW)
+			b.policerHoldUntil = now.Add(max(12*b.currentMinRTT(), 1200*time.Millisecond))
+			b.updateCwnd()
+		}
+	}
+}
+
 func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration) {
 	total := b.roundAcked + b.roundLost
 	lossRate := 0.0
@@ -647,7 +755,11 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 		}
 	}
 
-	roundAppLimited := b.roundPeakInFlight < b.cwnd/2 && (b.maxBW == 0 || b.roundPeakInFlight < b.bdp(0.75))
+	bdpThresh := b.bdp(0.75)
+	if b.fecMode.Load() && b.randLossEst > 0.05 {
+		bdpThresh = max(bbrMinCWND*b.maxDatagramSize, protocol.ByteCount(float64(bdpThresh)*(1.0-min(b.randLossEst, 0.72))))
+	}
+	roundAppLimited := b.roundPeakInFlight < b.cwnd/2 && (b.maxBW == 0 || b.roundPeakInFlight < bdpThresh)
 	if !roundAppLimited {
 		b.bwRound++
 	}
@@ -691,6 +803,7 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				b.pacingGain = bbrDrainPacingGain
 				b.cwndGain = bbrStartupCwndGain
 				b.inflightHi = b.bdp(1.5)
+				b.beginDownSample()
 				b.cycleStart = now
 				b.updateCwnd()
 			}
@@ -767,8 +880,16 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 	if !policerDetected {
 		switch b.mode {
 		case bbrStartup:
-			if b.maxBW > Bandwidth(float64(b.fullBW)*1.25) {
-				b.fullBW = b.maxBW
+			// In FEC mode, detect Startup plateau on RAW delivered bandwidth rather than
+			// loss-compensated maxBW: otherwise a shallow-buffer neutral fixed point
+			// (rawBW flat at C while 1/(1-p) grows with self-induced drops) keeps
+			// resetting fullBWCount=0 until hitting the 72% loss ceiling.
+			plateauBW := b.maxBW
+			if b.fecMode.Load() && b.roundRawMaxBW > 0 {
+				plateauBW = b.roundRawMaxBW
+			}
+			if plateauBW > Bandwidth(float64(b.fullBW)*1.25) {
+				b.fullBW = plateauBW
 				b.fullBWCount = 0
 			} else if !roundAppLimited {
 				b.fullBWCount++
@@ -793,12 +914,19 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				if b.fecMode.Load() && rttInflated {
 					b.inflightHi = max(b.bdp(1.0), protocol.ByteCount(float64(b.priorInFlight)*bbrBeta))
 				}
+				b.beginDownSample()
 				b.cycleStart = now
 				b.updateCwnd()
 			}
 
 		case bbrDrain:
-			if b.priorInFlight <= b.bdp(1.0) || now.Sub(b.cycleStart) > 2*b.currentMinRTT() {
+			// In FEC mode, keep Drain active long enough to send a clean below-capacity
+			// batch (>= 32 pkts over >= minRTT/2) so inflated maxBW cannot make
+			// priorInFlight <= bdp(1.0) exit Drain before the shallow queue empties.
+			downReady := !b.fecMode.Load() || !b.downSampleActive || b.downSampleSealed ||
+				(b.downPhaseSent >= 32 && now.Sub(b.cycleStart) >= b.currentMinRTT()/2)
+			if (b.priorInFlight <= b.bdp(1.0) && downReady) || now.Sub(b.cycleStart) > 2*b.currentMinRTT() {
+				b.sealDownSample()
 				b.mode = bbrProbeBW
 				b.probePhase = probeBWCruise
 				b.pacingGain = 1.0
@@ -818,6 +946,7 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			switch b.probePhase {
 			case probeBWDown:
 				if b.priorInFlight <= b.bdp(1.0) || b.priorInFlight <= b.inflightWithHeadroom() || now.Sub(b.cycleStart) > b.currentMinRTT() {
+					b.sealDownSample()
 					b.probePhase = probeBWCruise
 					b.pacingGain = 1.0
 					b.cwndGain = bbrProbeBWCwndGain
@@ -896,10 +1025,18 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 						b.inflightHi = max(b.bdp(1.0), protocol.ByteCount(float64(b.priorInFlight)*bbrBeta))
 					}
 					b.probePhase = probeBWDown
-					b.pacingGain = bbrProbeBWDownPacingGain
+					// When randLossEst > 5% under low queue (neutral fixed-point risk zone),
+					// dip briefly to 0.75x during ProbeBW_DOWN so phase-tagged downLoss probes
+					// cleanly below any over-estimated maxBW.
+					if b.fecMode.Load() && b.randLossEst > 0.05 && b.recentMaxQ <= b.queueThresh() && !b.policerConfirmed {
+						b.pacingGain = 0.75
+					} else {
+						b.pacingGain = bbrProbeBWDownPacingGain
+					}
 					b.cwndGain = bbrProbeBWCwndGain
 					b.probeUpCnt = 0
 					b.probedUpLastRound = true
+					b.beginDownSample()
 					b.cycleStart = now
 				}
 			}
@@ -1078,16 +1215,30 @@ func (b *BBRv3Sender) updateRandLossEst(wireLoss float64, now monotime.Time) {
 	if policer || (b.mode == bbrProbeBW && (b.probePhase == probeBWUp || b.probePhase == probeBWDown)) {
 		return
 	}
+	// Once a below-capacity Drain/Down sample has confirmed a rate-dependent bottleneck
+	// (shallow FIFO, AQM, or policer), do not let Cruise self-induced drops ratchet
+	// randLossEst above the clean below-capacity cap (only future Drain/Down samples may).
+	targetLoss := wireLoss
+	if b.policerConfirmed && b.downLossCap >= 0 && targetLoss > b.downLossCap {
+		targetLoss = b.downLossCap
+		if targetLoss <= b.randLossEst {
+			return
+		}
+	}
 	// Upward updates are gated by wRand^2 so queuing tail-drops never inflate
 	// the baseline random-loss estimate while holding the learned baseline intact.
 	wEff := wRand * wRand
 	tau := 0.50 * rtt.Seconds()
 	alpha := 1.0 - math.Exp(-dt.Seconds()*wEff/tau)
-	b.randLossEst += alpha * (wireLoss - b.randLossEst)
+	b.randLossEst += alpha * (targetLoss - b.randLossEst)
 }
 
-// RandLossEst returns the current queue- and policer-decoupled random erasure estimate.
+// RandLossEst returns the current queue- and policer-decoupled random erasure estimate,
+// or -1 before the first wire-loss sample has been absorbed.
 func (b *BBRv3Sender) RandLossEst() float64 {
+	if !b.hasRandLoss {
+		return -1
+	}
 	return b.randLossEst
 }
 

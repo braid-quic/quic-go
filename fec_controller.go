@@ -57,19 +57,28 @@ type fecController struct {
 	pendingRecovered []uint32
 	seqToPN          []seqPNEntry // allocated in Activate
 	hasData          func()
-	burstPkts        int
-	idleDebounce     time.Duration // RTT-adaptive: clamp(0.04 * minRTT, 2ms, 10ms)
-	recentMaxQ       time.Duration // 2-RTT peak queuing delay (phase-aligned with WireLossRate EWMA)
-	recentMaxQAt     time.Time
-	randLossEst      float64 // queue- & policer-decoupled baseline random erasure estimate
-	burstExcessEst   float64 // queue- & policer-decoupled excess burst variability beyond i.i.d. BEC
-	hasRandLoss      bool
-	lastLossUpdateAt time.Time
-	clock            func() time.Time // time.Now, replaceable in tests
-	idleTimer        *time.Timer
-	idleArmed        bool      // idleTimer is pending and will call onIdleBurstEdge
-	lastSourceAt     time.Time // when the most recent non-FIN source packet was packed
-	closed           bool
+	burstPkts         int
+	burstRepairs      int           // proactive repairs already emitted during the current burst
+	idleDebounce      time.Duration // RTT-adaptive: clamp(0.04 * minRTT, 2ms, 10ms)
+	idleRamp          time.Duration // RTT-adaptive smooth tail-flush ramp: clamp(0.25 * minRTT, 20ms, 60ms)
+	maxUncoveredWait  time.Duration // RTT-adaptive sparse-stream repair deadline: clamp(0.18 * minRTT, 10ms, 40ms)
+	pktInterval       time.Duration // EWMA of active within-burst inter-packet spacing (for RTT window time cap)
+	oldestUncoveredAt time.Time     // timestamp of oldest source packet since the last emitted repair
+	recentMaxQ        time.Duration // 2-RTT peak queuing delay (phase-aligned with WireLossRate EWMA)
+	recentMaxQAt      time.Time
+	randLossEst       float64 // queue- & policer-decoupled baseline random erasure estimate
+	burstExcessEst    float64 // queue- & policer-decoupled excess burst variability beyond i.i.d. BEC
+	hasRandLoss       bool
+	lastLossUpdateAt  time.Time
+	clock             func() time.Time // time.Now, replaceable in tests
+	idleTimer         *time.Timer
+	idleArmed         bool      // idleTimer is pending and will call onIdleBurstEdge
+	lastSourceAt      time.Time // when the most recent non-FIN source packet was packed
+	lastIdleEdgeAt    time.Time // when stage-1 idle burst edge last fired (eliminates T_debounce rate cliff)
+	tailAcc           float64   // fractional accumulator for smoothly attenuated periodic tail flushes
+	pendingTailRemain int       // stage-2 remaining tail repairs if silence persists past idleDebounce+idleRamp
+	pendingTailBurst  int       // burst packet count carried over to stage-2 flush
+	closed            bool
 
 	repairsSent          atomic.Uint64
 	repairsReceived      atomic.Uint64
@@ -176,7 +185,7 @@ func (fc *fecController) LookupPN(seq uint32) (protocol.PacketNumber, bool) {
 //
 // Returns the active redundancy ratio (or -1 if unchanged).
 // Also updates the RTT-adaptive burst-tail debounce T_debounce = clamp(0.04*minRTT, 2ms, 10ms).
-func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess float64, latestRTT, smoothedRTT, minRTT time.Duration, policerActive, freezeUp bool, policerLossCap float64) float64 {
+func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess float64, latestRTT, smoothedRTT, minRTT time.Duration, policerActive, freezeUp bool, bbrRandLoss float64) float64 {
 	if !fc.IsActive() {
 		return -1
 	}
@@ -188,8 +197,24 @@ func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess fl
 		if deb > 10*time.Millisecond {
 			deb = 10 * time.Millisecond
 		}
+		ramp := time.Duration(float64(minRTT) * 0.25)
+		if ramp < 20*time.Millisecond {
+			ramp = 20 * time.Millisecond
+		}
+		if ramp > 60*time.Millisecond {
+			ramp = 60 * time.Millisecond
+		}
+		maxUnc := time.Duration(float64(minRTT) * 0.18)
+		if maxUnc < 10*time.Millisecond {
+			maxUnc = 10 * time.Millisecond
+		}
+		if maxUnc > 40*time.Millisecond {
+			maxUnc = 40 * time.Millisecond
+		}
 		fc.mu.Lock()
 		fc.idleDebounce = deb
+		fc.idleRamp = ramp
+		fc.maxUncoveredWait = maxUnc
 		fc.mu.Unlock()
 	}
 	if wireLoss < 0 {
@@ -231,7 +256,12 @@ func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess fl
 
 	fc.mu.Lock()
 	if !fc.hasRandLoss {
-		if !policerActive && !freezeUp {
+		if bbrRandLoss >= 0 {
+			fc.randLossEst = bbrRandLoss
+			fc.burstExcessEst = burstExcess * wRand
+			fc.hasRandLoss = true
+			fc.lastLossUpdateAt = now
+		} else if !policerActive && !freezeUp {
 			fc.randLossEst = wireLoss * wRand
 			fc.burstExcessEst = burstExcess * wRand
 			fc.hasRandLoss = true
@@ -245,22 +275,24 @@ func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess fl
 		fc.lastLossUpdateAt = now
 		if policerActive {
 			fc.burstExcessEst = 0
-			if policerLossCap >= 0 && fc.randLossEst > policerLossCap {
-				fc.randLossEst = policerLossCap
-			}
 		}
-		if wireLoss < fc.randLossEst {
-			// Total wire loss is always an upper bound on physical random erasure.
-			tau := 0.35 * rtt.Seconds()
-			alpha := 1.0 - math.Exp(-dt.Seconds()/tau)
-			fc.randLossEst += alpha * (wireLoss - fc.randLossEst)
-		} else if !policerActive && !freezeUp {
-			// Gate upward moves by wRand^2 so queuing tail-drops never inflate FEC,
-			// while preserving the learned random-loss baseline across transient queues.
-			wEff := wRand * wRand
-			tau := 0.50 * rtt.Seconds()
-			alpha := 1.0 - math.Exp(-dt.Seconds()*wEff/tau)
-			fc.randLossEst += alpha * (wireLoss - fc.randLossEst)
+		if bbrRandLoss >= 0 {
+			// Single source of truth: when BBRv3 is active, mirror its decoupled
+			// random-loss estimate directly so BBR bandwidth compensation and FEC
+			// redundancy sizing can never drift apart.
+			fc.randLossEst = bbrRandLoss
+		} else {
+			// Fallback path when paired with a non-BBR congestion controller (e.g. NewReno).
+			if wireLoss < fc.randLossEst {
+				tau := 0.35 * rtt.Seconds()
+				alpha := 1.0 - math.Exp(-dt.Seconds()/tau)
+				fc.randLossEst += alpha * (wireLoss - fc.randLossEst)
+			} else if !policerActive && !freezeUp {
+				wEff := wRand * wRand
+				tau := 0.50 * rtt.Seconds()
+				alpha := 1.0 - math.Exp(-dt.Seconds()*wEff/tau)
+				fc.randLossEst += alpha * (wireLoss - fc.randLossEst)
+			}
 		}
 		// Track excess burst variability with the same queue & policer decoupling:
 		// decay downward when burstiness subsides, gate upward by wRand^2.
@@ -278,6 +310,7 @@ func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess fl
 	effRandLoss := fc.randLossEst
 	effBurst := fc.burstExcessEst
 	hasEst := fc.hasRandLoss
+	pktGap := fc.pktInterval
 	fc.mu.Unlock()
 
 	if !hasEst {
@@ -300,8 +333,22 @@ func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess fl
 	if designLoss > 0.72 {
 		designLoss = 0.72
 	}
-	fc.enc.SetLossRate(designLoss)
-	return fec.OptimalRedundancy(designLoss)
+	// Cap the sliding window by an RTT time budget (0.65 * minRTT / pktInterval) so
+	// low-pps interactive streams (e.g. 4ms spacing at 200ms RTT) close erasures well
+	// before QUIC's 1.375 * RTT FEC-active loss timer, while bulk downloads (0.05ms gap)
+	// remain completely uncapped at OptimalWindow(designLoss).
+	var maxWin uint8
+	if minRTT > 0 && pktGap > 0 {
+		budget := time.Duration(float64(minRTT) * 0.65)
+		capPkts := int(float64(budget) / float64(pktGap))
+		if capPkts < 16 {
+			capPkts = 16
+		}
+		if capPkts < 127 {
+			maxWin = uint8(capPkts)
+		}
+	}
+	return fc.enc.SetLossRateWithMaxWindow(designLoss, maxWin)
 }
 
 // Close stops any active burst-tail flush timer cleanly on connection teardown.
@@ -327,33 +374,120 @@ func (fc *fecController) idleBurstDebounceLocked() time.Duration {
 	return 8 * time.Millisecond
 }
 
-// onIdleBurstEdge fires ONCE after 8 ms of source-packet silence (app-limited burst end),
+// idleBurstRampLocked returns the smooth attenuation horizon over which periodic low-rate
+// streams (e.g. 10-20ms VoIP/gaming flows just above T_debounce) scale tail-flush repairs
+// continuously from 0% to 100%, eliminating the rate cliff at T_debounce.
+func (fc *fecController) idleBurstRampLocked() time.Duration {
+	if fc.idleRamp > 0 {
+		return fc.idleRamp
+	}
+	return 50 * time.Millisecond
+}
+
+// maxPktIntervalSample ignores long inter-burst silences when estimating active
+// inter-packet spacing for the RTT window time cap.
+const maxPktIntervalSample = 50 * time.Millisecond
+
+// onIdleBurstEdge fires after T_debounce of source-packet silence (app-limited burst end),
 // emitting tight-horizon GF(2^8) tail repairs for non-FIN bursts (WebSocket, RPC, 60fps video,
-// HTTP/3 chunks) while adding 0.00% overhead to continuous bulk downloads (gap < 1 ms)!
+// HTTP/3 chunks) while adding 0.00% overhead to continuous bulk downloads (gap < 1 ms).
 //
-// The timer is not pushed back on every source packet; that would be a timer-heap
-// operation per packet. OnSourcePacked only records the time, and the timer, when it
-// fires, checks whether the silence has really lasted long enough and otherwise re-arms
-// itself for the remainder. A continuous flow thus costs one timer wake-up per debounce
-// interval instead of one timer reset per packet.
+// To eliminate the rate cliff right across T_debounce for steady low-rate periodic streams
+// (e.g. 10-20ms VoIP packets), repeated stage-1 fires within T_debounce + T_ramp scale
+// their emitted tail count smoothly by s = clamp((dt - T_debounce) / T_ramp, 0, 1) via a
+// fractional accumulator, and arm a stage-2 check at T_ramp so that if the stream truly
+// goes silent, the remaining tail repairs are still emitted once.
 func (fc *fecController) onIdleBurstEdge() {
 	fc.mu.Lock()
-	if fc.closed || !fc.IsActive() || fc.burstPkts <= 0 {
+	if fc.closed || !fc.IsActive() {
+		fc.idleArmed = false
+		fc.pendingTailRemain = 0
+		fc.pendingTailBurst = 0
+		fc.mu.Unlock()
+		return
+	}
+	now := fc.clock()
+	deb := fc.idleBurstDebounceLocked()
+	ramp := fc.idleBurstRampLocked()
+
+	// Stage 2: complete an attenuated burst flush if the connection remained truly silent.
+	if fc.pendingTailRemain > 0 {
+		if wait := (deb + ramp) - now.Sub(fc.lastSourceAt); wait > 0 {
+			fc.idleTimer.Reset(wait)
+			fc.mu.Unlock()
+			return
+		}
+		kEmit := fc.pendingTailRemain
+		bp := fc.pendingTailBurst
+		fc.pendingTailRemain = 0
+		fc.pendingTailBurst = 0
+		fc.idleArmed = false
+		fc.mu.Unlock()
+		fc.emitBurstTail(bp, kEmit)
+		return
+	}
+
+	if fc.burstPkts <= 0 {
 		fc.idleArmed = false
 		fc.mu.Unlock()
 		return
 	}
-	if wait := fc.idleBurstDebounceLocked() - time.Since(fc.lastSourceAt); wait > 0 {
+	if wait := deb - now.Sub(fc.lastSourceAt); wait > 0 {
 		fc.idleTimer.Reset(wait)
 		fc.mu.Unlock()
 		return
 	}
-	fc.idleArmed = false
 	bp := fc.burstPkts
+	br := fc.burstRepairs
 	fc.burstPkts = 0
+	fc.burstRepairs = 0
+
+	scale := 1.0
+	if !fc.lastIdleEdgeAt.IsZero() {
+		dt := now.Sub(fc.lastIdleEdgeAt)
+		if dt <= deb {
+			scale = 0.0
+		} else if dt < deb+ramp {
+			scale = float64(dt-deb) / float64(ramp)
+		}
+	}
+	fc.lastIdleEdgeAt = now
+
+	kFull := fc.enc.TailFlushCountForBurst(bp, br)
+	var kEmit int
+	if scale >= 1.0 {
+		kEmit = kFull
+		fc.tailAcc = 0
+		fc.idleArmed = false
+	} else {
+		fc.tailAcc += scale * float64(kFull)
+		kEmit = int(math.Floor(fc.tailAcc))
+		fc.tailAcc -= float64(kEmit)
+		if kEmit > kFull {
+			kEmit = kFull
+		}
+		if remain := kFull - kEmit; remain > 0 {
+			fc.pendingTailRemain = remain
+			fc.pendingTailBurst = bp
+			fc.idleArmed = true
+			fc.idleTimer.Reset(ramp)
+		} else {
+			fc.idleArmed = false
+		}
+	}
+	if kEmit > 0 {
+		fc.oldestUncoveredAt = time.Time{}
+	}
 	fc.mu.Unlock()
 
-	syms := fc.enc.FlushBurstTail(bp)
+	fc.emitBurstTail(bp, kEmit)
+}
+
+func (fc *fecController) emitBurstTail(bp, kEmit int) {
+	if kEmit <= 0 || bp <= 0 {
+		return
+	}
+	syms := fc.enc.FlushBurstTailCount(bp, kEmit)
 	if len(syms) == 0 {
 		return
 	}
@@ -390,10 +524,11 @@ func (fc *fecController) OnSourcePacked(seq uint32, plaintextFrames []byte, isFi
 	flushTail := 0
 	var tailCap uint8
 	if isFin {
-		flushTail = fc.enc.AdaptiveTailFlushCount()
 		fc.mu.Lock()
 		bp := fc.burstPkts + 1
+		br := fc.burstRepairs
 		fc.mu.Unlock()
+		flushTail = fc.enc.TailFlushCountForBurst(bp, br)
 		if bp > 255 {
 			bp = 255
 		}
@@ -401,21 +536,65 @@ func (fc *fecController) OnSourcePacked(seq uint32, plaintextFrames []byte, isFi
 	}
 	syms := fc.enc.AddSourcePacketScoped(seq, plaintextFrames, flushTail, tailCap)
 
+	now := fc.clock()
+	// Time-triggered repair for sparse active streams (e.g. 4 ms @ 1% loss where
+	// packet-count accumulator waits ~80 ms while gap < T_debounce=8ms): if the
+	// oldest uncovered packet has waited >= maxUncoveredWait (10-40ms) and FEC is
+	// active (not dormant at 0%-loss floor), emit 1 compact short-window repair.
+	var sparseRepair []fec.RepairSymbol
+	if !isFin && len(syms) == 0 && fc.enc.RedundancyRatio() > 0.035 {
+		fc.mu.Lock()
+		maxUnc := fc.maxUncoveredWait
+		if maxUnc <= 0 {
+			maxUnc = 36 * time.Millisecond
+		}
+		oldest := fc.oldestUncoveredAt
+		bpNow := fc.burstPkts + 1
+		fc.mu.Unlock()
+		if !oldest.IsZero() && now.Sub(oldest) >= maxUnc {
+			sparseRepair = fc.enc.FlushBurstTailCount(bpNow, 1)
+			if len(sparseRepair) > 0 {
+				fc.enc.DebitAccumulator(0.5)
+				syms = append(syms, sparseRepair...)
+			}
+		}
+	}
+
 	fc.mu.Lock()
 	if !fc.closed {
+		if !fc.lastSourceAt.IsZero() {
+			if gap := now.Sub(fc.lastSourceAt); gap > 0 && gap <= maxPktIntervalSample {
+				if fc.pktInterval == 0 {
+					fc.pktInterval = gap
+				} else {
+					fc.pktInterval += (gap - fc.pktInterval) / 8
+				}
+			}
+		}
+		fc.lastSourceAt = now
+		if len(syms) > 0 {
+			fc.oldestUncoveredAt = time.Time{}
+		} else if fc.oldestUncoveredAt.IsZero() {
+			fc.oldestUncoveredAt = now
+		}
 		if isFin {
-			// The FIN already carried its tail repairs. A pending timer finds no burst
-			// left and disarms itself.
+			// The FIN already carried its tail repairs. Cancel any pending idle flush.
 			fc.burstPkts = 0
+			fc.burstRepairs = 0
+			fc.pendingTailRemain = 0
+			fc.pendingTailBurst = 0
 		} else {
 			fc.burstPkts++
-			fc.lastSourceAt = time.Now()
-			if !fc.idleArmed {
+			fc.burstRepairs += len(syms)
+			if !fc.idleArmed || fc.pendingTailRemain > 0 {
+				fc.pendingTailRemain = 0
+				fc.pendingTailBurst = 0
 				fc.idleArmed = true
+				deb := fc.idleBurstDebounceLocked()
 				if fc.idleTimer == nil {
-					fc.idleTimer = time.AfterFunc(fc.idleBurstDebounceLocked(), fc.onIdleBurstEdge)
+					fc.idleTimer = time.AfterFunc(deb, fc.onIdleBurstEdge)
 				} else {
-					fc.idleTimer.Reset(fc.idleBurstDebounceLocked())
+					fc.idleTimer.Reset(deb)
 				}
 			}
 		}

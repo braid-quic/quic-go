@@ -214,6 +214,131 @@ func TestFECControllerRandLossDecoupledFromTransientQueueAndBurstExcess(t *testi
 	require.LessOrEqual(t, fc.randLossEst, 0.08+1e-9, "policer activation must cap randLossEst")
 }
 
+func TestFECControllerTimeBudgetWindowCap(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	fc := newFECController(nil)
+	fc.clock = func() time.Time { return now }
+	fc.Activate(make([]byte, 32))
+	defer fc.Close()
+
+	// Feed a 4 ms periodic interactive stream (250 pps).
+	payload := make([]byte, 100)
+	for range 40 {
+		fc.OnSourcePacked(fc.ReserveSourceSeq(), payload, false)
+		now = now.Add(4 * time.Millisecond)
+	}
+	// At 200 ms RTT: budget = 0.65 * 200ms = 130ms -> 130ms / 4ms = 32 packets (vs uncapped 91).
+	redCapped := fc.UpdateObservedLoss(0.20, 256, 0, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, false, false, -1)
+	require.Greater(t, redCapped, fec.OptimalRedundancy(0.20), "time-capped window must raise Formula 2 CLT redundancy consistently")
+	// Check that subsequent source packets produce repairs with WinLen <= 32.
+	for fc.PeekRepair() != nil {
+		fc.PopRepair()
+	}
+	for range 10 {
+		fc.OnSourcePacked(fc.ReserveSourceSeq(), payload, false)
+		now = now.Add(4 * time.Millisecond)
+	}
+	var maxWin uint8
+	for f := fc.PeekRepair(); f != nil; f = fc.PeekRepair() {
+		if f.WinLen > maxWin {
+			maxWin = f.WinLen
+		}
+		fc.PopRepair()
+	}
+	require.LessOrEqual(t, maxWin, uint8(32), "interactive 4ms stream window must stay within RTT time budget")
+
+	// Transition to bulk 0.05 ms spacing: EWMA decays quickly and uncaps window back to ~91.
+	for range 80 {
+		fc.OnSourcePacked(fc.ReserveSourceSeq(), payload, false)
+		now = now.Add(50 * time.Microsecond)
+	}
+	redUncapped := fc.UpdateObservedLoss(0.20, 256, 0, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, false, false, -1)
+	require.InDelta(t, fec.OptimalRedundancy(0.20), redUncapped, 0.03, "bulk download must remain uncapped at full window")
+}
+
+func TestFECControllerSmoothTailFlushNoRateCliff(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	fc := newFECController(nil)
+	fc.clock = func() time.Time { return now }
+	fc.Activate(make([]byte, 32))
+	defer fc.Close()
+	fc.enc.SetLossRate(0.20) // kFull = 4 tail repairs at 20% loss
+	fc.mu.Lock()
+	fc.idleDebounce = 8 * time.Millisecond
+	fc.idleRamp = 50 * time.Millisecond
+	fc.mu.Unlock()
+
+	payload := make([]byte, 100)
+	// Simulate 20 packets spaced 10 ms apart (just above T_debounce=8ms):
+	// Previously emitted 4 tail repairs PER PACKET (80 repairs = 5x traffic cliff).
+	// With smooth attenuation s = (10-8)/50 = 0.04, steady-state tail repairs stay tiny.
+	tailRepairs := 0
+	for i := range 20 {
+		fc.OnSourcePacked(fc.ReserveSourceSeq(), payload, false)
+		// Drain proactive repairs so we count only tail-flush repairs.
+		for fc.PeekRepair() != nil {
+			fc.PopRepair()
+		}
+		now = now.Add(8 * time.Millisecond)
+		fc.onIdleBurstEdge()
+		for fc.PeekRepair() != nil {
+			fc.PopRepair()
+			tailRepairs++
+		}
+		if i < 19 {
+			now = now.Add(2 * time.Millisecond) // total period = 10 ms
+		}
+	}
+	// First burst flushes kFull=4; remaining 19 periodic 10ms intervals add ~19*0.16 = 3 repairs (< 12 total vs 80 before!).
+	require.Less(t, tailRepairs, 12, "10ms periodic stream must not suffer T_debounce tail-flush explosion (got %d)", tailRepairs)
+
+	// Now let the stream stay truly silent past idleDebounce + idleRamp: stage 2 must flush the remaining tail once!
+	now = now.Add(55 * time.Millisecond)
+	fc.onIdleBurstEdge()
+	stage2 := 0
+	for fc.PeekRepair() != nil {
+		fc.PopRepair()
+		stage2++
+	}
+	require.Greater(t, stage2, 0, "stage-2 silence guard must protect the final packet when stream actually stops")
+}
+
+func TestFECControllerSparseTimeTriggeredRepair(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	fc := newFECController(nil)
+	fc.clock = func() time.Time { return now }
+	fc.Activate(make([]byte, 32))
+	defer fc.Close()
+
+	// 1% random loss on 200ms RTT: proactive c ~ 5% emits only 1 repair every ~20 pkts (~80ms @ 4ms).
+	// maxUncoveredWait = 0.18 * 200ms = 36ms must trigger a compact repair by ~9-10 packets (~36ms)!
+	fc.UpdateObservedLoss(0.01, 256, 0, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, false, false, 0.01)
+	payload := make([]byte, 200)
+	emitted := 0
+	for range 12 {
+		fc.OnSourcePacked(fc.ReserveSourceSeq(), payload, false)
+		for fc.PeekRepair() != nil {
+			fc.PopRepair()
+			emitted++
+		}
+		now = now.Add(4 * time.Millisecond)
+	}
+	require.GreaterOrEqual(t, emitted, 1, "sparse 1%% stream must emit a time-triggered repair within maxUncoveredWait")
+
+	// When dormant (0% loss -> c = 3% <= 3.5%), sparse timer must NOT emit extra repairs.
+	fc.UpdateObservedLoss(0.0, 256, 0, 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond, false, false, 0.0)
+	emittedDormant := 0
+	for range 12 {
+		fc.OnSourcePacked(fc.ReserveSourceSeq(), payload, false)
+		for fc.PeekRepair() != nil {
+			fc.PopRepair()
+			emittedDormant++
+		}
+		now = now.Add(4 * time.Millisecond)
+	}
+	require.Zero(t, emittedDormant, "dormant 0%% lossless link must not fire sparse time-triggered repairs")
+}
+
 func BenchmarkFECControllerOnSourcePacked(b *testing.B) {
 	fc := newFECController(nil)
 	fc.Activate(make([]byte, 32))
