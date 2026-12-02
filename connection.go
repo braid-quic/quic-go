@@ -2102,7 +2102,7 @@ func (c *Conn) handleFramesWithFECFlag(
 				if c.fec != nil && encLevel == protocol.Encryption1RTT {
 					if fecAck, ok := c.sentPacketHandler.(interface {
 						MarkFECRecovered(protocol.PacketNumber, monotime.Time) bool
-						WireLossRate() float64
+						WireLossRateAndSamples() (float64, float64)
 					}); ok {
 						for _, seq := range ff.Seqs {
 							if pn, found := c.fec.LookupPN(seq); found {
@@ -2111,7 +2111,8 @@ func (c *Conn) handleFramesWithFECFlag(
 								}
 							}
 						}
-						c.fec.UpdateObservedLoss(fecAck.WireLossRate(), c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT())
+						wl, nEff := fecAck.WireLossRateAndSamples()
+						c.fec.UpdateObservedLoss(wl, nEff, c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT())
 					}
 				}
 			default:
@@ -2428,8 +2429,9 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	// An ACK for an original packet that FEC already delivered can still
 	// correct the loss estimate after the packet left the retransmission history.
 	if encLevel == protocol.Encryption1RTT && c.fec.IsActive() {
-		if lr, ok := c.sentPacketHandler.(interface{ WireLossRate() float64 }); ok {
-			c.fec.UpdateObservedLoss(lr.WireLossRate(), c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT())
+		if lr, ok := c.sentPacketHandler.(interface{ WireLossRateAndSamples() (float64, float64) }); ok {
+			wl, nEff := lr.WireLossRateAndSamples()
+			c.fec.UpdateObservedLoss(wl, nEff, c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT())
 		}
 	}
 	if !acked1RTTPacket {

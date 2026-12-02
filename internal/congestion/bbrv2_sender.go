@@ -33,7 +33,7 @@ const (
 const (
 	bbrStartupPacingGain = 2.77
 	bbrStartupCwndGain   = 2.0
-	bbrDrainPacingGain   = 0.5
+	bbrDrainPacingGain   = 0.35 // BBRv3 Drain gain (1 / 2.89) drains Startup queue in ~1 RTT
 	bbrProbeBWCwndGain   = 2.0
 	bbrBeta              = 0.7
 	bbrLossThresh        = 0.02 // 2% loss threshold (standard BBRv2)
@@ -372,7 +372,15 @@ func (b *BBRv2Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 	} else {
 		b.deliveredBytes += uint64(ackedBytes)
 		dt := now.Sub(b.deliveredTime)
-		if dt >= 20*time.Millisecond && b.deliveredBytes > 0 {
+		// Under high random loss in FEC mode, a 20ms ACK window has high binomial
+		// survival variance, which a 10-round max filter turns into a +5-10% maxBW
+		// overestimate (causing creeping queue in Cruise). Average over minRTT/2
+		// (capped at 100ms) once random loss exceeds 5% so maxBW stays tight to wire rate.
+		minSampleDur := 20 * time.Millisecond
+		if b.mode != bbrStartup && b.fecMode.Load() && b.wireLossEst > 0.05 && b.minRTT > 0 {
+			minSampleDur = max(minSampleDur, min(b.minRTT/2, 100*time.Millisecond))
+		}
+		if dt >= minSampleDur && b.deliveredBytes > 0 {
 			sample := BandwidthFromDelta(protocol.ByteCount(b.deliveredBytes), dt)
 			// In FEC mode, compensate delivery rate ONLY for non-congestion random link loss
 			// (gated by phase-aligned 2-RTT peak queue-delay confidence wRand so FIFO congestion
@@ -398,8 +406,13 @@ func (b *BBRv2Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 	b.lastAckTime = now
 
 	// During Startup on high-BDP LFNs (e.g. 250 Mbps / 200 ms = 6.25 MB), grow cwnd at
-	// BBRv2's 2.77x Startup gain per RTT (~2x MSS per ACK) so we reach 250 Mbps in ~2 RTTs.
-	b.growStartupWindow(2*ackedBytes, priorInFlight)
+	// BBRv2/v3's 2.77x Startup gain per RTT (~2x MSS per ACK) so we reach 250 Mbps in ~2 RTTs,
+	// but stop inflating cwnd once a standing queue exceeds qThresh so Startup never builds
+	// hundreds of milliseconds of bufferbloat.
+	startupQThresh := max(24*time.Millisecond, time.Duration(float64(b.minRTT)*0.12))
+	if b.minRTT == 0 || latestRTT == 0 || latestRTT <= b.minRTT+startupQThresh {
+		b.growStartupWindow(2*ackedBytes, priorInFlight)
+	}
 
 	// Check round boundary
 	roundAdvanced := false
@@ -450,7 +463,9 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 		// Exit Startup on BW plateau, ECN, RTT inflation (FEC mode), or loss > threshold (non-FEC)
 		shouldExit := b.fullBWCount >= 3 || b.ecnEvents > 0
 		if b.fecMode.Load() {
-			if rttInflated && b.fullBWCount >= 2 {
+			// Exit promptly once a standing queue forms and bandwidth stops accelerating,
+			// or immediately if queuing delay exceeds 2*qThresh so Startup never runs away.
+			if (rttInflated && b.fullBWCount >= 1) || (b.minRTT > 0 && latestRTT > 0 && qDelay > 2*qThresh) {
 				shouldExit = true
 			}
 		} else if lossRate > bbrLossThresh && b.roundLost >= 3 {
@@ -490,7 +505,21 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				b.cycleStart = now
 			}
 		case probeBWCruise:
-			if now.Sub(b.cycleStart) > 2*b.currentMinRTT() {
+			// In FEC mode, if a creeping queue (> 12ms or 6% minRTT) builds during Cruise,
+			// drain immediately at 0.90x before the queue reaches fecController's 17ms w_rand
+			// knee, without ratcheting bwLo down (true capacity drops still tighten bwLo on
+			// rttInflated > qThresh above).
+			cruiseQThresh := max(12*time.Millisecond, time.Duration(float64(b.minRTT)*0.06))
+			if b.fecMode.Load() && b.minRTT > 0 && latestRTT > 0 && qDelay > cruiseQThresh {
+				b.probePhase = probeBWDown
+				b.pacingGain = 0.90
+				b.cycleStart = now
+				break
+			}
+			// BBRv3 cadence: cruise for at least 1.5s (or 6 RTTs) instead of 2*minRTT so
+			// ProbeUp does not repeatedly build self-inflicted queues that suppress w_rand.
+			cruiseDur := max(1500*time.Millisecond, 6*b.currentMinRTT())
+			if now.Sub(b.cycleStart) > cruiseDur {
 				b.probePhase = probeBWRefill
 				b.pacingGain = 1.0
 				b.inflightLo = protocol.MaxByteCount
@@ -517,8 +546,12 @@ func (b *BBRv2Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			if !rttInflated && b.ecnEvents == 0 && b.inflightHi < protocol.MaxByteCount {
 				b.inflightHi = max(protocol.ByteCount(float64(b.inflightHi)*1.25), b.bdp(2.0))
 			}
-			// Back off to Down if RTT inflates or (in non-FEC mode) loss exceeds threshold
-			if rttInflated || b.ecnEvents > 0 || (!b.fecMode.Load() && lossRate > bbrLossThresh && b.roundLost >= 2) || now.Sub(b.cycleStart) > 2*b.currentMinRTT() {
+			// In FEC mode, exit ProbeUp gently once queue touches ~14ms (below fecController's
+			// 17ms w_rand midpoint) or after 1 RTT so self-probing never falsely looks like
+			// bottleneck congestion while real finite FIFO queues still trigger w_rand -> 0.
+			probeQThresh := max(14*time.Millisecond, time.Duration(float64(b.minRTT)*0.07))
+			probeQHit := b.fecMode.Load() && b.minRTT > 0 && latestRTT > 0 && qDelay >= probeQThresh
+			if rttInflated || probeQHit || b.ecnEvents > 0 || (!b.fecMode.Load() && lossRate > bbrLossThresh && b.roundLost >= 2) || now.Sub(b.cycleStart) > b.currentMinRTT() {
 				if rttInflated || b.ecnEvents > 0 {
 					b.inflightHi = max(b.bdp(1.0), protocol.ByteCount(float64(b.priorInFlight)*bbrBeta))
 				}

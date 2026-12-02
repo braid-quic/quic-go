@@ -738,7 +738,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 		}
 	}
 	for _, p := range h.ackedPackets {
-		if wl := h.ensureWireLoss(); wl != nil && p.EncryptionLevel == protocol.Encryption1RTT && p.Outstanding() {
+		if wl := h.ensureWireLoss(); wl != nil && p.EncryptionLevel == protocol.Encryption1RTT && p.Outstanding() && !p.wireLostRecorded {
 			wl.record(p.PacketNumber, false)
 		}
 		if p.LargestAcked != protocol.InvalidPacketNumber && encLevel == protocol.Encryption1RTT && h.ignorePacketsBelow != nil {
@@ -1041,6 +1041,17 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			}
 			pnSpace.lossTime = lossTime
 		}
+		// Record physical wire loss for adaptive FEC as soon as a packet is skipped
+		// by packetThreshold (3) later packets, without triggering premature QUIC
+		// retransmission (which still waits for the 1.375x RTT time threshold).
+		// If the packet was merely reordered, wl.acknowledge(ack) clears it when its
+		// ACK arrives without double-counting resolved packets.
+		if h.fecEnabled.Load() && encLevel == protocol.Encryption1RTT && p.Outstanding() && !p.wireLostRecorded && (packetLost || distance >= packetThreshold) {
+			if wl := h.ensureWireLoss(); wl != nil {
+				wl.record(pn, true)
+				p.wireLostRecorded = true
+			}
+		}
 		if packetLost {
 			if p.Outstanding() && space == protocol.PacketNumberSpaceAppData {
 				h.lostPackets.Add(pn, p.SendTime)
@@ -1051,8 +1062,11 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 				h.removeFromBytesInFlight(p)
 				h.queueFramesForRetransmission(p)
 				if !p.IsPathMTUProbePacket {
-					if wl := h.ensureWireLoss(); wl != nil && p.EncryptionLevel == protocol.Encryption1RTT {
-						wl.record(pn, true)
+					if !p.wireLostRecorded {
+						if wl := h.ensureWireLoss(); wl != nil && p.EncryptionLevel == protocol.Encryption1RTT {
+							wl.record(pn, true)
+							p.wireLostRecorded = true
+						}
 					}
 					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
 				}
@@ -1516,9 +1530,12 @@ func (h *sentPacketHandler) MarkFECRecovered(pn protocol.PacketNumber, now monot
 	if p.EncryptionLevel != protocol.Encryption1RTT || p.isPathProbePacket {
 		return false
 	}
-	if wl := h.ensureWireLoss(); wl != nil {
-		wl.record(pn, true)
-		h.flushWireLossRate()
+	if !p.wireLostRecorded {
+		if wl := h.ensureWireLoss(); wl != nil {
+			wl.record(pn, true)
+			p.wireLostRecorded = true
+			h.flushWireLossRate()
+		}
 	}
 	if p.LargestAcked != protocol.InvalidPacketNumber && h.ignorePacketsBelow != nil {
 		h.ignorePacketsBelow(p.LargestAcked + 1)
@@ -1558,4 +1575,13 @@ func (h *sentPacketHandler) WireLossRate() float64 {
 		return -1
 	}
 	return h.wireLoss.rate()
+}
+
+// WireLossRateAndSamples returns the unbiased physical wire-loss estimate alongside
+// its variance-equivalent effective sample size N_eff for FEC confidence-bound sizing.
+func (h *sentPacketHandler) WireLossRateAndSamples() (float64, float64) {
+	if !h.fecEnabled.Load() || h.wireLoss == nil {
+		return -1, 0
+	}
+	return h.wireLoss.rateAndEffSamples()
 }

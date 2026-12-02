@@ -7,7 +7,10 @@ import (
 	"github.com/apernet/quic-go/internal/wire"
 )
 
-const wireLossWindowSize = 64
+const (
+	wireLossWindowSize       = 64
+	wireLossMinActiveSamples = 12
+)
 
 type wireLossWindow struct {
 	resolved         int
@@ -72,8 +75,14 @@ func (e *wireLossEstimator) acknowledge(ack *wire.AckFrame) {
 	}
 }
 
-func (e *wireLossEstimator) rate() float64 {
+// rateAndEffSamples returns the unbiased physical wire-loss EWMA p_hat and the exact
+// variance-equivalent effective sample size N_eff = 1 / sum(w_i^2 / n_i) behind it,
+// so adaptive FEC can add a closed-form statistical estimation margin z_est * sqrt(p(1-p)/N_eff)
+// without biasing BBRv2's unbiased delivery-rate compensation.
+func (e *wireLossEstimator) rateAndEffSamples() (float64, float64) {
+	const alpha = 0.35
 	var rate float64
+	var varFactor float64
 	fullWindows := 0
 	for i := 1; i <= len(e.windows); i++ {
 		w := &e.windows[(e.current+i)%len(e.windows)]
@@ -81,19 +90,40 @@ func (e *wireLossEstimator) rate() float64 {
 			continue
 		}
 		sample := float64(len(w.lost)) / float64(w.resolved)
+		invN := 1.0 / float64(w.resolved)
 		if fullWindows == 0 {
 			rate = sample
+			varFactor = invN
 		} else {
-			rate += 0.35 * (sample - rate)
+			rate += alpha * (sample - rate)
+			varFactor = (1.0-alpha)*(1.0-alpha)*varFactor + alpha*alpha*invN
 		}
 		fullWindows++
 	}
 	if fullWindows > 0 {
-		return rate
+		// Blend the active unsealed window proportionally once it has enough samples
+		// so low-rate interactive streams react promptly without waiting a full 64 packets,
+		// and with zero discontinuity when the window seals at wireLossWindowSize.
+		cur := &e.windows[e.current]
+		if !cur.sealed && cur.resolved >= wireLossMinActiveSamples {
+			curSample := float64(len(cur.lost)) / float64(cur.resolved)
+			a := alpha * min(1.0, float64(cur.resolved)/float64(wireLossWindowSize))
+			rate += a * (curSample - rate)
+			varFactor = (1.0-a)*(1.0-a)*varFactor + a*a/float64(cur.resolved)
+		}
+		if varFactor <= 0 {
+			return rate, float64(wireLossWindowSize)
+		}
+		return rate, 1.0 / varFactor
 	}
 	w := &e.windows[e.current]
-	if w.resolved < 24 {
-		return -1
+	if w.resolved < wireLossMinActiveSamples {
+		return -1, 0
 	}
-	return float64(len(w.lost)) / float64(w.resolved)
+	return float64(len(w.lost)) / float64(w.resolved), float64(w.resolved)
+}
+
+func (e *wireLossEstimator) rate() float64 {
+	r, _ := e.rateAndEffSamples()
+	return r
 }

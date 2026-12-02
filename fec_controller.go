@@ -21,9 +21,16 @@ const fecPayloadHeadroom protocol.ByteCount = 24
 
 const (
 	maxFECRepairQueueLen = 2048
-	// initialAdaptiveLoss seeds a fresh adaptive FEC encoder before the first RTT's
-	// ACKs populate WireLossRate (OptimalRedundancy(0.05) ~ 11% lean startup overhead).
-	initialAdaptiveLoss = 0.05
+	// initialAdaptiveLoss seeds a fresh adaptive FEC encoder before the first 12 resolved
+	// packets return from the wire (OptimalRedundancy(0.08) ~ 16% startup overhead; drops
+	// to the 3% floor immediately on the first lossless ACK batch).
+	initialAdaptiveLoss = 0.08
+	// lossEstConfidenceZ adds a 1.0-sigma one-sided upper confidence margin
+	// z_est * sqrt(p*(1-p)/N_eff) when sizing FEC from a noisy wire-loss sample, so
+	// finite-sample estimation dips below true loss do not starve the sliding window
+	// while remaining strictly 0 when p == 0 (lossless / congestion-only links) and
+	// keeping high-loss steady-state wire overhead tight near Formula 2's Shannon target.
+	lossEstConfidenceZ = 1.0
 	// seqToPNRingSize must exceed 1.5 * BDP in source packets so FECRecoveredFrame can
 	// still resolve the QUIC packet number on high-BDP links (e.g. 1 Gbps / 200 ms RTT).
 	seqToPNRingSize = 32768
@@ -143,16 +150,18 @@ func (fc *fecController) LookupPN(seq uint32) (protocol.PacketNumber, bool) {
 	return protocol.InvalidPacketNumber, false
 }
 
-// UpdateObservedLoss dynamically adjusts Braid-QUIC redundancy using two closed-form
+// UpdateObservedLoss dynamically adjusts Braid-QUIC redundancy using closed-form
 // analytical equations (zero step-bucket presets!):
-//  1. Smooth logistic queuing-delay confidence:
+//  1. One-sided estimation confidence bound (when effSamples > 0 and wireLoss > 0):
+//     eps_ucb = min(0.72, wireLoss + 1.25 * sqrt(wireLoss*(1-wireLoss)/N_eff))
+//  2. Smooth logistic queuing-delay confidence:
 //     r_q = (max(latestRTT, smoothedRTT) - minRTT) / max(20ms, 0.10 * minRTT)
 //     w_rand = 1 / (1 + exp(6 * (r_q - 0.85)))
-//  2. Finite-window CLT redundancy:
-//     c(eps_eff) = fec.OptimalRedundancy(wireLoss * w_rand)
+//  3. Direct loss-driven geometry & finite-window CLT redundancy:
+//     ConfigForLoss(eps_ucb * w_rand)
 //
 // Also updates the RTT-adaptive burst-tail debounce T_debounce = clamp(0.04*minRTT, 2ms, 10ms).
-func (fc *fecController) UpdateObservedLoss(wireLoss float64, latestRTT, smoothedRTT, minRTT time.Duration) {
+func (fc *fecController) UpdateObservedLoss(wireLoss float64, effSamples float64, latestRTT, smoothedRTT, minRTT time.Duration) {
 	if !fc.IsActive() {
 		return
 	}
@@ -170,6 +179,13 @@ func (fc *fecController) UpdateObservedLoss(wireLoss float64, latestRTT, smoothe
 	}
 	if wireLoss < 0 {
 		return
+	}
+	lossEst := wireLoss
+	if lossEst > 0 && lossEst < 1 && effSamples > 0 {
+		lossEst += lossEstConfidenceZ * math.Sqrt(lossEst*(1.0-lossEst)/effSamples)
+		if lossEst > 0.72 {
+			lossEst = 0.72
+		}
 	}
 	wRand := 1.0
 	if minRTT > 0 {
@@ -199,7 +215,7 @@ func (fc *fecController) UpdateObservedLoss(wireLoss float64, latestRTT, smoothe
 			wRand = 1.0 / (1.0 + math.Exp(6.0*(rq-0.85)))
 		}
 	}
-	effRandLoss := wireLoss * wRand
+	effRandLoss := lossEst * wRand
 	fc.enc.SetLossRate(effRandLoss)
 }
 
