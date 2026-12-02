@@ -22,7 +22,7 @@ The standalone technical whitepaper—covering step-by-step derivations of all 9
 
 - **Encrypted 1-RTT QUIC Wire Extension & Zero-Fingerprint Mode**:
   - **Standard negotiation**: transport parameter `0xff0f` (`enable_fec`) negotiates support during the TLS 1.3 handshake (backward-compatible with standard QUIC peers).
-  - **Stealth / Hysteria 2 zero-fingerprint mode**: when `ChromeParrot` or `Config.OmitFECTransportParam` is set, `0xff0f` is completely omitted from both Initial ClientHello and Server EncryptedExtensions. After negotiating FEC inside an encrypted 1-RTT application control channel (e.g., Hysteria 2 HTTP/3 `/auth` header `Hysteria-FEC: 1`), both peers call `conn.ActivateFEC(redundancy)` to enable FEC seamlessly.
+  - **Stealth / Hysteria 2 zero-fingerprint mode**: when `ChromeParrot` or `Config.OmitFECTransportParam` is set, `0xff0f` is completely omitted from both Initial ClientHello and Server EncryptedExtensions. After negotiating FEC inside an encrypted 1-RTT application control channel (e.g., Hysteria 2 HTTP/3 `/auth` header `Hysteria-FEC: 1`), both peers call `conn.ActivateFEC()` to enable adaptive FEC seamlessly.
   - Encrypted 1-RTT frames: `0xfe01` (`FEC_SOURCE`), `0xfe02` (`FEC_REPAIR`, 8-byte compact metadata + dynamic payload length), and `0xfe03` (`FEC_RECOVERED`, up to 96 recovered source sequence numbers per frame).
   - Per-connection 32-byte coding secret exported via TLS 1.3 `ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)` across both stdlib `crypto/tls` and uTLS (`ChromeParrot`).
 - **Formula-Driven Sliding-Window Codec (`internal/fec`)**:
@@ -42,10 +42,8 @@ The standalone technical whitepaper—covering step-by-step derivations of all 9
 
 ```go
 cfg := &quic.Config{
-	EnableBBRv2:   true, // Enable Braid-QUIC BBRv2 congestion control
-	EnableFEC:     true, // Negotiate encrypted 1-RTT FEC (0xff0f)
-	FECRedundancy: 0.0,  // 0 = auto-adaptive (CLT + queuing-delay decoupling)
-	                    // >0 = fixed proactive redundancy ratio (e.g. 0.25)
+	EnableBBRv2: true, // Enable Braid-QUIC BBRv2 congestion control
+	EnableFEC:   true, // Negotiate encrypted 1-RTT adaptive FEC (0xff0f; redundancy is always auto-adaptive)
 
 	// Recommended for high-BDP links (e.g. 250 Mbps / 200 ms RTT -> BDP = 6.25 MB):
 	InitialStreamReceiveWindow:     32 << 20,
@@ -63,7 +61,6 @@ cliCfg := &quic.Config{
 	ChromeParrot:          true,
 	EnableFEC:             true,
 	OmitFECTransportParam: true,
-	FECRedundancy:         0.0,
 	EnableBBRv2:           true,
 }
 
@@ -71,12 +68,11 @@ cliCfg := &quic.Config{
 srvCfg := &quic.Config{
 	EnableFEC:             true,
 	OmitFECTransportParam: true,
-	FECRedundancy:         0.0,
 	EnableBBRv2:           true,
 }
 
 // Once the encrypted 1-RTT control channel confirms mutual FEC support:
-if err := conn.ActivateFEC(0); err != nil {
+if err := conn.ActivateFEC(); err != nil {
 	// handle error
 }
 ```

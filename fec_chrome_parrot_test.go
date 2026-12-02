@@ -35,14 +35,12 @@ func TestFECChromeParrotPostHandshakeActivation(t *testing.T) {
 		OmitMaxDatagramFrameSize: true,
 		EnableFEC:                true,
 		OmitFECTransportParam:    true,
-		FECRedundancy:            0.35,
 		EnableBBRv2:              true,
 	}
 	cliCfg := &Config{
 		ChromeParrot:    true,
 		EnableDatagrams: true,
 		EnableFEC:       true,
-		FECRedundancy:   0.35,
 		EnableBBRv2:     true,
 	}
 
@@ -85,7 +83,7 @@ func TestFECChromeParrotPostHandshakeActivation(t *testing.T) {
 			srvErrCh <- err
 			return
 		}
-		if err := conn.ActivateFEC(0); err != nil {
+		if err := conn.ActivateFEC(); err != nil {
 			srvErrCh <- err
 			return
 		}
@@ -131,7 +129,7 @@ func TestFECChromeParrotPostHandshakeActivation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "OK\n", string(resp))
 
-	require.NoError(t, cliQConn.ActivateFEC(0))
+	require.NoError(t, cliQConn.ActivateFEC())
 	require.True(t, cliQConn.ConnectionState().SupportsFEC.Remote)
 
 	srvQConn := <-srvConnCh

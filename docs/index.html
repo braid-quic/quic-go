@@ -698,10 +698,10 @@
 
     <!-- Formula 3 -->
     <div class="formula-card">
-      <div class="f-title">公式 3：从冗余率反推等效丢包率 <i>ε̂</i>(<i>c</i>)</div>
+      <div class="f-title">公式 3：真实丢包直驱与离线反推 <i>ε̂</i>(<i>c</i>)</div>
       <p>
-        如果用户没有开自动模式，而是手动指定了一个固定冗余率 <i>c</i>（比如 <code>FECRedundancy: 0.36</code>），编码器需要反过来估算当前大概对应多高的丢包率，才能继续算出窗宽和度数。
-        由公式 2 可知 <i>c</i> = [<i>ε</i>/(1−<i>ε</i>)] · [1 + <i>z</i>/√(<i>Wε</i>)] + 0.015；在主力工作区 <i>ε</i> ∈ [10%, 65%] 内，有限窗 CLT 附加系数约为香农下界的 <strong>1.25×</strong>，即 <i>c</i> ≈ 1.25 · <i>ε</i> / (1 − <i>ε</i>)，由此可直接闭式求逆而无需牛顿迭代：
+        在真实 QUIC 连接中，协议<strong>始终运行在全自适应模式</strong>（不提供手动固定冗余率配置）：控制器通过公式 8 得到有效随机丢包率 <i>ε</i><sub>eff</sub> = <i>ε</i><sub>wire</sub> · <i>w</i><sub>rand</sub> 后，直接调用 <code>ConfigForLoss(ε_eff)</code> 计算公式 2、4、5、6、7 的全部参数，<strong>无需往返反推，误差为零</strong>。
+        仅在底层 <code>internal/fec</code> 编解码器做独立基准测试、以显式冗余率 <i>c</i> 调用 <code>DefaultConfig(c)</code> 时，才需要从 <i>c</i> 反推对应的等效丢包率 <i>ε̂</i>：由公式 2 可知在主力工作区 <i>ε</i> ∈ [10%, 65%] 内，有限窗 CLT 附加系数约为香农下界的 <strong>1.25×</strong>，即 <i>c</i> ≈ 1.25 · <i>ε</i> / (1 − <i>ε</i>)，由此可直接闭式求逆而无需牛顿迭代：
       </p>
       <div class="math-display">
         <span class="step">
@@ -1381,10 +1381,8 @@
       <div class="card">
         <h3>Go 接入示例</h3>
         <pre><code>cfg := &amp;quic.Config{
-    EnableBBRv2:   true, // 启用 BBRv2 拥塞控制
-    EnableFEC:     true, // 握手协商加密 1-RTT FEC
-    FECRedundancy: 0.0,  // 0 = 全自动模式（公式 2 + 公式 8）
-                        // &gt;0 = 固定冗余率（如 0.25）
+    EnableBBRv2: true, // 启用 BBRv2 拥塞控制
+    EnableFEC:   true, // 握手协商加密 1-RTT 自适应 FEC（公式 8 + ConfigForLoss）
 
     // 高带宽高延迟链路建议把收发窗口开到 >= 2.5 倍 BDP
     InitialStreamReceiveWindow:     32 &lt;&lt; 20,
@@ -1439,23 +1437,20 @@
       c = Math.min(2.80, (epsEff + 1.85 * Math.sqrt(epsEff / W)) / (1.0 - epsEff) + 0.015);
     }
 
-    const epsHat = Math.min(0.72, c / (c + 1.25));
-    const We = clamp(Math.round(116.0 / (1.0 + 1.35 * epsHat)), 52, 127);
+    const rhoGF = Math.min(0.85, 0.72 + 0.16 * epsEff);
+    const dGF = clamp(Math.round(rhoGF * W), 16, W);
+    const dXOR = clamp(Math.round(W / (2.0 + 3.5 * epsEff)), 12, Math.floor(W / 2));
+    const fXOR = clamp(0.65 - 0.35 * epsEff, 0.35, 0.65);
 
-    const rhoGF = Math.min(0.85, 0.72 + 0.16 * epsHat);
-    const dGF = clamp(Math.round(rhoGF * We), 16, We);
-    const dXOR = clamp(Math.round(We / (2.0 + 3.5 * epsHat)), 12, Math.floor(We / 2));
-    const fXOR = clamp(0.65 - 0.35 * epsHat, 0.35, 0.65);
-
-    const fLoc = clamp(0.32 / (1.0 + 1.65 * epsHat), 0.16, 0.32);
-    const wLoc = clamp(Math.round(We / (3.0 + 1.5 * epsHat)), 16, 32);
-    const kTail = clamp(Math.ceil(Math.log(0.005) / Math.log(Math.max(epsHat, 0.05))), 2, 12);
+    const fLoc = clamp(0.32 / (1.0 + 1.65 * epsEff), 0.16, 0.32);
+    const wLoc = clamp(Math.round(W / (3.0 + 1.5 * epsEff)), 16, 32);
+    const kTail = clamp(Math.ceil(Math.log(0.005) / Math.log(Math.max(epsEff, 0.05))), 2, 12);
     const tDeb = clamp(0.04 * minRtt, 2.0, 10.0);
     const shCeil = Math.min(100.0, (100.0 / ((1.0 + c) * (1.0 - epsEff))));
 
     document.getElementById('out-wrand').textContent = wRand.toFixed(3);
     document.getElementById('out-c').textContent     = (c * 100).toFixed(1) + '%';
-    document.getElementById('out-w').textContent     = We + ' / ' + wLoc;
+    document.getElementById('out-w').textContent     = W + ' / ' + wLoc;
     document.getElementById('out-deg').textContent   = dGF + ' / ' + dXOR + ' / ' + Math.round(fXOR * 100) + '%';
     document.getElementById('out-loc').textContent   = (fLoc * 100).toFixed(1) + '% / ' + kTail + ' 包';
     document.getElementById('out-sh').textContent    = shCeil.toFixed(1) + '% / ' + tDeb.toFixed(1) + 'ms';

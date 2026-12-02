@@ -23,7 +23,7 @@ func TestPackFECRepairCrowdedOutByRecoveryNoticeIsKept(t *testing.T) {
 	const v = protocol.Version1
 	mockCtrl := gomock.NewController(t)
 	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
-	fc := newFECController(0.2, nil)
+	fc := newFECController(nil)
 	fc.Activate(nil)
 	defer fc.Close()
 	tp.packer.fec = fc
@@ -67,7 +67,7 @@ func TestPackFECRepairLargerThanPacketIsDropped(t *testing.T) {
 	const v = protocol.Version1
 	mockCtrl := gomock.NewController(t)
 	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveServer)
-	fc := newFECController(0.2, nil)
+	fc := newFECController(nil)
 	fc.Activate(nil)
 	defer fc.Close()
 	tp.packer.fec = fc
@@ -99,7 +99,7 @@ func TestFECDatagramSizeLimitMatchesPacker(t *testing.T) {
 func TestFECDatagramBudgetWithFourBytePacketNumber(t *testing.T) {
 	const mtu = 1200
 	tp := newTestPacketPacker(t, gomock.NewController(t), protocol.PerspectiveClient)
-	fc := newFECController(0.2, nil)
+	fc := newFECController(nil)
 	fc.Activate(nil)
 	defer fc.Close()
 	tp.packer.fec = fc
@@ -144,7 +144,6 @@ func testFECDatagramSizeLimit(t *testing.T, idLen int) {
 		cfg := &Config{
 			EnableDatagrams:         true,
 			EnableFEC:               enableFEC,
-			FECRedundancy:           0.2,
 			InitialPacketSize:       1200,
 			DisablePathMTUDiscovery: true,
 		}
@@ -211,7 +210,7 @@ func TestFECRecoveredPayloadRejectsNestedFECFrames(t *testing.T) {
 			c := &Conn{
 				version:     protocol.Version1,
 				frameParser: *wire.NewFrameParser(false, false, false),
-				fec:         newFECController(0.2, nil),
+				fec:         newFECController(nil),
 			}
 			c.frameParser.SetSupportsFEC(true)
 			c.fec.Activate(make([]byte, 32))

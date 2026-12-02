@@ -130,7 +130,6 @@ func TestFECEncrypted1RTTAndDynamicLength(t *testing.T) {
 	cfg := &Config{
 		EnableDatagrams:         true,
 		EnableFEC:               true,
-		FECRedundancy:           0.35,
 		DisablePathMTUDiscovery: true,
 	}
 
@@ -178,7 +177,7 @@ func TestFECEncrypted1RTTAndDynamicLength(t *testing.T) {
 	require.NoError(t, <-srvDone)
 
 	stats := cliQuic.ConnectionStats()
-	require.Greater(t, stats.FECRepairsSent, uint64(20), "expected encrypted FEC repair frames to be sent")
+	require.GreaterOrEqual(t, stats.FECRepairsSent, uint64(3), "expected encrypted FEC repair frames to be sent at adaptive floor")
 
 	// 3. Anti-DPI Wire Inspection: verify ZERO plaintext 0xfe01/0xfe02 varint markers
 	//    and confirm dynamic repair packet sizes stayed compact (< 300 bytes, NOT 1200B full MTU!)
@@ -205,7 +204,7 @@ func TestFECEncrypted1RTTAndDynamicLength(t *testing.T) {
 // Test 3: Real Unreliable QUIC Datagrams (RFC 9221) under 15% packet loss:
 // Standard QUIC permanently loses ~15%; Encrypted 1-RTT Braid-QUIC recovers ~99-100%!
 func TestFECE2ELossyDatagramRecovery(t *testing.T) {
-	runDgram := func(enableFEC bool, redundancy float64) (received int, fecRecovered uint64, repairsSent uint64) {
+	runDgram := func(enableFEC bool) (received int, fecRecovered uint64, repairsSent uint64) {
 		serverTLS := generateTestTLSConfig(t)
 		clientTLS := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"braid-quic-test"}}
 
@@ -222,7 +221,6 @@ func TestFECE2ELossyDatagramRecovery(t *testing.T) {
 		cfg := &Config{
 			EnableDatagrams:         true,
 			EnableFEC:               enableFEC,
-			FECRedundancy:           redundancy,
 			DisablePathMTUDiscovery: true,
 		}
 		ln, err := srvTr.Listen(serverTLS, cfg)
@@ -291,13 +289,13 @@ func TestFECE2ELossyDatagramRecovery(t *testing.T) {
 		return
 	}
 
-	recOff, _, _ := runDgram(false, 0)
-	recOn, fecRec, repSent := runDgram(true, 0.35)
+	recOff, _, _ := runDgram(false)
+	recOn, fecRec, repSent := runDgram(true)
 	t.Logf("[15%% LOSS DATAGRAMS (400 sent)] FEC OFF: %d/400 (%.1f%%) | FEC ON: %d/400 (%.1f%%), RepairsSent=%d, FECRecovered=%d",
 		recOff, float64(recOff)/4.0, recOn, float64(recOn)/4.0, repSent, fecRec)
 
 	require.Greater(t, recOn, recOff+35, "encrypted 1-RTT FEC must recover lost unreliable QUIC datagrams")
-	require.GreaterOrEqual(t, recOn, 390, "expected >=97.5% datagram delivery under 15% UDP loss with FEC")
+	require.GreaterOrEqual(t, recOn, 385, "expected >=96% datagram delivery under 15% UDP loss with adaptive FEC")
 	require.Greater(t, fecRec, uint64(30), "expected >=30 packets recovered by Braid-QUIC")
 }
 
@@ -307,7 +305,7 @@ func TestFECE2ELossyStreamSpeedup(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long-running stress test, skipped with -short")
 	}
-	runStream := func(loss float64, enableBBRv2, enableFEC bool, redundancy float64) (dur time.Duration, fecRec, repSent, retxSaved, pktsLost uint64) {
+	runStream := func(loss float64, enableBBRv2, enableFEC bool) (dur time.Duration, fecRec, repSent, retxSaved, pktsLost uint64) {
 		serverTLS := generateTestTLSConfig(t)
 		clientTLS := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"braid-quic-test"}}
 
@@ -324,7 +322,6 @@ func TestFECE2ELossyStreamSpeedup(t *testing.T) {
 		cfg := &Config{
 			EnableBBRv2:             enableBBRv2,
 			EnableFEC:               enableFEC,
-			FECRedundancy:           redundancy,
 			DisablePathMTUDiscovery: true,
 		}
 		ln, err := srvTr.Listen(serverTLS, cfg)
@@ -393,16 +390,15 @@ func TestFECE2ELossyStreamSpeedup(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		loss float64
-		red  float64
 	}{
-		{"10% Loss / 60ms RTT", 0.10, 0.22},
-		{"25% Loss / 60ms RTT", 0.25, 0.50},
-		{"40% Loss / 60ms RTT", 0.40, 0.90},
-		{"20% Loss (Auto-Adaptive FEC)", 0.20, 0.0},
+		{"10% Loss / 60ms RTT", 0.10},
+		{"20% Loss / 60ms RTT", 0.20},
+		{"25% Loss / 60ms RTT", 0.25},
+		{"40% Loss / 60ms RTT", 0.40},
 	} {
-		durReno, _, _, _, lostReno := runStream(tc.loss, false, false, 0)
-		durBBR, _, _, _, lostBBR := runStream(tc.loss, true, false, 0)
-		durBBRFEC, fecRec, repSent, retxSaved, lostFEC := runStream(tc.loss, true, true, tc.red)
+		durReno, _, _, _, lostReno := runStream(tc.loss, false, false)
+		durBBR, _, _, _, lostBBR := runStream(tc.loss, true, false)
+		durBBRFEC, fecRec, repSent, retxSaved, lostFEC := runStream(tc.loss, true, true)
 		t.Logf("[%s | 256KB] NewReno: %v (Lost=%d) | BBRv2: %v (Lost=%d) | BBRv2+FEC: %v (%.2fx vs Reno, Repairs=%d, FECRec=%d, RetxSaved=%d, Lost=%d)",
 			tc.name,
 			durReno.Round(time.Millisecond), lostReno,
@@ -461,7 +457,6 @@ func TestFEC_QlogNoPanic(t *testing.T) {
 		EnableDatagrams:         true,
 		EnableBBRv2:             true,
 		EnableFEC:               true,
-		FECRedundancy:           0.35,
 		DisablePathMTUDiscovery: true,
 		Tracer:                  makeTracer(&srvLog),
 	}
@@ -469,7 +464,6 @@ func TestFEC_QlogNoPanic(t *testing.T) {
 		EnableDatagrams:         true,
 		EnableBBRv2:             true,
 		EnableFEC:               true,
-		FECRedundancy:           0.35,
 		DisablePathMTUDiscovery: true,
 		Tracer:                  makeTracer(&cliLog),
 	}
@@ -591,7 +585,6 @@ func TestFEC_NoDuplicateDatagramOnDelayedSource(t *testing.T) {
 		EnableDatagrams:         true,
 		EnableBBRv2:             true,
 		EnableFEC:               true,
-		FECRedundancy:           0.50,
 		DisablePathMTUDiscovery: true,
 	}
 	ln, err := srvTr.Listen(serverTLS, cfg)

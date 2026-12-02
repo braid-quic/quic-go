@@ -11,8 +11,9 @@ import (
 // (zero step-bucket presets!), except EdgeCount which is a fixed wire-format invariant (4)
 // so Encoder and Decoder stay synchronized across hitless mid-stream redundancy changes.
 type Config struct {
+	LossRate        float64 // Effective random erasure rate eps_eff used to derive this geometry
 	WindowSize      uint8   // Sliding window width W(eps)
-	RedundancyRatio float64 // Proactive repair-to-source ratio c
+	RedundancyRatio float64 // Proactive repair-to-source ratio c(eps, W)
 	XORFrac         float64 // Continuous fraction of repair symbols using sparse XOR
 	XORDegree       uint8   // Peeling-calibrated degree of sparse XOR repair symbols
 	GFDegree        uint8   // Rank-calibrated degree of GF(2^8) repair symbols
@@ -135,13 +136,32 @@ func OptimalRedundancy(eps float64) float64 {
 	return c
 }
 
+// ConfigForLoss evaluates all Braid-QUIC coding parameters directly from the
+// effective random erasure rate eps_eff = wireLoss * w_rand, without any approximate
+// redundancy-to-loss inversion.
+func ConfigForLoss(eps float64) Config {
+	if eps < 0 {
+		eps = 0
+	}
+	if eps > maxSupportedLoss {
+		eps = maxSupportedLoss
+	}
+	return configForLossWithRedundancy(eps, OptimalRedundancy(eps))
+}
+
 // DefaultConfig evaluates all Braid-QUIC coding parameters from continuous closed-form
 // analytical equations of the inferred erasure rate eps_hat = InferLossFromRedundancy(c).
+// Retained for standalone codec unit tests and simulations; QUIC connections always use
+// adaptive ConfigForLoss / SetLossRate.
 func DefaultConfig(redundancy float64) Config {
 	if redundancy <= 0 {
 		redundancy = 0.20
 	}
 	eps := InferLossFromRedundancy(redundancy)
+	return configForLossWithRedundancy(eps, redundancy)
+}
+
+func configForLossWithRedundancy(eps, redundancy float64) Config {
 	w := OptimalWindow(eps)
 	wf := float64(w)
 
@@ -162,6 +182,7 @@ func DefaultConfig(redundancy float64) Config {
 	lw := uint8(math.Max(minLocalWindow, math.Min(maxLocalWindow, math.Round(wf/(localWinBaseDivisor+localWinLossSlope*eps)))))
 
 	return Config{
+		LossRate:        eps,
 		WindowSize:      w,
 		RedundancyRatio: redundancy,
 		XORFrac:         xf,
@@ -174,23 +195,26 @@ func DefaultConfig(redundancy float64) Config {
 }
 
 // tailFlushCountLocked computes the exact analytical tail repair count so that
-// P(all k tail repairs lost) = eps_hat^k <= 0.005 (99.5% tail survival):
+// P(all k tail repairs lost) = eps^k <= 0.005 (99.5% tail survival):
 //
-//	k = clamp(ceil(ln(0.005) / ln(max(eps_hat, 0.05))), 2, 12)
+//	k = clamp(ceil(ln(0.005) / ln(max(eps, 0.05))), 2, 12)
 func (e *Encoder) tailFlushCountLocked() int {
 	c := e.cfg.RedundancyRatio
 	if c <= 0 {
 		return 0
 	}
-	epsHat := InferLossFromRedundancy(c)
-	if epsHat < 0.05 {
-		epsHat = 0.05
+	eps := e.cfg.LossRate
+	if eps <= 0 {
+		eps = InferLossFromRedundancy(c)
 	}
-	if epsHat > 0.72 {
-		epsHat = 0.72
+	if eps < 0.05 {
+		eps = 0.05
+	}
+	if eps > maxSupportedLoss {
+		eps = maxSupportedLoss
 	}
 	// ln(0.005) = -5.298317366548036
-	k := int(math.Ceil(math.Log(0.005) / math.Log(epsHat)))
+	k := int(math.Ceil(math.Log(0.005) / math.Log(eps)))
 	if k < 2 {
 		k = 2
 	}
@@ -372,6 +396,23 @@ func (e *Encoder) SetSecret(secret []byte) {
 	}
 }
 
+// SetLossRate dynamically re-evaluates redundancy and all continuous analytical
+// coding geometry parameters directly from the effective random erasure rate eps_eff,
+// without breaking the stream or inverting redundancy back into loss.
+func (e *Encoder) SetLossRate(eps float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	def := ConfigForLoss(eps)
+	e.cfg.LossRate = def.LossRate
+	e.cfg.RedundancyRatio = def.RedundancyRatio
+	e.cfg.WindowSize = def.WindowSize
+	e.cfg.XORFrac = def.XORFrac
+	e.cfg.XORDegree = def.XORDegree
+	e.cfg.GFDegree = def.GFDegree
+	e.cfg.LocalFrac = def.LocalFrac
+	e.cfg.LocalWindow = def.LocalWindow
+}
+
 // SetRedundancy dynamically adjusts proactive redundancy and re-evaluates all continuous
 // analytical coding geometry parameters without breaking the stream.
 func (e *Encoder) SetRedundancy(ratio float64) {
@@ -386,6 +427,7 @@ func (e *Encoder) SetRedundancy(ratio float64) {
 	e.cfg.RedundancyRatio = ratio
 	if ratio > 0 {
 		def := DefaultConfig(ratio)
+		e.cfg.LossRate = def.LossRate
 		e.cfg.WindowSize = def.WindowSize
 		e.cfg.XORFrac = def.XORFrac
 		e.cfg.XORDegree = def.XORDegree

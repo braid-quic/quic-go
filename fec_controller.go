@@ -21,6 +21,9 @@ const fecPayloadHeadroom protocol.ByteCount = 24
 
 const (
 	maxFECRepairQueueLen = 2048
+	// initialAdaptiveLoss seeds a fresh adaptive FEC encoder before the first RTT's
+	// ACKs populate WireLossRate (OptimalRedundancy(0.05) ~ 11% lean startup overhead).
+	initialAdaptiveLoss = 0.05
 	// seqToPNRingSize must exceed 1.5 * BDP in source packets so FECRecoveredFrame can
 	// still resolve the QUIC packet number on high-BDP links (e.g. 1 Gbps / 200 ms RTT).
 	seqToPNRingSize = 32768
@@ -35,11 +38,9 @@ type seqPNEntry struct {
 
 // fecController bridges the Braid-QUIC FEC codec (internal/fec) into quic-go's 1-RTT
 // encrypted packet packer, native QUIC pacer, loss recovery (FECRecoveredFrame ->
-// MarkFECRecovered), and BBRv2 congestion control.
+// MarkFECRecovered), and BBRv2 congestion control. Redundancy is always auto-adaptive.
 type fecController struct {
-	active         atomic.Bool
-	autoAdaptive   bool
-	initRedundancy float64
+	active atomic.Bool
 
 	enc *fec.Encoder
 	dec *fec.Decoder
@@ -64,32 +65,19 @@ type fecController struct {
 	retransmissionsSaved atomic.Uint64
 }
 
-func newFECController(redundancy float64, hasData func()) *fecController {
-	auto := redundancy <= 0
-	initRed := redundancy
-	if auto {
-		initRed = 0.12 // start lean in auto-adaptive mode, ramp smoothly from WireLossRate()
-	}
+func newFECController(hasData func()) *fecController {
 	// The codec state (roughly 1.5 MB) is only allocated in Activate, once the handshake
-	// has confirmed that the peer negotiated FEC. Before that, a connection costs nothing.
+	// or 1-RTT control channel has confirmed that the peer negotiated FEC. Before that,
+	// a connection costs nothing.
 	return &fecController{
-		autoAdaptive:   auto,
-		initRedundancy: initRed,
-		hasData:        hasData,
+		hasData: hasData,
 	}
 }
 
-// Activate enables encrypted 1-RTT FEC using the TLS 1.3 ExportKeyingMaterial secret.
-// It allocates the encoder, decoder and seq-to-PN ring. Calling it again is a no-op.
+// Activate enables encrypted 1-RTT adaptive FEC using the TLS 1.3 ExportKeyingMaterial
+// secret. It allocates the encoder, decoder and seq-to-PN ring. Calling it again once
+// active or after Close is a no-op.
 func (fc *fecController) Activate(tlsSecret []byte) {
-	fc.ActivateWithRedundancy(tlsSecret, 0)
-}
-
-// ActivateWithRedundancy enables encrypted 1-RTT FEC using the TLS 1.3 ExportKeyingMaterial
-// secret. If redundancy > 0, it overrides the controller's initial redundancy and switches
-// to fixed redundancy mode; otherwise the redundancy configured at construction is used.
-// Calling it again once active or after Close is a no-op.
-func (fc *fecController) ActivateWithRedundancy(tlsSecret []byte, redundancy float64) {
 	if fc.active.Load() {
 		return
 	}
@@ -98,11 +86,7 @@ func (fc *fecController) ActivateWithRedundancy(tlsSecret []byte, redundancy flo
 		fc.mu.Unlock()
 		return
 	}
-	if redundancy > 0 {
-		fc.autoAdaptive = false
-		fc.initRedundancy = redundancy
-	}
-	cfg := fec.DefaultConfig(fc.initRedundancy)
+	cfg := fec.ConfigForLoss(initialAdaptiveLoss)
 	enc := fec.NewEncoder(cfg)
 	dec := fec.NewDecoder(cfg.EdgeCount)
 	if len(tlsSecret) > 0 {
@@ -184,7 +168,7 @@ func (fc *fecController) UpdateObservedLoss(wireLoss float64, latestRTT, smoothe
 		fc.idleDebounce = deb
 		fc.mu.Unlock()
 	}
-	if !fc.autoAdaptive || wireLoss < 0 {
+	if wireLoss < 0 {
 		return
 	}
 	wRand := 1.0
@@ -216,7 +200,7 @@ func (fc *fecController) UpdateObservedLoss(wireLoss float64, latestRTT, smoothe
 		}
 	}
 	effRandLoss := wireLoss * wRand
-	fc.enc.SetRedundancy(fec.OptimalRedundancy(effRandLoss))
+	fc.enc.SetLossRate(effRandLoss)
 }
 
 // Close stops any active burst-tail flush timer cleanly on connection teardown.

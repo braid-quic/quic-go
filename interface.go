@@ -199,8 +199,9 @@ type Config struct {
 	// Enable QUIC Stream Resets with Partial Delivery.
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
-	// EnableFEC enables Braid-QUIC encrypted 1-RTT FEC with dynamic repair length,
-	// TLS 1.3 key-derived seeds, and native QUIC pacing.
+	// EnableFEC enables Braid-QUIC encrypted 1-RTT adaptive FEC with dynamic repair
+	// length, TLS 1.3 key-derived seeds, and native QUIC pacing. Redundancy is always
+	// auto-adapted from observed wire loss and queuing delay.
 	// When ChromeParrot or OmitFECTransportParam is also enabled, the 0xff0f transport
 	// parameter is omitted on the wire to preserve the handshake fingerprint, and FEC
 	// can be activated post-handshake via Conn.ActivateFEC once negotiated over the
@@ -210,10 +211,6 @@ type Config struct {
 	// EnableFEC is true, so FEC can be negotiated inside an encrypted 1-RTT control
 	// channel and activated via Conn.ActivateFEC without leaving a handshake fingerprint.
 	OmitFECTransportParam bool
-	// FECRedundancy sets the proactive repair-to-source ratio when EnableFEC is true.
-	// Non-positive values select automatic adaptation. The ratio must be finite
-	// and cannot exceed the repair queue's capacity (2048 repairs per source).
-	FECRedundancy float64
 	// EnableBBRv2 selects the BBRv2 congestion controller instead of NewReno.
 	// When combined with EnableFEC, BBRv2 uses RTT inflation & ECN so random link losses
 	// recovered by FEC do not collapse cwnd.

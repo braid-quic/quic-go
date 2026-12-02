@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"reflect"
 	"slices"
@@ -577,7 +576,7 @@ func (c *Conn) preSetup(r *pathReceiver) {
 		false, // ACK_FREQUENCY is not supported yet
 	)
 	if c.config.EnableFEC {
-		c.fec = newFECController(c.config.FECRedundancy, c.scheduleSending)
+		c.fec = newFECController(c.scheduleSending)
 	}
 	c.rttStats = utils.NewRTTStats()
 	c.connFlowController = newConnectionFlowController(
@@ -3512,20 +3511,17 @@ func (c *Conn) exportFECSecret() ([]byte, error) {
 	return cs.ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)
 }
 
-// ActivateFEC activates Braid-QUIC encrypted 1-RTT FEC after the QUIC handshake
-// completes (for example, when FEC was negotiated inside a 1-RTT application control
-// channel so the 0xff0f transport parameter could be omitted for fingerprint resistance).
+// ActivateFEC activates Braid-QUIC encrypted 1-RTT adaptive FEC after the QUIC
+// handshake completes (for example, when FEC was negotiated inside a 1-RTT application
+// control channel so the 0xff0f transport parameter could be omitted for fingerprint
+// resistance).
 //
-// Requires Config.EnableFEC to be true. If redundancy > 0, it sets a fixed proactive
-// repair ratio; if <= 0, the redundancy configured on Config (or automatic adaptation)
-// is used. It also installs or updates BBRv2 in FEC-aware mode and enables FEC-aware
-// loss detection. Calling ActivateFEC when FEC is already active is a no-op.
-func (c *Conn) ActivateFEC(redundancy float64) error {
+// Requires Config.EnableFEC to be true. Redundancy is always auto-adapted from observed
+// wire loss and queuing delay. It also installs or updates BBRv2 in FEC-aware mode and
+// enables FEC-aware loss detection. Calling ActivateFEC when FEC is already active is a no-op.
+func (c *Conn) ActivateFEC() error {
 	if c.fec == nil {
 		return errors.New("quic: ActivateFEC requires Config.EnableFEC")
-	}
-	if math.IsNaN(redundancy) || math.IsInf(redundancy, 0) || redundancy > maxFECRepairQueueLen {
-		return fmt.Errorf("quic: invalid FECRedundancy %g: must be finite and at most %d", redundancy, maxFECRepairQueueLen)
 	}
 	if c.fec.IsActive() {
 		return nil
@@ -3535,7 +3531,7 @@ func (c *Conn) ActivateFEC(redundancy float64) error {
 		return fmt.Errorf("quic: failed to export TLS keying material for FEC: %w", err)
 	}
 	c.frameParser.SetSupportsFEC(true)
-	c.fec.ActivateWithRedundancy(secret, redundancy)
+	c.fec.Activate(secret)
 	if cc, ok := c.sentPacketHandler.(interface {
 		UseBBRv2(protocol.ByteCount, bool)
 		SetFECEnabled(bool)

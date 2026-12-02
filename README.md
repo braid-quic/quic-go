@@ -22,7 +22,7 @@
 
 - **原生 1-RTT 加密扩展协议 & 零指纹握手模式**：
   - **标准协商模式**：通过传输参数 `0xff0f`（`enable_fec`）在 TLS 1.3 握手期间自动协商，对普通 QUIC 节点完全向后兼容。
-  - **隐蔽 / Hysteria 2 零指纹模式**：当启用 `ChromeParrot` 或 `Config.OmitFECTransportParam` 时，握手期间（包括客户端 Initial ClientHello 与服务端 EncryptedExtensions）**完全不发送 `0xff0f`**；待应用层 1-RTT 控制信道（如 Hysteria 2 HTTP/3 `/auth` 的 `Hysteria-FEC: 1`）完成协商后，双方调用 `conn.ActivateFEC(redundancy)` 即可在 1-RTT 内无缝激活。
+  - **隐蔽 / Hysteria 2 零指纹模式**：当启用 `ChromeParrot` 或 `Config.OmitFECTransportParam` 时，握手期间（包括客户端 Initial ClientHello 与服务端 EncryptedExtensions）**完全不发送 `0xff0f`**；待应用层 1-RTT 控制信道（如 Hysteria 2 HTTP/3 `/auth` 的 `Hysteria-FEC: 1`）完成协商后，双方调用 `conn.ActivateFEC()` 即可在 1-RTT 内无缝激活自适应 FEC。
   - 新增 3 种 1-RTT 加密扩展帧：`0xfe01`（源包序号 `FEC_SOURCE`）、`0xfe02`（8 字节紧凑头 + 动态长度载荷的修复包 `FEC_REPAIR`）、`0xfe03`（单帧最多捎带 96 个已恢复序号的通知帧 `FEC_RECOVERED`）。
   - 同时兼容标准库 `crypto/tls` 与 uTLS（`ChromeParrot`）的 TLS 1.3 `ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)`，为每条连接派生字节级一致的独立编码密钥。
 - **全解析公式驱动的滑动窗口编解码（`internal/fec`）**：
@@ -42,10 +42,8 @@
 
 ```go
 cfg := &quic.Config{
-	EnableBBRv2:   true, // 启用 BBRv2 拥塞控制
-	EnableFEC:     true, // 握手协商 1-RTT 加密 FEC (0xff0f)
-	FECRedundancy: 0.0,  // 0 = 全自动模式（有限窗公式 + 排队延迟识别拥塞）
-	                    // >0 = 固定主动冗余率（例如 0.25）
+	EnableBBRv2: true, // 启用 BBRv2 拥塞控制
+	EnableFEC:   true, // 握手协商 1-RTT 加密自适应 FEC (0xff0f，冗余率始终自动追踪真实随机丢包率)
 
 	// 高带宽高延迟链路（如 250 Mbps / 200 ms RTT，BDP = 6.25 MB）建议放大收发窗口：
 	InitialStreamReceiveWindow:     32 << 20,
@@ -63,7 +61,6 @@ cliCfg := &quic.Config{
 	ChromeParrot:          true,
 	EnableFEC:             true,
 	OmitFECTransportParam: true,
-	FECRedundancy:         0.0,
 	EnableBBRv2:           true,
 }
 
@@ -71,12 +68,11 @@ cliCfg := &quic.Config{
 srvCfg := &quic.Config{
 	EnableFEC:             true,
 	OmitFECTransportParam: true,
-	FECRedundancy:         0.0,
 	EnableBBRv2:           true,
 }
 
 // 在应用层 1-RTT 鉴权协商确认双方均启用 FEC 后调用：
-if err := conn.ActivateFEC(0); err != nil {
+if err := conn.ActivateFEC(); err != nil {
 	// 处理激活错误
 }
 ```

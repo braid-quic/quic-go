@@ -14,7 +14,7 @@ import (
 // The codec state is large. It must not exist before the handshake has confirmed that
 // the peer negotiated FEC, or every incoming connection attempt would pay for it.
 func TestFECControllerAllocatesOnlyOnActivate(t *testing.T) {
-	fc := newFECController(0, nil)
+	fc := newFECController(nil)
 	require.False(t, fc.IsActive())
 	require.Nil(t, fc.enc)
 	require.Nil(t, fc.dec)
@@ -34,7 +34,7 @@ func TestFECControllerAllocatesOnlyOnActivate(t *testing.T) {
 	require.Nil(t, fc.OnRepairReceived(&wire.FECRepairFrame{WinLen: 1, FlagsDeg: 1, Data: []byte{0, 0}}))
 	fc.Close()
 
-	fc = newFECController(0, nil)
+	fc = newFECController(nil)
 	fc.Activate(make([]byte, 32))
 	require.True(t, fc.IsActive())
 	require.NotNil(t, fc.enc)
@@ -48,7 +48,7 @@ func TestFECControllerAllocatesOnlyOnActivate(t *testing.T) {
 }
 
 func TestFECControllerSeqPeekMatchesReserve(t *testing.T) {
-	fc := newFECController(0.2, nil)
+	fc := newFECController(nil)
 	fc.Activate(nil)
 	defer fc.Close()
 	for range 5 {
@@ -61,7 +61,7 @@ func TestFECControllerSeqPeekMatchesReserve(t *testing.T) {
 // Sequence numbers that do not fit into the packet must stay queued for the next one.
 func TestFECControllerRecoveredFrameRespectsSpace(t *testing.T) {
 	const v = protocol.Version1
-	fc := newFECController(0.2, nil)
+	fc := newFECController(nil)
 	fc.Activate(nil)
 	defer fc.Close()
 
@@ -110,9 +110,10 @@ func fecRepairQueueLen(fc *fecController) int {
 // the middle, and the silence after it must be flushed exactly once.
 func TestFECControllerIdleFlushWaitsForSilence(t *testing.T) {
 	const debounce = 100 * time.Millisecond
-	fc := newFECController(0.01, nil) // low enough that 30 packets produce no regular repair
+	fc := newFECController(nil)
 	fc.Activate(make([]byte, 32))
 	defer fc.Close()
+	fc.enc.SetRedundancy(0.01) // low enough that 30 packets produce no regular repair
 	fc.mu.Lock()
 	fc.idleDebounce = debounce
 	fc.mu.Unlock()
@@ -140,9 +141,10 @@ func TestFECControllerIdleFlushWaitsForSilence(t *testing.T) {
 // A FIN carries its own tail repairs, so the idle timer must not add a second set.
 func TestFECControllerNoIdleFlushAfterFIN(t *testing.T) {
 	const debounce = 50 * time.Millisecond
-	fc := newFECController(0.01, nil)
+	fc := newFECController(nil)
 	fc.Activate(make([]byte, 32))
 	defer fc.Close()
+	fc.enc.SetRedundancy(0.01)
 	fc.mu.Lock()
 	fc.idleDebounce = debounce
 	fc.mu.Unlock()
@@ -160,8 +162,9 @@ func TestFECControllerNoIdleFlushAfterFIN(t *testing.T) {
 
 // Closing the controller while the timer is pending must not flush or panic later.
 func TestFECControllerCloseWithPendingIdleTimer(t *testing.T) {
-	fc := newFECController(0.01, nil)
+	fc := newFECController(nil)
 	fc.Activate(make([]byte, 32))
+	fc.enc.SetRedundancy(0.01)
 	fc.mu.Lock()
 	fc.idleDebounce = 20 * time.Millisecond
 	fc.mu.Unlock()
@@ -172,7 +175,7 @@ func TestFECControllerCloseWithPendingIdleTimer(t *testing.T) {
 }
 
 func BenchmarkFECControllerOnSourcePacked(b *testing.B) {
-	fc := newFECController(0.01, nil)
+	fc := newFECController(nil)
 	fc.Activate(make([]byte, 32))
 	defer fc.Close()
 	payload := make([]byte, 1200)

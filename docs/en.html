@@ -687,9 +687,10 @@
 
     <!-- Formula 3 -->
     <div class="formula-card">
-      <div class="f-title">Formula 3: Smooth Inverse Loss Estimate <i>ε̂</i>(<i>c</i>)</div>
+      <div class="f-title">Formula 3: Direct Loss-Driven Config &amp; Standalone Inverse <i>ε̂</i>(<i>c</i>)</div>
       <p>
-        When a caller specifies a fixed redundancy <code>FECRedundancy &gt; 0</code>, the encoder needs the corresponding erasure regime to derive window width and degrees. Across the active operating range <i>ε</i> ∈ [10%, 65%], Formula 2's finite-window CLT overhead sits at roughly <strong>1.25×</strong> the Shannon minimum <i>ε</i> / (1 − <i>ε</i>), giving a closed-form inverse with no root-finding loop:
+        Live QUIC connections <strong>always run in fully adaptive mode</strong> (manual fixed redundancy is not exposed): once Formula 8 yields the effective random loss <i>ε</i><sub>eff</sub> = <i>ε</i><sub>wire</sub> · <i>w</i><sub>rand</sub>, the encoder calls <code>ConfigForLoss(ε_eff)</code> directly to compute Formulas 2, 4, 5, 6, and 7 with <strong>zero inversion error</strong>.
+        Only standalone <code>internal/fec</code> codec benchmarks calling <code>DefaultConfig(c)</code> with an explicit ratio <i>c</i> need to infer the corresponding erasure regime. Across the active operating range <i>ε</i> ∈ [10%, 65%], Formula 2's finite-window CLT overhead sits at roughly <strong>1.25×</strong> the Shannon minimum <i>ε</i> / (1 − <i>ε</i>), giving a closed-form inverse with no root-finding loop:
       </p>
       <div class="math-display">
         <span class="step">
@@ -1230,10 +1231,8 @@
       <div class="card">
         <h3>Go Usage Example</h3>
         <pre><code>cfg := &amp;quic.Config{
-    EnableBBRv2:   true, // Enable BBRv2
-    EnableFEC:     true, // Negotiate 1-RTT encrypted FEC
-    FECRedundancy: 0.0,  // 0 = Auto (Formula 2 + Formula 8)
-                        // &gt;0 = Fixed ratio (e.g. 0.25)
+    EnableBBRv2: true, // Enable BBRv2
+    EnableFEC:   true, // Negotiate 1-RTT encrypted adaptive FEC (Formula 8 + ConfigForLoss)
 
     // Recommended for high-BDP links (&gt;= 2.5x BDP):
     InitialStreamReceiveWindow:     32 &lt;&lt; 20,
@@ -1288,23 +1287,20 @@
       c = Math.min(2.80, (epsEff + 1.85 * Math.sqrt(epsEff / W)) / (1.0 - epsEff) + 0.015);
     }
 
-    const epsHat = Math.min(0.72, c / (c + 1.25));
-    const We = clamp(Math.round(116.0 / (1.0 + 1.35 * epsHat)), 52, 127);
+    const rhoGF = Math.min(0.85, 0.72 + 0.16 * epsEff);
+    const dGF = clamp(Math.round(rhoGF * W), 16, W);
+    const dXOR = clamp(Math.round(W / (2.0 + 3.5 * epsEff)), 12, Math.floor(W / 2));
+    const fXOR = clamp(0.65 - 0.35 * epsEff, 0.35, 0.65);
 
-    const rhoGF = Math.min(0.85, 0.72 + 0.16 * epsHat);
-    const dGF = clamp(Math.round(rhoGF * We), 16, We);
-    const dXOR = clamp(Math.round(We / (2.0 + 3.5 * epsHat)), 12, Math.floor(We / 2));
-    const fXOR = clamp(0.65 - 0.35 * epsHat, 0.35, 0.65);
-
-    const fLoc = clamp(0.32 / (1.0 + 1.65 * epsHat), 0.16, 0.32);
-    const wLoc = clamp(Math.round(We / (3.0 + 1.5 * epsHat)), 16, 32);
-    const kTail = clamp(Math.ceil(Math.log(0.005) / Math.log(Math.max(epsHat, 0.05))), 2, 12);
+    const fLoc = clamp(0.32 / (1.0 + 1.65 * epsEff), 0.16, 0.32);
+    const wLoc = clamp(Math.round(W / (3.0 + 1.5 * epsEff)), 16, 32);
+    const kTail = clamp(Math.ceil(Math.log(0.005) / Math.log(Math.max(epsEff, 0.05))), 2, 12);
     const tDeb = clamp(0.04 * minRtt, 2.0, 10.0);
     const shCeil = Math.min(100.0, (100.0 / ((1.0 + c) * (1.0 - epsEff))));
 
     document.getElementById('out-wrand').textContent = wRand.toFixed(3);
     document.getElementById('out-c').textContent     = (c * 100).toFixed(1) + '%';
-    document.getElementById('out-w').textContent     = We + ' / ' + wLoc;
+    document.getElementById('out-w').textContent     = W + ' / ' + wLoc;
     document.getElementById('out-deg').textContent   = dGF + ' / ' + dXOR + ' / ' + Math.round(fXOR * 100) + '%';
     document.getElementById('out-loc').textContent   = (fLoc * 100).toFixed(1) + '% / ' + kTail + ' pkts';
     document.getElementById('out-sh').textContent    = shCeil.toFixed(1) + '% / ' + tDeb.toFixed(1) + 'ms';

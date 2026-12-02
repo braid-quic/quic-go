@@ -2,7 +2,6 @@ package quic
 
 import (
 	"context"
-	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -16,14 +15,6 @@ import (
 )
 
 func TestConfigValidation(t *testing.T) {
-	t.Run("FEC redundancy", func(t *testing.T) {
-		for _, ratio := range []float64{math.Inf(1), math.Inf(-1), math.NaN(), maxFECRepairQueueLen + 1} {
-			require.ErrorContains(t, validateConfig(&Config{EnableFEC: true, FECRedundancy: ratio}), "FECRedundancy")
-		}
-		for _, ratio := range []float64{-1, 0, 0.3, 4, maxFECRepairQueueLen} {
-			require.NoError(t, validateConfig(&Config{EnableFEC: true, FECRedundancy: ratio}))
-		}
-	})
 	t.Run("nil config", func(t *testing.T) {
 		require.NoError(t, validateConfig(nil))
 	})
@@ -154,8 +145,6 @@ func configWithNonZeroNonFunctionFields(t *testing.T, chromeParrot bool) *Config
 			f.Set(reflect.ValueOf(true))
 		case "OmitFECTransportParam":
 			f.Set(reflect.ValueOf(true))
-		case "FECRedundancy":
-			f.Set(reflect.ValueOf(0.25))
 		case "EnableBBRv2":
 			f.Set(reflect.ValueOf(true))
 		case "ChromeParrot":
