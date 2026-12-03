@@ -97,28 +97,28 @@ Inspect runtime FEC counters via `conn.ConnectionStats()`:
 
 | Test Scenario | Baseline (BBRv3, No FEC) | **Braid-QUIC (Always-Adaptive)** | Notes |
 | :--- | :---: | :---: | :--- |
-| **6s Sustained Bulk (0% / 1% / 10% / 20% / 40% / 60% loss)** | Plain BBRv3 0.3–1.9 Mbps @ 20% | **96.6% / 86.5% / 86.1% / 80.8% / 80.6% / 77.5% Shannon** | 0%–40% all &gt;80.6% Shannon; goodput 241.6 / 214.0 / 193.8 / 161.6 / 120.9 / 77.5 Mbps |
-| **3-Way Gain Attribution (10% / 20% / 40% vs. Comp No-FEC)** | Comp BBRv3 (No FEC): 204.1 / 172.7 / 81.8M | **Braid: 189.6 / 164.0 / 122.2M; 60fps P99 2.4× / 4.6× / 9.9× lower** | 10%–20% bulk gain is from loss-tolerant CC; at 40% FEC leads +49% & cuts P99 across all loss |
-| **Router FIFO, 10 ms Shallow FIFO & CoDel 5 ms AQM (0% loss)** | 50 ms FIFO No-FEC 231.9 Mbps | **50 ms FIFO 226.6M (1.04×) · 10 ms Steady 1.03× · CoDel 5 ms Jain 0.926** | 50 ms 2-flow 15% Jain 0.967; Drain sampling breaks steady fixed point (see §9 for 10ms Startup) |
-| **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% / GE4)** | 312.3 / 711.2 / 836.2 / 1,908.3 / 567.4 ms | **292.6 / 368.3 / 364.4 / 508.4 / 326.0 ms** | 1% beats no-FEC at every quantile; 40% P99 cut 1,208 → 508 ms; 0% lossless P99 100.7 ms |
-| **60fps 4 KB Video P99 (20% / 40% / GE4) & VoIP Smoothness** | 1,010 / 1,626 / 730 ms | **233.8 / 600.5 / 218.0 ms** (Control: 210.7 / 235.1 ms) | 92.3%–99.3% zero-retx; VoIP 7.5→8.5→150ms ratio 1.84×→2.16×→6.11× (zero cliff) |
-| **3-Stage Web Waterfall & HTTP/3 Mixed Traffic P99 (10% / 20% / GE4)** | Waterfall 1,426 / 1,757 / 1,521 ms; HTTP/3 13,553 / 12,203 ms | **Waterfall P99 633 / 631 / 647 ms; HTTP/3 452 / 755 ms** | **2.25×–2.78×** faster waterfall P99 (N=100); **16.2×–30.0×** faster HTTP/3 P99 |
-| **SIMD Codec Throughput & 2M-Packet Endurance (ARM64 NEON)** | - | **1-Core Enc 22.8–119.4 / Dec 27.2–121.3 Gbps; NEON GFMul 436G / GFMac 360G / XOR 543 Gbps** | `0 allocs/op`; 2M pkts 100.000% recovery, 0 byte errors; **1.55–2.01 MB** heap |
+| **6s Sustained Bulk (0% / 1% / 10% / 20% / 40% / 60% loss)** | Lossless 235.9M; 20% loss 1.0–2.1M; 60% stalls | **80.0% / 85.4% / 76.5% / 74.3% / 75.5% / 69.8% Shannon** | Goodput `200.1 / 211.3 / 172.1 / 148.7 / 113.2 / 69.8 Mbps` (60% Shannon ceiling is `100.0M`; 0% leaves 15% headroom) |
+| **3-Way Gain Attribution (10% / 20% / 40% vs. Comp No-FEC)** | Comp BBRv3 (No FEC): `187.4 / 135.3 / 81.6M` | **Braid: `172.6 / 147.4 / 109.8M`; 60fps P99 `3.1× / 6.5× / 14.3×` lower** | At 20%–40% loss FEC leads bulk `+8.9%` / `+34.6%` & cuts 60fps P99 to `239.9 / 151.8 / 143.6 ms` |
+| **Router FIFO, 10 ms Shallow FIFO & CoDel 5 ms AQM (0% loss)** | 50 ms FIFO No-FEC `159.9–194.6M` | **50 ms FIFO `203.3M (1.06×)` · 10 ms `246.3M` (Steady `0.99×`) · CoDel 2-Flow `Jain 0.985`** | 50 ms vs Plain BBRv3 `Jain 0.994`; `Drain` sampling breaks steady fixed point (see §9 for 10ms Startup) |
+| **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% / GE4)** | `327.1 / 767.5 / 818.1 / 1,753.8 / 689.4 ms` | **`338.3 / 368.2 / 380.2 / 672.3 / 224.3 ms`** | 1% P95 cut `286.4 → 176.5 ms` (1KB single-pkt P99 `362.3 → 109.4 ms`); 40% P99 cut `1,753.8 → 672.3 ms`; 0% P99 `100.7 ms` |
+| **60fps 4 KB Video P99 (20% / 40% / GE4) & VoIP Smoothness** | `984.2 / 1,993.8 / 766.9 ms` | **`361.0 / 392.8 / 332.6 ms`** (Control: `151.8 / 143.6 ms`) | `94.0%–97.0%` zero-retx; VoIP `7.5→8.5→150ms` ratio `1.95×→2.47×→5.93×` (zero cliff) |
+| **3-Stage Web Waterfall & HTTP/3 Mixed Traffic P99 (10% / 20% / GE4)** | Waterfall `1,500 / 1,929 / 1,415 ms`; HTTP/3 `10,127 / 5,258 ms` | **Waterfall P99 `940 / 1,024 / 654 ms` (P95 `622–623 ms`); HTTP/3 `461 / 703 ms`** | **`1.60×–2.16×`** faster waterfall P99 (N=100); **`7.5×–22.0×`** faster HTTP/3 P99 |
+| **SIMD Codec Throughput & 2M-Packet Endurance (ARM64 NEON)** | - | **1-Core Enc 22.8–119.4 / Dec 27.2–121.3 Gbps; NEON GFMul 436G / GFMac 360G / XOR 543 Gbps** | `0 allocs/op`; 2M pkts 100.000% recovery, 0 byte errors; **1.55–2.05 MB** heap |
 
 ### S1–S12 Protocol State-Machine, Control-Loop, Fairness, HTTP/3 & Adversarial Security Matrix
 
 | Suite | Stress Dimension & Conditions | Verified Result (`EnableBBRv3 + EnableFEC`) |
 | :--- | :--- | :--- |
-| **S1** | 40s Multi-`ProbeRTT` + Permanent Route Base-RTT Step-Up (`50ms/1% → 220ms/20%`) | Windowed `MinRTT` tracks `50ms → 220ms`, redundancy `c: 0.04 → 0.39`, steady **78.8–80.5 Mbps (82.1%–83.8% Shannon)** |
-| **S2** | Late-Comer Joining Saturated `120M / 60ms` Tail-Drop FIFO (`0%` wireless loss) | Fair convergence **Jain = 0.913–0.993** (`Agg = 103.9M`), dormant floor `c = 0.030`, wire ratio `1.06×` |
-| **S3** | RFC 8289 CoDel AQM + Real `ECN-CE` Marking + `15%` Wireless Loss (`150M / 100ms`) | Plain BBRv3 `1.3 Mbps` → **Braid-Auto 94.4 Mbps (`72.6×` speedup)**, mean `sRTT = 102–107 ms` (+2–7 ms queue) |
+| **S1** | 40s Multi-`ProbeRTT` + Permanent Route Base-RTT Step-Up (`50ms/1% → 220ms/20%`) | Windowed `MinRTT` tracks `50ms → 220ms`, redundancy `c: 0.04 → 0.35–0.39`, steady **61.7–80.5 Mbps (64.3%–83.8% Shannon)** |
+| **S2** | Late-Comer Joining Saturated `120M / 60ms` Tail-Drop FIFO (`0%` wireless loss) | Fair convergence **Jain = 0.913–0.993** (`Agg = 98.0–103.9M`), dormant floor `c = 0.030`, wire ratio `1.06×` |
+| **S3** | RFC 8289 CoDel AQM + Real `ECN-CE` Marking + `15%` Wireless Loss (`150M / 100ms`) | Plain BBRv3 `1.3–1.5 Mbps` → **Braid-Auto 89.2–94.4 Mbps (`59×–72.6×` speedup)**, mean `sRTT = 102–107 ms` |
 | **S4** | `skipInitial=0` `30%` Bi-Dir Handshake Loss + `0-RTT` Accept / Reject / `EnableFEC` Ticket Guard | `20/20` handshakes pass; `0-RTT` resumption & `Err0RTTRejected → NextConnection()` fallback pass cleanly |
 | **S5** | Active DPLPMTUD Probing + Mid-Stream Path MTU Shrinkage (`1450B → 1250B`) | Max payload adapts `1158B → 1389B → 1205B` with `24B` FEC headroom; bi-dir SHA-256 verified |
 | **S6** | Frequent TLS 1.3 `KeyUpdate` (every 45 pkts) + 4 Passive NAT Rebindings (`20%/15%` loss) | 6 MB bi-dir SHA-256 pass (1,235 FEC recoveries); fixed upstream `sentPacketHandler` path-probe + `lossTime` busy-spin |
 | **S7** | Tight `32KB/64KB` Flow-Control Backpressure + `RESET_STREAM_AT` (`25%` bi-dir loss) | `6/6` full streams + `6/6` reliable-prefix resets delivered accurately with zero deadlocks |
 | **S8** | HTTP/3 AI SSE Streaming (`20%` loss), 72-Req QPACK + `25%` Cancel Storm, RFC 9297 H3 Datagrams | SSE Token **P99 cut `725.7 ms → 125.0 ms` (`5.81×` faster)**; `54/54` QPACK pass; `240/240` H3 Datagram echo with **0 duplicates** |
 | **S9** | 500-Connection Multi-Tenant Churn (`250` FEC + `250` Plain @ `10%` loss) Leak Audit | `500/500` completed; post-close **`GoroutineDelta = +0 (2 → 2)`**, zero leaked timers |
-| **S10** | 16-Flow Competition (`12ms` Shallow & `80ms` Deep FIFO + `10%` loss) & `20ms vs 160ms` 8:1 Cross-RTT | 16-flow Shallow **Jain = 0.952**, Deep **Jain = 0.948**; 8:1 Cross-RTT `Near=66.7M / Far=54.2M` (**Jain = 0.989**) |
+| **S10** | 16-Flow Competition (`12ms` Shallow & `80ms` Deep FIFO + `10%` loss) & `20ms vs 160ms` 8:1 Cross-RTT | 16-flow Shallow **Jain = 0.944–0.952**, Deep **Jain = 0.935–0.948**; 8:1 Cross-RTT **Jain = 0.690–0.989** |
 | **S11** | Optimistic `FEC_RECOVERED` Spoofing Defense + 11 Forbidden/Malformed Inner Vectors + `32,768` Ring Wrap | Uncovered seqs & inner `ACK`/`CONNECTION_CLOSE`/`PATH_CHALLENGE`/nested FEC 100% rejected with `PROTOCOL_VIOLATION`, 0 panics |
 | **S12** | `container/heap` Min-Heap Event-Wheel Simulator + Real Kernel `*net.UDPConn` OOB ECN/DF/DPLPMTUD | Zero per-packet timer storms; real kernel OOB socket **367.4 Mbps**, `FECController` hot path `335.7 ns/op (0 allocs)` |
 

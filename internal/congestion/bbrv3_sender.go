@@ -924,10 +924,10 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			expectedRaw := float64(roundSendBW) * (1.0 - baseLoss)
 			lowEfficiency := expectedRaw > 0 && float64(b.roundRawMaxBW) < expectedRaw*0.85
 
-			// If a previously confirmed policer now allows >=5% higher raw delivery during ProbeBW-Up,
+			// If a previously confirmed policer now allows >=8% higher raw delivery during ProbeBW-Up,
 			// the rate limit (or Startup collision) has widened or lifted: clear policerConfirmed and resume 1.25x probing.
 			if b.policerConfirmed && b.mode == bbrProbeBW && (b.probePhase == probeBWUp || b.probedUpLastRound) &&
-				refRawBW > 0 && b.roundRawMaxBW >= Bandwidth(float64(refRawBW)*1.05) {
+				refRawBW > 0 && b.roundRawMaxBW >= Bandwidth(float64(refRawBW)*1.08) {
 				b.policerConfirmed = false
 			}
 

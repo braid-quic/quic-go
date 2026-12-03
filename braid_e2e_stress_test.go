@@ -63,6 +63,10 @@ func newFlexibleLinkConn(t *testing.T, mbps float64, oneWay time.Duration, seed 
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
+	if uc, ok := pc.(*net.UDPConn); ok {
+		_ = uc.SetReadBuffer(4 << 20)
+		_ = uc.SetWriteBuffer(4 << 20)
+	}
 	return &flexibleLinkConn{
 		PacketConn:      pc,
 		rng:             mrand.New(mrand.NewSource(seed)),
@@ -349,7 +353,7 @@ func TestBraid_E1_LongDurationSustained_250M_200ms(t *testing.T) {
 	for i, tc := range cases {
 		mbps, sh, wr, sb, frec, rs, pl := runSustainedThroughput(
 			t, 250.0, 100*time.Millisecond, tc.loss, 0.0, nil,
-			true, tc.c > 0, tc.c, 2*time.Second, 6*time.Second, int64(8100+i),
+			true, true, tc.c, 2*time.Second, 6*time.Second, int64(8100+i),
 		)
 		t.Logf("%4.0f%% | %6.1fM | %11.2f Mb | %7.1f%% | %8.2fx | %6.1fMB | %6d | %d/%d",
 			tc.loss*100, 250.0*(1.0-tc.loss), mbps, sh, wr, float64(sb)/(1024*1024), frec, rs, pl)
