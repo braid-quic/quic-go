@@ -622,19 +622,19 @@
     </p>
     <ol>
       <li><strong>强制覆盖最新的 4 个源包</strong>：在滑动窗口 <code>[WinR - WinLen + 1, WinR]</code> 中，首先将最新的 4 个源包（<code>WinR, WinR-1, WinR-2, WinR-3</code>）无条件纳入采样集合，其余名额再从窗口更早的源包中随机不重复抽取。这样可以确保任意新发出的源包都能被紧随其后的修复包立即覆盖，避免出现「连续数十个修复包均未覆盖该源包」的孤立情况。</li>
-      <li><strong>混合使用 XOR 与 GF(2<sup>8</sup>)</strong>：若全部采用 XOR，虽然计算极快，但在高丢包场景下多个 XOR 方程容易线性相关而无法满秩求解；若全部采用 GF(2<sup>8</sup>)，在低丢包场景下则增加了不必要的计算开销。因此编码器将一部分修复包构造为稀疏 64 位展开异或（低丢包下直接单步剥离孤立丢包，中高丢包下作为低 CPU 开销的 GF(2) 线性方程参与消元），另一部分构造为 GF(2<sup>8</sup>) 随机系数线性组合（高效求解多包连续丢失的联立方程组）。</li>
+      <li><strong>混合使用 XOR 与 GF(2<sup>8</sup>)</strong>：若全部采用 XOR，虽然计算极快，但在高丢包场景下多个 XOR 方程容易线性相关而无法满秩求解；若全部采用 GF(2<sup>8</sup>)，在低丢包场景下则增加了不必要的计算开销。因此编码器将一部分修复包构造为稀疏 64 位展开异或（低丢包下直接单步剥离孤立丢包，中高丢包下作为系数仅取 <code>0/1</code> 的低开销 GF(2) 线性方程参与消元），另一部分构造为 GF(2<sup>8</sup>) 随机系数线性组合（高效求解多包连续丢失的联立方程组）。</li>
     </ol>
 
     <details class="explainer">
-      <summary>原理补充：XOR 与 GF(2<sup>8</sup>) 编码直观理解</summary>
+      <summary>原理补充：XOR、GF(2) 与 GF(2<sup>8</sup>) 编码直观理解</summary>
       <div class="explainer-body">
         <p>
           前向纠错的本质是<strong>解一次方程组</strong>：把每个数据包看作未知数（如 <code>x</code>、<code>y</code>），修复包就是由它们列出的方程。只要收到的独立方程数 ≥ 丢失包数，就能还原丢失的数据。
         </p>
         <ul>
-          <li><strong>XOR 编码（系数只有 1）</strong>：按位异或 <code>⊕</code> 满足 <code>x ⊕ x = 0</code>，加减等价且不进位。发送 <code>x</code>、<code>y</code> 与修复包 <code>R = x ⊕ y</code>，丢掉 <code>x</code> 时计算 <code>R ⊕ y</code> 即可一步找回。但如果 <code>x</code>、<code>y</code> 同时丢失，XOR 非零系数只能取 <code>1</code>，写出的方程永远只有 <code>x ⊕ y</code> 一种（线性相关），无法联立求解。</li>
+          <li><strong>XOR / GF(2) 编码（系数仅取 0 或 1）</strong>：GF(2) 是只含 <code>{0, 1}</code> 的二元有限域，其中的加减法就是按位异或 <code>⊕</code>（满足 <code>x ⊕ x = 0</code>，不进位）。发送 <code>x</code>、<code>y</code> 与修复包 <code>R = x ⊕ y</code>，丢掉 <code>x</code> 时计算 <code>R ⊕ y</code> 即可一步找回。但如果 <code>x</code>、<code>y</code> 同时丢失，非零系数只能取 <code>1</code>，写出的方程永远只有 <code>x ⊕ y</code> 一种（线性相关），无法联立求解。</li>
           <li><strong>GF(2<sup>8</sup>) 编码（系数扩展到 1–255）</strong>：给方程配上不成比例的系数（如 <code>1·x + 1·y = R<sub>1</sub></code>、<code>3·x + 7·y = R<sub>2</sub></code>），就能用加减消元唯一解出多个未知数。由于单字节只能存 <code>0–255</code>（2<sup>8</sup> 个值），普通乘除法会溢出或产生小数；GF(2<sup>8</sup>) 在 <code>0–255</code> 上定义了封闭的四则运算——加减即 XOR，乘除结果也精确落在 <code>0–255</code> 内且满足交换律、结合律与分配律，消元法可直接沿用。</li>
-          <li><strong>为何混用</strong>：XOR 运算极快，适合低丢包下随手解单包丢失；GF(2<sup>8</sup>) 拥有 255 个非零系数，方程几乎不撞车（线性相关概率约 <code>1/255</code>），适合高丢包下联立恢复多包连丢。</li>
+          <li><strong>为何混用</strong>：XOR 运算极快，低丢包时可单步剥离孤立丢包；中高丢包时，由于 GF(2) 是 GF(2<sup>8</sup>) 的子域（系数 <code>0/1</code> 完全兼容），XOR 包也能直接进入同一消元矩阵充当低开销方程，配合拥有 255 个非零系数的 GF(2<sup>8</sup>) 方程（线性相关概率约 <code>1/255</code>）联立恢复多包连丢。</li>
         </ul>
       </div>
     </details>

@@ -618,19 +618,19 @@
     </p>
     <ol>
       <li><strong>Always include the 4 newest packets</strong>: Inside <code>[WinR - WinLen + 1, WinR]</code>, the 4 most recent packets (<code>WinR .. WinR-3</code>) are unconditionally included before randomly sampling the remaining slots. This guarantees every newly sent packet is immediately covered by upcoming repairs—preventing isolated packets from being skipped by chance.</li>
-      <li><strong>Mix sparse XOR and GF(2<sup>8</sup>)</strong>: 64-bit unrolled XOR peels isolated drops directly at low loss and serves as low-CPU GF(2) sparse linear equations inside the solver at medium/high loss, while GF(2<sup>8</sup>) multiply-accumulate eliminates linear rank collisions under heavy multi-packet loss.</li>
+      <li><strong>Mix sparse XOR and GF(2<sup>8</sup>)</strong>: 64-bit unrolled XOR peels isolated drops directly at low loss and serves as low-CPU GF(2) sparse linear equations (coefficients in <code>{0, 1}</code>) inside the solver at medium/high loss, while GF(2<sup>8</sup>) multiply-accumulate eliminates linear rank collisions under heavy multi-packet loss.</li>
     </ol>
 
     <details class="explainer">
-      <summary>Background: Intuition Behind XOR &amp; GF(2<sup>8</sup>) Coding</summary>
+      <summary>Background: Intuition Behind XOR, GF(2), &amp; GF(2<sup>8</sup>) Coding</summary>
       <div class="explainer-body">
         <p>
           Forward error correction is fundamentally <strong>solving a system of linear equations</strong>: treat each packet as an unknown (<code>x</code>, <code>y</code>) and each repair packet as an equation. Once you receive at least as many independent equations as lost packets, the missing bytes can be recovered.
         </p>
         <ul>
-          <li><strong>XOR coding (coefficient 1 only)</strong>: Bitwise XOR (<code>⊕</code>) satisfies <code>x ⊕ x = 0</code> with no carry. Sending <code>x</code>, <code>y</code>, and <code>R = x ⊕ y</code> recovers a lost <code>x</code> in one step via <code>R ⊕ y</code>. However, if both <code>x</code> and <code>y</code> are lost, XOR only allows coefficient <code>1</code>, so every equation reduces to <code>x ⊕ y</code> (linearly dependent) and cannot solve for two unknowns.</li>
+          <li><strong>XOR / GF(2) coding (coefficients in 0 or 1)</strong>: GF(2) is the two-element field <code>{0, 1}</code> whose addition/subtraction is bitwise XOR (<code>⊕</code>, satisfying <code>x ⊕ x = 0</code> with no carry). Sending <code>x</code>, <code>y</code>, and <code>R = x ⊕ y</code> recovers a lost <code>x</code> in one step via <code>R ⊕ y</code>. However, if both <code>x</code> and <code>y</code> are lost, the only non-zero coefficient is <code>1</code>, so every equation reduces to <code>x ⊕ y</code> (linearly dependent) and cannot solve for two unknowns.</li>
           <li><strong>GF(2<sup>8</sup>) coding (coefficients 1–255)</strong>: Using non-proportional coefficients (e.g., <code>1·x + 1·y = R<sub>1</sub></code> and <code>3·x + 7·y = R<sub>2</sub></code>) lets standard elimination solve multiple unknowns uniquely. Since a byte only holds <code>0–255</code> (2<sup>8</sup> values), ordinary multiplication overflows and division yields fractions; GF(2<sup>8</sup>) defines closed arithmetic over <code>0–255</code> where addition/subtraction is XOR, multiplication/division stay exact within <code>0–255</code>, and standard algebraic laws still hold.</li>
-          <li><strong>Why mix both</strong>: XOR is ultra-fast for peeling isolated single drops at low loss, while GF(2<sup>8</sup>)'s 255 non-zero coefficients keep rank collisions near zero (≈ <code>1/255</code>) to recover multi-packet bursts at high loss.</li>
+          <li><strong>Why mix both</strong>: XOR is ultra-fast for peeling isolated single drops at low loss. At medium/high loss, because GF(2) is a subfield of GF(2<sup>8</sup>) (<code>0/1</code> coefficients are directly compatible), XOR repairs enter the same elimination matrix as low-CPU rows alongside GF(2<sup>8</sup>)'s 255-coefficient equations (rank collision ≈ <code>1/255</code>) to recover multi-packet bursts.</li>
         </ul>
       </div>
     </details>
