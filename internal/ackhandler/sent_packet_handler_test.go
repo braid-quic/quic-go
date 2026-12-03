@@ -2135,3 +2135,52 @@ func benchmarkSendAndAcknowledge(b *testing.B, ackEvery, inFlight int) {
 		}
 	}
 }
+
+func TestSentPacketHandlerPathProbeWithLaterLossTimeDoesNotArmPastPTO(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	rttStats.UpdateRTT(80*time.Millisecond, 0)
+	sph := NewSentPacketHandler(
+		0,
+		1200,
+		rttStats,
+		&utils.ConnectionStats{},
+		true,
+		false,
+		nil,
+		protocol.PerspectiveClient,
+		false,
+		nil,
+		utils.DefaultLogger,
+	)
+	now := monotime.Now()
+	sph.DropPackets(protocol.EncryptionInitial, now)
+	sph.DropPackets(protocol.EncryptionHandshake, now)
+
+	// Send packet 0 and packet 1 slightly apart, then ACK packet 1 so packet 0 gets a future lossTime.
+	sph.(*sentPacketHandler).SetFECEnabled(true)
+	pn0 := sph.PopPacketNumber(protocol.PacketNumberSpaceAppData)
+	sph.SentPacket(now, pn0, protocol.InvalidPacketNumber, []StreamFrame{{Frame: &wire.StreamFrame{}}}, nil, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, false)
+	pn1 := sph.PopPacketNumber(protocol.PacketNumberSpaceAppData)
+	sph.SentPacket(now.Add(time.Millisecond), pn1, protocol.InvalidPacketNumber, []StreamFrame{{Frame: &wire.StreamFrame{}}}, nil, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, false)
+
+	// Send an outstanding path probe whose 1s loss timeout will expire BEFORE packet 0's lossTime if packet 0 is sent late.
+	probeTime := now.Add(-950 * time.Millisecond)
+	pnProbe := sph.PopPacketNumber(protocol.PacketNumberSpaceAppData)
+	sph.SentPacket(probeTime, pnProbe, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PathChallengeFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, true)
+
+	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pn1)}, protocol.Encryption1RTT, now.Add(2*time.Millisecond))
+	require.NoError(t, err)
+
+	// Advance past PTO (now + ~200ms), while pathProbeLossTime is probeTime + 1s = now + 50ms < lossTime (~now + 110ms).
+	// Before the fix, lossDetectionTime skipped lossTime (because pathProbeLossTime < lossTime) and armed ptoTime <= checkNow,
+	// while OnLossDetectionTimeout saw !earliestLossTime.IsZero() and returned without advancing ptoCount (infinite 0ms spin).
+	checkNow := now.Add(45 * time.Millisecond)
+	alarm := sph.GetLossDetectionTimeout()
+	require.False(t, alarm.IsZero())
+	require.True(t, alarm.After(now), "alarm must point to pathProbeLossTime or lossTime, never a past PTO")
+
+	// Even if OnLossDetectionTimeout fires before lossTime is reached, it must not leave a past alarm that spins without progress.
+	require.NoError(t, sph.OnLossDetectionTimeout(checkNow))
+	nextAlarm := sph.GetLossDetectionTimeout()
+	require.True(t, nextAlarm.After(checkNow), "alarm after timeout must be strictly in the future (got delta=%v)", nextAlarm.Sub(checkNow))
+}

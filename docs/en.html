@@ -1516,7 +1516,31 @@
           <tr><td><strong>Extreme 70% Loss</strong></td><td class="wrap">70% loss + 15% reorder (span 200) + 5% duplicates (20,000 packets)</td><td class="num hi-green">100.000% (20,000 / 20,000)</td><td>PASS</td></tr>
           <tr><td><strong>2,000,000-Packet Endurance</strong></td><td class="wrap">1M pkts @ 15% loss + 1M pkts @ 40% loss, monitoring live heap</td><td class="num hi-green">100.000% &amp; 100.000% · 1.55–2.05 MB live heap</td><td>PASS</td></tr>
           <tr><td><strong>Edge &amp; Fuzz Safety</strong></td><td class="wrap">32-bit wraparound (across 2<sup>32</sup>) / ±50k malformed fuzzing / 35% overload fallback</td><td class="num hi-green">100.0% · 0 panics · 64.4% direct</td><td>PASS</td></tr>
-          <tr><td><strong>SIMD Coding Speed</strong></td><td class="wrap">1,400B payloads, ARM64 NEON assembly nibble-table MAC (1 / 4 / 8 goroutines; AMD64 SSSE3/AVX2 + pure-Go fallback)</td><td class="num hi-cyan">10%: 1-Core Enc 23.3 / Dec 25.5G · 8-Core 59.7 Gbps; 50%: 8-Core 17.7 Gbps</td><td>PASS</td></tr>
+          <tr><td><strong>SIMD Coding Speed</strong></td><td class="wrap">1,400B payloads, ARM64 NEON assembly nibble-table MAC (1 / 4 / 8 goroutines; AMD64 SSSE3/AVX2 + pure-Go fallback)</td><td class="num hi-cyan">NEON GFMul 436G / GFMac 360G / XOR 543G · 1-Core Enc 22.8–119.4 / Dec 27.2–121.3 Gbps</td><td>PASS</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.4 S1–S12 Protocol State-Machine, Control-Loop, Fairness, HTTP/3 &amp; Adversarial Security Matrix</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Suite</th>
+            <th>Extreme Stress Scenario</th>
+            <th class="num">Verified Metrics (BBRv3 + Auto-FEC)</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>S1 · Route RTT Step-Up</strong></td><td class="wrap">40s multi-<code>ProbeRTT</code> + permanent route shift from <code>50ms/1%</code> to <code>220ms/20%</code></td><td class="num hi-green">MinRTT 50→220ms · c: 0.04→0.39 · Steady 78.8–80.5M (82.1%–83.8% Sh)</td><td>8/8 PASS</td></tr>
+          <tr><td><strong>S2 · Full-FIFO Late-Comer</strong></td><td class="wrap">Late-comer joining saturated <code>120M/60ms</code> FIFO queue (0% wireless loss)</td><td class="num hi-green">Jain 0.913–0.993 · c=0.030 · Wire 1.06×</td><td>5/5 PASS</td></tr>
+          <tr><td><strong>S3 · CoDel+ECN+Loss</strong></td><td class="wrap">RFC 8289 CoDel AQM + real <code>ECN-CE</code> marking + 15% wireless erasure</td><td class="num hi-green">1.3M → 94.4 Mbps (72.6×) · sRTT 102–107ms</td><td>PASS</td></tr>
+          <tr><td><strong>S4–S7 · QUIC State Machine</strong></td><td class="wrap">30% handshake loss + 0-RTT ticket guard, DPLPMTUD shrinkage, KeyUpdate + 4 NAT rebinds, 32KB flow control + <code>RESET_STREAM_AT</code></td><td class="num hi-green">20/20 handshakes · MTU 1389→1205B · 6MB SHA-256 · 6/6 prefixes</td><td>PASS</td></tr>
+          <tr><td><strong>S8 · HTTP/3 Stack</strong></td><td class="wrap">AI SSE 200 tokens @ 20% loss, 72-req QPACK + 25% cancel storm, RFC 9297 H3 Datagrams</td><td class="num hi-cyan">SSE P99: 725.7 → 125.0ms (5.81×) · 240/240 echo, 0 dups</td><td>PASS</td></tr>
+          <tr><td><strong>S9 · 500-Conn Churn</strong></td><td class="wrap">500-connection multi-tenant storm (250 FEC + 250 Plain @ 10% loss) leak audit</td><td class="num hi-green">500/500 done · GoroutineDelta = +0 (2→2)</td><td>PASS</td></tr>
+          <tr><td><strong>S10 · 16-Flow &amp; Cross-RTT</strong></td><td class="wrap">16-flow competition (12ms shallow / 80ms deep FIFO + 10% loss) + <code>20ms vs 160ms</code> 8:1 CoDel+ECN</td><td class="num hi-green">16-Flow Jain 0.952 / 0.948 · 8:1 Cross-RTT Jain 0.989</td><td>10/10 PASS</td></tr>
+          <tr><td><strong>S11–S12 · Security &amp; Kernel</strong></td><td class="wrap">Optimistic <code>FEC_RECOVERED</code> spoofing defense, 11 forbidden inner frames, min-heap wheel + real kernel <code>*net.UDPConn</code> OOB</td><td class="num hi-green">100% PROTOCOL_VIOLATION blocked · Kernel OOB 367.4 Mbps</td><td>PASS</td></tr>
         </tbody>
       </table>
     </div>
@@ -1524,7 +1548,7 @@
 
   <!-- SECTION 8: BUGS -->
   <section id="sec8">
-    <h2><span class="sec-num">8</span>Ten Real Production Bugs Caught and Fixed Under Stress</h2>
+    <h2><span class="sec-num">8</span>Twelve Real Production &amp; Security Bugs Caught and Fixed Under Stress</h2>
     <div class="bug-card">
       <h4>Bug 1: Enabling FEC Initially Made Throughput Worse</h4>
       <p><strong>Cause</strong>: <code>quic-go</code> defaults to NewReno, halving <code>cwnd</code> on every random loss.<br/>
@@ -1568,6 +1592,18 @@
       <p><strong>What happened &amp; why</strong>: On Gilbert-Elliott Heavy channels (1% Good / 50% Bad, ~7.8% mean), long Good-state stretches let a mean-only estimator drift down to ~4%. When a 50% Bad-state burst hit next, the coding window ran out of repairs and stalled for an extra <code>1.375× RTT</code> (+275 ms) QUIC retransmission, pushing 3-stage waterfall P95/P99 to 1,037 ms.<br/>
       <strong>Fix</strong>: Added zero-allocation <code>wireLossEstimator.burstExcess()</code> combining bucket-to-bucket variance above binomial noise and lag-1 back-to-back drop clustering, folded into <code>ε_design</code> with the same <code>w_rand²</code> / policer decoupling (strictly zero on lossless/BEC links). GE4 Heavy 3-stage waterfall (N=100) P95/P99 dropped to <strong>623.4 / 658.2 ms</strong>—only 23–58 ms above the 600 ms 3-RTT speed-of-light floor, matching fixed oracle parameters.</p>
     </div>
+
+    <div class="bug-card">
+      <h4>Bug 11: Dropped ECN Events, Post-Reroute Stalls, CWND-Limited Sampling Deadlock &amp; Cross-RTT <code>ecnAlpha</code> Bias (S1–S3, S6, S10)</h4>
+      <p><strong>What happened &amp; why</strong>: (1) <code>sentPacketHandler</code> routed ECN-CE signals to <code>OnCongestionEvent</code> instead of <code>OnECNCongestionEvent</code> (making ECN a no-op in FEC mode), while <code>bbrv3_sender</code> disabled wireless loss compensation on ECN rounds; (2) upward base-RTT route shifts left stale <code>recentMaxQ</code> and pre-reroute <code>inflightHi</code> caps; (3) setting both <code>idleGapThresh</code> and <code>minSampleDur</code> to <code>minRTT/2</code> reset <code>deliveredBytes</code> every RTT on cwnd-limited high-RTT flows; (4) per-round <code>ecnAlpha</code> decay softened ECN cuts 8× faster in wall-clock time for 20 ms flows than 160 ms flows; and (5) upstream <code>lossDetectionTime</code> fell through to past <code>ptoTime</code> when <code>pathProbeLossTime &lt; lossTime</code>, causing a 100% CPU busy-spin.<br/>
+      <strong>Fix</strong>: Wired <code>OnECNCongestionEvent</code> while keeping wireless loss compensation orthogonal to ECN, rebased <code>recentMaxQ</code> and released stale path bounds on upward <code>ProbeRTT</code>, distinguished true app-idle silence from 1-RTT cwnd turn-around, scaled <code>ecnAlpha</code> EWMA gain by <code>minRTT / 25ms</code> with Chiu-Jain additive equilibrium, and fixed the <code>sentPacketHandler</code> path-probe timer precedence.</p>
+    </div>
+
+    <div class="bug-card">
+      <h4>Bug 12: Optimistic <code>FEC_RECOVERED</code> Spoofing &amp; Forbidden Inner Frame Injection (S4B, S11)</h4>
+      <p><strong>What happened &amp; why</strong>: A malicious peer could send forged <code>0xfe03</code> (<code>FEC_RECOVERED</code>) sequence numbers before any <code>FEC_REPAIR</code> covering them was ever transmitted, tricking the sender into releasing <code>bytesInFlight</code> and dropping unreceived stream data; additionally, recovered payloads must reject forbidden inner frames (<code>ACK</code>, <code>CONNECTION_CLOSE</code>, <code>PATH_CHALLENGE</code>) and <code>0-RTT</code> tickets must persist <code>EnableFEC</code>.<br/>
+      <strong>Fix</strong>: Tracked <code>maxRepairedSeq</code> in <code>fecController.PopRepair()</code> so <code>LookupValidPN(seq)</code> immediately aborts the connection with <code>PROTOCOL_VIOLATION</code> on uncovered sequences; rejected forbidden inner frames and empty <code>FEC_SOURCE</code> payloads in <code>handleFramesWithFECFlag</code>; and enforced <code>EnableFEC</code> across session tickets in <code>ValidFor0RTT</code> / <code>ValidForUpdate</code>.</p>
+    </div>
   </section>
 
   <!-- SECTION 9: CODE & LIMITS -->
@@ -1582,7 +1618,8 @@
           <li><code>internal/wire/fec_frame.go</code>, <code>frame_type.go</code>, <code>frame_parser.go</code>, <code>transport_parameters.go</code> — <code>0xff0f</code> negotiation &amp; <code>0xfe01/0xfe02/0xfe03</code> frames</li>
           <li><code>internal/congestion/bbrv3_sender.go</code> — IETF BBRv3 FEC-aware congestion control (<code>Drain 0.35</code>, <code>ProbeBW_DOWN 0.90</code>, 15% headroom, exponential <code>ProbeUp</code>, randomized <code>ProbeCruise</code>, L4S <code>ecnAlpha</code>, decoupled <code>randLossEst</code>, zero-queue policer detector &amp; <code>1.10×</code> gentle probe, mid-round <code>ProbeBW_UP</code> stop-loss)</li>
           <li><code>internal/ackhandler/sent_packet_handler.go</code>, <code>wire_loss.go</code>, <code>sent_packet_history.go</code> — <code>MarkFECRecovered</code>, dormant-FEC fast retransmit, ACK-gap physical loss, active-window EWMA blending, <code>N_eff</code> &amp; <code>burstExcess</code></li>
-          <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 key export, queue/policer-decoupled <code>randLossEst</code> + <code>burstExcessEst</code>, 0.5σ UCB sizing, burst timer, pacer wiring &amp; stats</li>
+          <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 key export, queue/policer-decoupled <code>randLossEst</code> + <code>burstExcessEst</code>, <code>LookupValidPN</code> anti-spoofing guard, 0.5σ UCB sizing, burst timer, pacer wiring &amp; stats</li>
+          <li><code>braid_sim_harness_test.go</code>, <code>braid_control_loop_stress_test.go</code>, <code>braid_state_machine_stress_test.go</code>, <code>braid_scale_and_fairness_stress_test.go</code>, <code>braid_adversarial_security_test.go</code>, <code>http3/braid_http3_stress_test.go</code> — <code>S1</code>–<code>S12</code> full-stack control-loop, state-machine, N-flow fairness, HTTP/3 &amp; adversarial security suites</li>
         </ul>
       </div>
       <div class="card">

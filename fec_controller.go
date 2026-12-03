@@ -66,9 +66,12 @@ type fecController struct {
 	oldestUncoveredAt time.Time     // timestamp of oldest source packet since the last emitted repair
 	recentMaxQ        time.Duration // 2-RTT peak queuing delay (phase-aligned with WireLossRate EWMA)
 	recentMaxQAt      time.Time
-	randLossEst       float64 // queue- & policer-decoupled baseline random erasure estimate
-	burstExcessEst    float64 // queue- & policer-decoupled excess burst variability beyond i.i.d. BEC
+	lastMinRTT        time.Duration // detects upward base-RTT shifts (e.g. ProbeRTT reroute)
+	randLossEst       float64       // queue- & policer-decoupled baseline random erasure estimate
+	burstExcessEst    float64       // queue- & policer-decoupled excess burst variability beyond i.i.d. BEC
 	hasRandLoss       bool
+	hasRepairedAny    bool   // true once at least one FEC_REPAIR frame has been transmitted
+	maxRepairedSeq    uint32 // highest source sequence covered by any transmitted FEC_REPAIR frame
 	lastLossUpdateAt  time.Time
 	clock             func() time.Time // time.Now, replaceable in tests
 	idleTimer         *time.Timer
@@ -127,6 +130,15 @@ func (fc *fecController) IsActive() bool {
 	return fc != nil && fc.active.Load()
 }
 
+// ActiveRedundancy returns the encoder's current target repair redundancy ratio,
+// or 0 when FEC is inactive.
+func (fc *fecController) ActiveRedundancy() float64 {
+	if !fc.IsActive() {
+		return 0
+	}
+	return fc.enc.RedundancyRatio()
+}
+
 // PeekSourceSeq returns the sequence number the next ReserveSourceSeq call will return.
 // The packer uses it to check that the FEC_SOURCE frame fits before consuming the number:
 // a reserved but unsent sequence number would leave a permanent hole in the coding window.
@@ -152,17 +164,28 @@ func (fc *fecController) MapSeqToPN(seq uint32, pn protocol.PacketNumber) {
 
 // LookupPN retrieves the QUIC PacketNumber for a given FEC source sequence number.
 func (fc *fecController) LookupPN(seq uint32) (protocol.PacketNumber, bool) {
+	pn, found, _ := fc.LookupValidPN(seq)
+	return pn, found
+}
+
+// LookupValidPN validates that seq could legitimately have been recovered by a previously
+// transmitted FEC_REPAIR frame (defending against optimistic FEC_RECOVERED spoofing before
+// any repair covering seq was ever sent) and consumes its seq->PN mapping at most once.
+func (fc *fecController) LookupValidPN(seq uint32) (pn protocol.PacketNumber, found bool, valid bool) {
 	if !fc.IsActive() {
-		return protocol.InvalidPacketNumber, false
+		return protocol.InvalidPacketNumber, false, true
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
+	if !fc.hasRepairedAny || int32(seq-fc.maxRepairedSeq) > 0 {
+		return protocol.InvalidPacketNumber, false, false
+	}
 	e := &fc.seqToPN[seq&seqToPNRingMask]
 	if e.valid && e.seq == seq {
 		e.valid = false // consume once
-		return e.pn, true
+		return e.pn, true, true
 	}
-	return protocol.InvalidPacketNumber, false
+	return protocol.InvalidPacketNumber, false, true
 }
 
 // UpdateObservedLoss dynamically adjusts Braid-QUIC redundancy using closed-form
@@ -236,6 +259,17 @@ func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess fl
 			holdWin = 200 * time.Millisecond
 		}
 		fc.mu.Lock()
+		if fc.lastMinRTT > 0 && minRTT > fc.lastMinRTT {
+			// Base RTT stepped up (e.g. ProbeRTT discovered a longer route): rebase recentMaxQ
+			// immediately so old route delay is not mistaken for standing queue for holdWin.
+			delta := minRTT - fc.lastMinRTT
+			if fc.recentMaxQ > delta {
+				fc.recentMaxQ -= delta
+			} else {
+				fc.recentMaxQ = 0
+			}
+		}
+		fc.lastMinRTT = minRTT
 		if qNow >= fc.recentMaxQ || now.Sub(fc.recentMaxQAt) > holdWin {
 			fc.recentMaxQ = qNow
 			fc.recentMaxQAt = now
@@ -243,7 +277,7 @@ func (fc *fecController) UpdateObservedLoss(wireLoss, effSamples, burstExcess fl
 		effQ := fc.recentMaxQ
 		fc.mu.Unlock()
 		if effQ > 0 {
-			qScale := math.Max(float64(20*time.Millisecond), float64(minRTT)*0.10)
+			qScale := math.Max(float64(8*time.Millisecond), float64(minRTT)*0.10)
 			rq := float64(effQ) / qScale
 			wRand = 1.0 / (1.0 + math.Exp(6.0*(rq-0.85)))
 		}
@@ -634,7 +668,11 @@ func (fc *fecController) PopRepair() {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	if !fc.queue.Empty() {
-		_ = fc.queue.PopFront()
+		f := fc.queue.PopFront()
+		if !fc.hasRepairedAny || int32(f.WinR-fc.maxRepairedSeq) > 0 {
+			fc.hasRepairedAny = true
+			fc.maxRepairedSeq = f.WinR
+		}
 		fc.repairsSent.Add(1)
 	}
 }

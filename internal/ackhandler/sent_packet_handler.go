@@ -527,7 +527,11 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && largestAcked > pnSpace.largestAcked {
 			congested := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE))
 			if congested {
-				cc.OnCongestionEvent(largestAcked, 0, priorInFlight)
+				if ecnCC, ok := cc.(interface{ OnECNCongestionEvent(protocol.PacketNumber) }); ok {
+					ecnCC.OnECNCongestionEvent(largestAcked)
+				} else {
+					cc.OnCongestionEvent(largestAcked, 0, priorInFlight)
+				}
 			}
 		}
 
@@ -890,11 +894,18 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 
 	// early retransmit timer or time loss detection
 	lossTime, encLevel := h.getLossTimeAndSpace()
-	if !lossTime.IsZero() && (pathProbeLossTime.IsZero() || lossTime.Before(pathProbeLossTime)) {
+	if !lossTime.IsZero() {
+		if pathProbeLossTime.IsZero() || lossTime.Before(pathProbeLossTime) {
+			return alarmTimer{
+				Time:            lossTime,
+				TimerType:       qlog.TimerTypeACK,
+				EncryptionLevel: encLevel,
+			}
+		}
 		return alarmTimer{
-			Time:            lossTime,
-			TimerType:       qlog.TimerTypeACK,
-			EncryptionLevel: encLevel,
+			Time:            pathProbeLossTime,
+			TimerType:       qlog.TimerTypePathProbe,
+			EncryptionLevel: protocol.Encryption1RTT,
 		}
 	}
 	ptoTime, encLevel := h.getPTOTimeAndSpace(now)
@@ -1121,7 +1132,7 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 
 	priorInFlight := h.bytesInFlight
 	earliestLossTime, encLevel := h.getLossTimeAndSpace()
-	if !earliestLossTime.IsZero() {
+	if !earliestLossTime.IsZero() && !earliestLossTime.After(now) {
 		if h.logger.Debug() {
 			h.logger.Debugf("Loss detection alarm fired in loss timer mode. Loss time: %s", earliestLossTime)
 		}
@@ -1395,6 +1406,7 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	h.packetThresholdDisabled = false
 	h.timeThresholdEighths = defaultTimeThresholdEighths
 	h.minPNToRelaxReordering = protocol.InvalidPacketNumber
+	h.appDataPackets.lossTime = 0
 	h.lostPackets.Reset()
 	if h.wireLoss != nil {
 		*h.wireLoss = wireLossEstimator{}
@@ -1549,6 +1561,17 @@ func (h *sentPacketHandler) CongestionRandLossEst() float64 {
 		return rCC.RandLossEst()
 	}
 	return -1
+}
+
+// CongestionMinRTT returns the congestion controller's windowed MinRTT (which tracks
+// upward base-RTT routing shifts via ProbeRTT), falling back to rttStats.MinRTT().
+func (h *sentPacketHandler) CongestionMinRTT() time.Duration {
+	if mCC, ok := h.getCongestionControl().(interface{ MinRTT() time.Duration }); ok {
+		if m := mCC.MinRTT(); m > 0 {
+			return m
+		}
+	}
+	return h.rttStats.MinRTT()
 }
 
 func (h *sentPacketHandler) flushWireLossRate() {

@@ -1648,7 +1648,31 @@
           <tr><td><strong>极端 70% 丢包</strong></td><td class="wrap">70% 丢包 + 15% 乱序(200) + 5% 重复包（连续 20,000 个源包）</td><td class="num hi-green">100.000%（20,000 / 20,000）</td><td>通过</td></tr>
           <tr><td><strong>200 万包长跑耐力</strong></td><td class="wrap">100 万包 @ 15% 丢包 + 100 万包 @ 40% 丢包，监测常驻堆内存</td><td class="num hi-green">100.000% &amp; 100.000% · 常驻堆 1.55–2.05 MB</td><td>通过</td></tr>
           <tr><td><strong>边界与异常安全</strong></td><td class="wrap">32 位序号溢出回绕（跨越 2<sup>32</sup>）/ 畸形包与 ±50,000 乱序野包攻击 / 超预算 35% 丢包平滑降级</td><td class="num hi-green">100.0% 回绕 · 0 崩溃 · 64.4% 直达</td><td>通过</td></tr>
-          <tr><td><strong>SIMD 编解码速度</strong></td><td class="wrap">1,400B 载荷，ARM64 NEON 汇编查表乘加（1 / 4 / 8 核，含 AMD64 SSSE3/AVX2 与纯 Go 回退）</td><td class="num hi-cyan">10%: 单核编 23.3 / 解 25.5G · 8 核 59.7 Gbps；50%: 8 核 17.7 Gbps</td><td>通过</td></tr>
+          <tr><td><strong>SIMD 编解码速度</strong></td><td class="wrap">1,400B 载荷，ARM64 NEON 汇编查表乘加（1 / 4 / 8 核，含 AMD64 SSSE3/AVX2 与纯 Go 回退）</td><td class="num hi-cyan">NEON GFMul 436G / GFMac 360G / XOR 543G · 单核编 22.8–119.4 / 解 27.2–121.3 Gbps</td><td>通过</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.4 S1–S12 协议状态机、控制环、公平性、HTTP/3 与对抗安全压测矩阵</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>套件</th>
+            <th>极端压测内容</th>
+            <th class="num">实测指标（BBRv3 + 自适应 FEC）</th>
+            <th>结论</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>S1 · 路由 RTT 跃迁</strong></td><td class="wrap">40s 多轮 <code>ProbeRTT</code> + 底层路由基线由 <code>50ms/1%</code> 永久跃迁至 <code>220ms/20%</code></td><td class="num hi-green">MinRTT 50→220ms · c: 0.04→0.39 · 稳态 78.8–80.5M (82.1%–83.8% Sh)</td><td>8/8 通过</td></tr>
+          <tr><td><strong>S2 · 满队列后入流</strong></td><td class="wrap">满载 <code>120M/60ms</code> FIFO 队列中途加入后入流（0% 无线丢包）</td><td class="num hi-green">Jain 0.913–0.993 · c=0.030 · 倍率 1.06×</td><td>5/5 通过</td></tr>
+          <tr><td><strong>S3 · CoDel+ECN+丢包</strong></td><td class="wrap">RFC 8289 CoDel AQM + 真实 <code>ECN-CE</code> 标记 + 15% 无线随机丢包</td><td class="num hi-green">1.3M → 94.4 Mbps (72.6×) · sRTT 102–107ms</td><td>通过</td></tr>
+          <tr><td><strong>S4–S7 · QUIC 状态机</strong></td><td class="wrap">握手 30% 丢包 + 0-RTT 票据校验、DPLPMTUD 动态收缩、高频 KeyUpdate + 4 次 NAT 漂移、32KB 流控 + <code>RESET_STREAM_AT</code></td><td class="num hi-green">20/20 握手 · MTU 1389→1205B · 6MB 零损坏 · 6/6 前缀精确</td><td>全通过</td></tr>
+          <tr><td><strong>S8 · HTTP/3 栈压测</strong></td><td class="wrap">AI SSE 200 Token @ 20% 丢包、72 并发 QPACK + 25% 取消风暴、RFC 9297 H3 Datagram</td><td class="num hi-cyan">SSE P99: 725.7 → 125.0ms (5.81×) · 240/240 回显 0 重复</td><td>通过</td></tr>
+          <tr><td><strong>S9 · 500 连接多租户</strong></td><td class="wrap">500 并发连接风暴（250 FEC + 250 普通 @ 10% 丢包）内存与协程审计</td><td class="num hi-green">500/500 完成 · GoroutineDelta = +0 (2→2)</td><td>通过</td></tr>
+          <tr><td><strong>S10 · 16 流 &amp; 跨 RTT</strong></td><td class="wrap">16 流竞争（12ms 浅缓冲 / 80ms 深缓冲 + 10% 丢包）+ <code>20ms vs 160ms</code> 8:1 跨 RTT CoDel+ECN</td><td class="num hi-green">16 流 Jain 0.952 / 0.948 · 8:1 跨 RTT Jain 0.989</td><td>10/10 通过</td></tr>
+          <tr><td><strong>S11–S12 · 安全与内核</strong></td><td class="wrap">伪造乐观 <code>FEC_RECOVERED</code> 防御、11 类内层违规帧攻击、最小堆事件轮 + 真实内核 <code>*net.UDPConn</code> OOB</td><td class="num hi-green">100% PROTOCOL_VIOLATION 拦截 · 内核 OOB 367.4 Mbps</td><td>通过</td></tr>
         </tbody>
       </table>
     </div>
@@ -1656,9 +1680,9 @@
 
   <!-- SECTION 8: BUGS -->
   <section id="sec8">
-    <h2><span class="sec-num">8</span>压测中定位并修复的 10 个工程问题</h2>
+    <h2><span class="sec-num">8</span>压测中定位并修复的 12 类工程与安全问题</h2>
     <p>
-      这套系统能够稳定通过 6 秒长时长稳态测试与 200 万包耐力测试，源于在持续压力测试中逐一定位并修复了以下 10 个深层工程问题：
+      这套系统能够稳定通过 6 秒长时长稳态测试、<code>S1</code>–<code>S12</code> 全矩阵压测与 200 万包耐力测试，源于在持续压力测试中逐一定位并修复了以下 12 类深层工程与协议安全问题：
     </p>
 
     <div class="bug-card">
@@ -1711,6 +1735,18 @@
       <p><strong>现象与根因</strong>：视频会议重突发模型（Gilbert-Elliott：平稳态丢包 1%，干扰态突升至 50%，长期均值约 7.8%）经常连续数十个包处于平稳态。仅依赖平均丢包率时，估测值会在平稳期下探至约 4%，随后遭遇 50% 干扰突发时因修复包不足而回退一次 <code>1.375× RTT</code>（+275 ms）QUIC 重传，导致 3 阶段网页瀑布流 P95/P99 升至 1,037 ms。<br/>
       <strong>解决方案</strong>：在 <code>wireLossEstimator</code> 中新增零分配的超额突发方差 <code>burstExcess()</code>，从两个维度将阵发突发从均匀随机丢包中分离——一是 64 包窗口间超出二项分布理论方差的宏观波动，二是丢失包号相邻成簇（<code>PN−1</code> 同时丢失）的微观聚集度，并以同款 <code>w_rand²</code> 与限速器解耦机制并入设计丢包率 <code>ε_design</code>（对均匀随机丢包与 0% 无损链路自动归零）。修复后 GE4 Heavy 3 阶段网页瀑布流（连续加载 100 次）P95/P99 降至 <strong>623.4 / 658.2 ms</strong>（仅高于 600 ms 3-RTT 物理下限 23–58 ms），与人工预设的固定参数基本持平。</p>
     </div>
+
+    <div class="bug-card">
+      <h4>问题 11：ECN 拥塞转发缺失、路由跃迁死锁、受窗高 RTT 采样归零与跨 RTT <code>ecnAlpha</code> 衰减偏置（S1–S3, S6, S10）</h4>
+      <p><strong>现象与根因</strong>：① <code>sentPacketHandler</code> 在收到 ECN-CE 时调用 <code>OnCongestionEvent</code> 而非 <code>OnECNCongestionEvent</code>，导致 FEC 模式下 ECN 退避失效，且 <code>bbrv3_sender</code> 在 ECN 轮次错误清零无线丢包补偿；② 路由基线 RTT 上跳后 <code>recentMaxQ</code> 与旧路径 <code>inflightHi</code> 未重定标；③ <code>idleGapThresh</code> 与 <code>minSampleDur</code> 同为 <code>minRTT/2</code>，导致受窗高 RTT 流每轮在攒够采样时长前被误判空闲归零；④ <code>ecnAlpha</code> 按轮次而非壁钟衰减使 20 ms 流比 160 ms 流快 8 倍软化退避；⑤ 上游 <code>lossDetectionTime</code> 在路径探测超时早于 <code>lossTime</code> 时回落至过期 <code>ptoTime</code> 引发 100% CPU 空转。<br/>
+      <strong>解决方案</strong>：打通 <code>OnECNCongestionEvent</code> 并保持无线丢包补偿与 ECN 正交、在 <code>ProbeRTT</code> 路由上跳时重定标 <code>recentMaxQ</code> 并释放旧路径上界、区分真实应用空闲与 1-RTT 窗口回程等待、按 <code>minRTT / 25ms</code> 对齐壁钟 <code>ecnAlpha</code> 收敛速度并引入 Chiu-Jain 加性均衡项，同时修复 <code>sentPacketHandler</code> 路径探测定时器分支。</p>
+    </div>
+
+    <div class="bug-card">
+      <h4>问题 12：乐观伪造 <code>FEC_RECOVERED</code> 确认攻击与加密内层违规帧注入（S4B, S11）</h4>
+      <p><strong>现象与根因</strong>：恶意对端可在发送端尚未发出覆盖序号 <code>seq</code> 的任何 <code>FEC_REPAIR</code> 修复帧前，抢先伪造 <code>0xfe03</code>（<code>FEC_RECOVERED</code>）帧骗取发送端提前释放 <code>bytesInFlight</code> 并取消重传；同时需防范恢复载荷中夹带 <code>ACK</code>、<code>CONNECTION_CLOSE</code>、<code>PATH_CHALLENGE</code>、空 <code>FEC_SOURCE</code>，以及 <code>0-RTT</code> 会话票据遗漏 <code>EnableFEC</code> 校验。<br/>
+      <strong>解决方案</strong>：在 <code>fecController.PopRepair()</code> 严格追踪已发送修复帧覆盖上界 <code>maxRepairedSeq</code>，<code>LookupValidPN(seq)</code> 对一切未覆盖序号立即返回 <code>PROTOCOL_VIOLATION</code> 断连；在 <code>handleFramesWithFECFlag</code> 拦截内层违规帧与空源帧；并在会话票据序列化与 <code>ValidFor0RTT</code> / <code>ValidForUpdate</code> 中持久化校验 <code>EnableFEC</code>。</p>
+    </div>
   </section>
 
   <!-- SECTION 9: CODE & LIMITS -->
@@ -1726,7 +1762,8 @@
           <li><code>internal/wire/fec_frame.go</code>, <code>frame_type.go</code>, <code>frame_parser.go</code>, <code>transport_parameters.go</code> — <code>0xff0f</code> 握手协商与 <code>0xfe01/0xfe02/0xfe03</code> 加密帧</li>
           <li><code>internal/congestion/bbrv3_sender.go</code> — IETF BBRv3 拥塞控制（<code>Drain 0.35</code>、<code>ProbeBW_DOWN 0.90</code>、15% headroom、指数 <code>ProbeUp</code>、随机化 <code>ProbeCruise</code>、L4S <code>ecnAlpha</code>、解耦 <code>randLossEst</code>、0ms Policer 检测与 <code>1.10×</code> 温和探测、<code>ProbeBW_UP</code> 轮中提前退出）</li>
           <li><code>internal/ackhandler/sent_packet_handler.go</code>, <code>wire_loss.go</code>, <code>sent_packet_history.go</code> — <code>MarkFECRecovered</code>、Dormant-FEC 快重传、ACK-Gap 实时物理丢包、活跃窗口 EWMA 融合、等效样本量 <code>N_eff</code> 与超额突发方差 <code>burstExcess</code></li>
-          <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 密钥导出、队列/Policer 解耦 <code>randLossEst</code> + <code>burstExcessEst</code>、单侧 0.5σ UCB 冗余调度、突发定时器与统计计数</li>
+          <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 密钥导出、队列/Policer 解耦 <code>randLossEst</code> + <code>burstExcessEst</code>、<code>LookupValidPN</code> 防投毒校验、单侧 0.5σ UCB 冗余调度、突发定时器与统计计数</li>
+          <li><code>braid_sim_harness_test.go</code>, <code>braid_control_loop_stress_test.go</code>, <code>braid_state_machine_stress_test.go</code>, <code>braid_scale_and_fairness_stress_test.go</code>, <code>braid_adversarial_security_test.go</code>, <code>http3/braid_http3_stress_test.go</code> — <code>S1</code>–<code>S12</code> 全栈控制环、状态机、多流公平性、HTTP/3 与安全对抗压测套件</li>
         </ul>
       </div>
       <div class="card">

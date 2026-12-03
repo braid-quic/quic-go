@@ -103,7 +103,24 @@ Inspect runtime FEC counters via `conn.ConnectionStats()`:
 | **1,000 Interactive Messages P99 (1% / 10% / 20% / 40% / GE4)** | 312.3 / 711.2 / 836.2 / 1,908.3 / 567.4 ms | **292.6 / 368.3 / 364.4 / 508.4 / 326.0 ms** | 1% beats no-FEC at every quantile; 40% P99 cut 1,208 → 508 ms; 0% lossless P99 100.7 ms |
 | **60fps 4 KB Video P99 (20% / 40% / GE4) & VoIP Smoothness** | 1,010 / 1,626 / 730 ms | **233.8 / 600.5 / 218.0 ms** (Control: 210.7 / 235.1 ms) | 92.3%–99.3% zero-retx; VoIP 7.5→8.5→150ms ratio 1.84×→2.16×→6.11× (zero cliff) |
 | **3-Stage Web Waterfall & HTTP/3 Mixed Traffic P99 (10% / 20% / GE4)** | Waterfall 1,426 / 1,757 / 1,521 ms; HTTP/3 13,553 / 12,203 ms | **Waterfall P99 633 / 631 / 647 ms; HTTP/3 452 / 755 ms** | **2.25×–2.78×** faster waterfall P99 (N=100); **16.2×–30.0×** faster HTTP/3 P99 |
-| **SIMD Codec Throughput & 2M-Packet Endurance (ARM64 NEON)** | - | **1-Core Enc 23.3 / Dec 25.5 Gbps; 8-Core E2E 59.7 Gbps (10% loss)** | 50% loss 8-Core 17.7 Gbps; 2M pkts 100.000% recovery, 0 byte errors; **1.55–2.01 MB** heap |
+| **SIMD Codec Throughput & 2M-Packet Endurance (ARM64 NEON)** | - | **1-Core Enc 22.8–119.4 / Dec 27.2–121.3 Gbps; NEON GFMul 436G / GFMac 360G / XOR 543 Gbps** | `0 allocs/op`; 2M pkts 100.000% recovery, 0 byte errors; **1.55–2.01 MB** heap |
+
+### S1–S12 Protocol State-Machine, Control-Loop, Fairness, HTTP/3 & Adversarial Security Matrix
+
+| Suite | Stress Dimension & Conditions | Verified Result (`EnableBBRv3 + EnableFEC`) |
+| :--- | :--- | :--- |
+| **S1** | 40s Multi-`ProbeRTT` + Permanent Route Base-RTT Step-Up (`50ms/1% → 220ms/20%`) | Windowed `MinRTT` tracks `50ms → 220ms`, redundancy `c: 0.04 → 0.39`, steady **78.8–80.5 Mbps (82.1%–83.8% Shannon)** |
+| **S2** | Late-Comer Joining Saturated `120M / 60ms` Tail-Drop FIFO (`0%` wireless loss) | Fair convergence **Jain = 0.913–0.993** (`Agg = 103.9M`), dormant floor `c = 0.030`, wire ratio `1.06×` |
+| **S3** | RFC 8289 CoDel AQM + Real `ECN-CE` Marking + `15%` Wireless Loss (`150M / 100ms`) | Plain BBRv3 `1.3 Mbps` → **Braid-Auto 94.4 Mbps (`72.6×` speedup)**, mean `sRTT = 102–107 ms` (+2–7 ms queue) |
+| **S4** | `skipInitial=0` `30%` Bi-Dir Handshake Loss + `0-RTT` Accept / Reject / `EnableFEC` Ticket Guard | `20/20` handshakes pass; `0-RTT` resumption & `Err0RTTRejected → NextConnection()` fallback pass cleanly |
+| **S5** | Active DPLPMTUD Probing + Mid-Stream Path MTU Shrinkage (`1450B → 1250B`) | Max payload adapts `1158B → 1389B → 1205B` with `24B` FEC headroom; bi-dir SHA-256 verified |
+| **S6** | Frequent TLS 1.3 `KeyUpdate` (every 45 pkts) + 4 Passive NAT Rebindings (`20%/15%` loss) | 6 MB bi-dir SHA-256 pass (1,235 FEC recoveries); fixed upstream `sentPacketHandler` path-probe + `lossTime` busy-spin |
+| **S7** | Tight `32KB/64KB` Flow-Control Backpressure + `RESET_STREAM_AT` (`25%` bi-dir loss) | `6/6` full streams + `6/6` reliable-prefix resets delivered accurately with zero deadlocks |
+| **S8** | HTTP/3 AI SSE Streaming (`20%` loss), 72-Req QPACK + `25%` Cancel Storm, RFC 9297 H3 Datagrams | SSE Token **P99 cut `725.7 ms → 125.0 ms` (`5.81×` faster)**; `54/54` QPACK pass; `240/240` H3 Datagram echo with **0 duplicates** |
+| **S9** | 500-Connection Multi-Tenant Churn (`250` FEC + `250` Plain @ `10%` loss) Leak Audit | `500/500` completed; post-close **`GoroutineDelta = +0 (2 → 2)`**, zero leaked timers |
+| **S10** | 16-Flow Competition (`12ms` Shallow & `80ms` Deep FIFO + `10%` loss) & `20ms vs 160ms` 8:1 Cross-RTT | 16-flow Shallow **Jain = 0.952**, Deep **Jain = 0.948**; 8:1 Cross-RTT `Near=66.7M / Far=54.2M` (**Jain = 0.989**) |
+| **S11** | Optimistic `FEC_RECOVERED` Spoofing Defense + 11 Forbidden/Malformed Inner Vectors + `32,768` Ring Wrap | Uncovered seqs & inner `ACK`/`CONNECTION_CLOSE`/`PATH_CHALLENGE`/nested FEC 100% rejected with `PROTOCOL_VIOLATION`, 0 panics |
+| **S12** | `container/heap` Min-Heap Event-Wheel Simulator + Real Kernel `*net.UDPConn` OOB ECN/DF/DPLPMTUD | Zero per-packet timer storms; real kernel OOB socket **367.4 Mbps**, `FECController` hot path `335.7 ns/op (0 allocs)` |
 
 ---
 
@@ -119,11 +136,16 @@ go test -v -race -count=1 -run "TestFEC|TestPackFEC|TestConfig" .
 # 3. Full 250M/200ms sustained, P99 latency, web waterfall, shared-bottleneck fairness, and wireless burst suites (run without -race for accurate timing)
 go test -v -count=1 -timeout 25m -run "TestBraid_E|TestStressVar_|TestBurst_|TestP99_|TestLFN|TestStressMatrix" .
 
-# 4. ChromeParrot and Datagram integration tests
+# 4. S1-S12 control-loop, state-machine, N-flow fairness, HTTP/3, and adversarial security suites (-race supported)
+go test -v -race -count=1 -run "TestS1_|TestS2_|TestS3_|TestS4_|TestS5_|TestS6_|TestS7_|TestS11_|TestS12_" .
+go test -v -race -count=1 -run "TestS8_" ./http3
+go test -v -count=1 -run "TestS9_|TestS10_" .
+
+# 5. ChromeParrot and Datagram integration tests
 go test -count=1 ./integrationtests/self -run "TestChromeParrot|TestDatagram"
 
-# 5. GF(2^8) SIMD vs purego benchmarks
-go test -bench=BenchmarkGF256 -benchmem ./internal/fec/...
+# 6. GF(2^8) SIMD vs purego benchmarks
+go test -bench=. -benchmem ./internal/fec/...
 go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
 ```
 
@@ -141,7 +163,8 @@ go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
 - `internal/ackhandler/sent_packet_handler.go`, `wire_loss.go`, `wire_loss_test.go`, `sent_packet_history.go` — `MarkFECRecovered`, dormant-FEC fast retransmit, ACK-gap physical wire-loss estimator, active-window EWMA blending, `N_eff`, and `burstExcess` excess burst variance
 - `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC connection integration, `ActivateFEC()`, `UseBBRv3`, queue/policer-decoupled `randLossEst` + `burstExcessEst`, one-sided `0.5σ` UCB sizing, and stats
 - `fec_chrome_parrot_test.go`, `fec_e2e_test.go`, `fec_packer_test.go`, `fec_controller_test.go` — E2E and `ChromeParrot` integration tests
-- `braid_e2e_stress_test.go`, `braid_stress_variants_test.go`, `fec_burst_browsing_test.go`, `fec_p99_latency_stress_test.go`, `fec_lfn_250m_200ms_test.go`, `fec_comprehensive_stress_test.go` — Full-scenario E2E stress test suites (skipped under `-short`)
+- `braid_e2e_stress_test.go`, `braid_stress_variants_test.go`, `braid_audit_controls_test.go`, `fec_burst_browsing_test.go`, `fec_p99_latency_stress_test.go`, `fec_lfn_250m_200ms_test.go`, `fec_comprehensive_stress_test.go` — Full-scenario E2E and control-group audit suites (skipped under `-short`)
+- `braid_sim_harness_test.go`, `braid_control_loop_stress_test.go`, `braid_state_machine_stress_test.go`, `braid_scale_and_fairness_stress_test.go`, `braid_adversarial_security_test.go`, `http3/braid_http3_stress_test.go`, `scripts/macos_dummynet_stress.sh` — `S1`–`S12` min-heap link simulator, control-loop, QUIC state-machine, 500-conn churn, 16-flow & cross-RTT fairness, HTTP/3, and adversarial security stress suites
 
 ---
 

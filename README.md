@@ -103,7 +103,24 @@ conn.UseBBRv3(false)
 | **1,000 条交互消息 P99 延迟（1% / 10% / 20% / 40% / GE4）** | 312.3 / 711.2 / 836.2 / 1,908.3 / 567.4 ms | **292.6 / 368.3 / 364.4 / 508.4 / 326.0 ms** | 1% 丢包全分位优于无 FEC；40% P99 由 1,208 降至 508 ms；0% 无损 P99 100.7 ms |
 | **60fps 4 KB 实时视频帧 P99（20% / 40% / GE4）& VoIP 平滑性** | 1,010 / 1,626 / 730 ms | **233.8 / 600.5 / 218.0 ms**（Control 组 210.7 / 235.1 ms） | 92.3%–99.3% 免重传；VoIP 7.5→8.5→150ms 倍率 1.84×→2.16×→6.11×（无悬崖） |
 | **模拟 3 阶段网页瀑布流 & HTTP/3 混合流量 P99（10% / 20% / GE4）** | 瀑布流 1,426 / 1,757 / 1,521 ms；HTTP/3 13,553 / 12,203 ms | **瀑布流 P99 633 / 631 / 647 ms；HTTP/3 452 / 755 ms** | 瀑布流 P99 提速 **2.25×–2.78×**（N=100）；HTTP/3 混合流 P99 提速 **16.2×–30.0×** |
-| **编解码算力与 200 万包耐力（ARM64 NEON SIMD）** | - | **单核编 23.3 / 解 25.5 Gbps；8 核聚合 59.7 Gbps（10% 丢包）** | 50% 丢包 8 核 17.7 Gbps；200 万包 100.000% 恢复、0 损坏；常驻堆 **1.55–2.01 MB** |
+| **编解码算力与 200 万包耐力（ARM64 NEON SIMD）** | - | **单核编 22.8–119.4 / 解 27.2–121.3 Gbps；NEON GFMul 436G / GFMac 360G / XOR 543 Gbps** | `0 allocs/op`；200 万包 100.000% 恢复、0 损坏；常驻堆 **1.55–2.01 MB** |
+
+### S1–S12 协议状态机、控制环、公平性、HTTP/3 与对抗安全压测矩阵
+
+| 套件 | 压测维度与极端条件 | 实测结果（`EnableBBRv3 + EnableFEC`） |
+| :--- | :--- | :--- |
+| **S1** | 40s 多轮 `ProbeRTT` + 底层路由基线 RTT 永久跃迁（`50ms/1% → 220ms/20%`） | 窗口 `MinRTT` 自动追随 `50ms → 220ms`，冗余 `c: 0.04 → 0.39`，稳态 **78.8–80.5 Mbps（82.1%–83.8% 香农）** |
+| **S2** | 满载 `120M / 60ms` FIFO 队列中途加入后入流（0% 无线丢包） | 双流收敛 **Jain = 0.913–0.993**（总吞吐 103.9M），冗余维持休眠下界 `c = 0.030`、线缆倍率 `1.06×` |
+| **S3** | RFC 8289 CoDel AQM + 真实 `ECN-CE` 标记 + 15% 无线随机丢包（`150M / 100ms`） | 普通 BBRv3 `1.3 Mbps` → **Braid-Auto 94.4 Mbps（72.6× 提速）**，平均 `sRTT = 102–107 ms`（排队仅 +2–7 ms） |
+| **S4** | `skipInitial=0` 握手期 30% 双向丢包 + `0-RTT` 恢复 / 拒绝 / `EnableFEC` 票据一致性校验 | `20/20` 握手 100% 成功；`0-RTT` 恢复激活与 `Err0RTTRejected → NextConnection()` 回退全部零死锁通过 |
+| **S5** | 主动 DPLPMTUD 探测 + 传输中途链路 MTU 骤缩（`1450B → 1250B`） | 最大载荷 `1158B → 1389B → 1205B` 动态收敛，预留 `24B` FEC 头余量，双向 SHA-256 零损坏 |
+| **S6** | 每 45 包高频 TLS 1.3 `KeyUpdate` + 4 次被动 NAT 端口漂移（20%/15% 双向丢包） | 6 MB 双向 SHA-256 通过（救回 1,235 包），并修复上游 `sentPacketHandler` 路径探测与 `lossTime` 定时器空转漏洞 |
+| **S7** | `32KB/64KB` 紧缩流控反压 + `RESET_STREAM_AT` 可靠前缀重置（25% 双向丢包） | `6/6` 全量流与 `6/6` 可靠前缀流全部精确送达，零流控死锁 |
+| **S8** | HTTP/3 AI SSE 流式输出（20% 丢包）、72 并发 QPACK + 25% 取消风暴、RFC 9297 H3 Datagram | SSE Token **P99 由 725.7 ms 降至 125.0 ms（5.81× 提速）**；QPACK `54/54` 完成；H3 Datagram `240/240` 回显且 **0 重复包** |
+| **S9** | 500 并发多租户连接风暴（250 FEC + 250 普通，10% 丢包）内存与协程泄漏审计 | `500/500` 全部完成，关闭回收后 **`GoroutineDelta = +0 (2 → 2)`**，定时器零泄漏 |
+| **S10** | 16 流竞争（`12ms` 浅缓冲 / `80ms` 深缓冲 + 10% 丢包）& `20ms vs 160ms` 8:1 跨 RTT 竞争 | 16 流浅缓冲 **Jain = 0.952**、深缓冲 **Jain = 0.948**；8:1 跨 RTT `Near=66.7M / Far=54.2M`（**Jain = 0.989**） |
+| **S11** | 伪造乐观 `FEC_RECOVERED` 投毒防御 + 11 类加密内层违规/空帧攻击 + `32,768` 环回绕与洪泛 | 未覆盖序号与内层 `ACK`/`CONNECTION_CLOSE`/`PATH_CHALLENGE`/嵌套 FEC 100% 触发 `PROTOCOL_VIOLATION` 拦截，0 panic |
+| **S12** | `container/heap` 最小堆事件轮模拟器 + 真实内核 `*net.UDPConn` OOB ECN/DF/DPLPMTUD | 消除逐包 `time.AfterFunc` 协程风暴；真实内核 OOB socket 实测 **367.4 Mbps**，`FECController` 热路径 `335.7 ns/op (0 allocs)` |
 
 ---
 
@@ -119,11 +136,16 @@ go test -v -race -count=1 -run "TestFEC|TestPackFEC|TestConfig" .
 # 3. 完整 250M/200ms 稳态、P99 延迟、网页瀑布流、共享瓶颈公平性与无线突发全场景压测（耗时较长，建议不加 -race）
 go test -v -count=1 -timeout 25m -run "TestBraid_E|TestStressVar_|TestBurst_|TestP99_|TestLFN|TestStressMatrix" .
 
-# 4. ChromeParrot 与 Datagram 集成测试
+# 4. S1-S12 协议控制环、状态机、多流公平性、HTTP/3 与对抗安全压测套件（支持 -race）
+go test -v -race -count=1 -run "TestS1_|TestS2_|TestS3_|TestS4_|TestS5_|TestS6_|TestS7_|TestS11_|TestS12_" .
+go test -v -race -count=1 -run "TestS8_" ./http3
+go test -v -count=1 -run "TestS9_|TestS10_" .
+
+# 5. ChromeParrot 与 Datagram 集成测试
 go test -count=1 ./integrationtests/self -run "TestChromeParrot|TestDatagram"
 
-# 5. GF(2^8) SIMD vs purego 基准测试
-go test -bench=BenchmarkGF256 -benchmem ./internal/fec/...
+# 6. GF(2^8) SIMD vs purego 基准测试
+go test -bench=. -benchmem ./internal/fec/...
 go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
 ```
 
@@ -141,7 +163,8 @@ go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
 - `internal/ackhandler/sent_packet_handler.go`, `wire_loss.go`, `wire_loss_test.go`, `sent_packet_history.go` — `MarkFECRecovered`、Dormant-FEC 快重传、ACK-Gap 实时物理丢包、活跃窗口 EWMA 融合、等效样本量 `N_eff` 与超额突发方差 `burstExcess`
 - `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC 连接集成、`ActivateFEC()`、`UseBBRv3`、队列/Policer 解耦 `randLossEst` + `burstExcessEst` + 单侧 `0.5σ` UCB 置信上界与统计指标
 - `fec_chrome_parrot_test.go`, `fec_e2e_test.go`, `fec_packer_test.go`, `fec_controller_test.go` — 端到端与 `ChromeParrot` 集成测试
-- `braid_e2e_stress_test.go`, `braid_stress_variants_test.go`, `fec_burst_browsing_test.go`, `fec_p99_latency_stress_test.go`, `fec_lfn_250m_200ms_test.go`, `fec_comprehensive_stress_test.go` — 6 套全场景端到端压测套件（`-short` 自动跳过）
+- `braid_e2e_stress_test.go`, `braid_stress_variants_test.go`, `braid_audit_controls_test.go`, `fec_burst_browsing_test.go`, `fec_p99_latency_stress_test.go`, `fec_lfn_250m_200ms_test.go`, `fec_comprehensive_stress_test.go` — 全场景端到端与控制组审计压测套件（`-short` 自动跳过）
+- `braid_sim_harness_test.go`, `braid_control_loop_stress_test.go`, `braid_state_machine_stress_test.go`, `braid_scale_and_fairness_stress_test.go`, `braid_adversarial_security_test.go`, `http3/braid_http3_stress_test.go`, `scripts/macos_dummynet_stress.sh` — `S1`–`S12` 最小堆链路模拟器、控制环、QUIC 状态机、500 连接多租户、16 流与跨 RTT 公平性、HTTP/3 及安全对抗压测套件
 
 ---
 

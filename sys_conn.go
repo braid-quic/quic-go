@@ -50,6 +50,9 @@ type OOBCapablePacketConn interface {
 var _ OOBCapablePacketConn = &net.UDPConn{}
 
 func wrapConn(pc net.PacketConn, disableGSO bool) (rawConn, error) {
+	if rc, ok := pc.(rawConn); ok {
+		return rc, nil
+	}
 	_ = setReceiveBuffer(pc)
 	_ = setSendBuffer(pc)
 

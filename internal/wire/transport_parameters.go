@@ -535,6 +535,11 @@ func (p *TransportParameters) MarshalForSessionTicket(b []byte) []byte {
 		b = quicvarint.Append(b, uint64(resetStreamAtParameterID))
 		b = quicvarint.Append(b, 0)
 	}
+	// braid_enable_fec
+	if p.EnableFEC {
+		b = quicvarint.Append(b, uint64(enableFECParameterID))
+		b = quicvarint.Append(b, 0)
+	}
 	return b
 }
 
@@ -558,6 +563,9 @@ func (p *TransportParameters) ValidFor0RTT(saved *TransportParameters) bool {
 	if saved.EnableResetStreamAt && !p.EnableResetStreamAt {
 		return false
 	}
+	if saved.EnableFEC && !p.EnableFEC {
+		return false
+	}
 	return p.InitialMaxStreamDataBidiLocal >= saved.InitialMaxStreamDataBidiLocal &&
 		p.InitialMaxStreamDataBidiRemote >= saved.InitialMaxStreamDataBidiRemote &&
 		p.InitialMaxStreamDataUni >= saved.InitialMaxStreamDataUni &&
@@ -574,6 +582,9 @@ func (p *TransportParameters) ValidForUpdate(saved *TransportParameters) bool {
 		return false
 	}
 	if saved.EnableResetStreamAt && !p.EnableResetStreamAt {
+		return false
+	}
+	if saved.EnableFEC && !p.EnableFEC {
 		return false
 	}
 	return p.ActiveConnectionIDLimit >= saved.ActiveConnectionIDLimit &&

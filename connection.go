@@ -1970,6 +1970,8 @@ func (c *Conn) handleFramesWithFECFlag(
 	var skipHandling bool
 	var fecRecovered [][]byte
 	var sawFECSource bool
+	var sawFrameAfterFECSource bool
+	var sawNonPaddingFrame bool
 
 	for len(data) > 0 {
 		frameType, l, err := c.frameParser.ParseType(data, encLevel)
@@ -1982,6 +1984,10 @@ func (c *Conn) handleFramesWithFECFlag(
 			return false, false, nil, err
 		}
 		data = data[l:]
+		sawNonPaddingFrame = true
+		if sawFECSource {
+			sawFrameAfterFECSource = true
+		}
 
 		if ackhandler.IsFrameTypeAckEliciting(frameType) {
 			isAckEliciting = true
@@ -2021,8 +2027,15 @@ func (c *Conn) handleFramesWithFECFlag(
 			if skipHandling {
 				continue
 			}
-			wire.LogFrame(c.logger, ackFrame, false)
-			handleErr = c.handleAckFrame(ackFrame, encLevel, rcvTime)
+			if isFECRecovered {
+				handleErr = &qerr.TransportError{
+					ErrorCode:    qerr.ProtocolViolation,
+					ErrorMessage: "ACK frame inside FEC-recovered payload",
+				}
+			} else {
+				wire.LogFrame(c.logger, ackFrame, false)
+				handleErr = c.handleAckFrame(ackFrame, encLevel, rcvTime)
+			}
 		} else if frameType.IsDatagramFrameType() {
 			datagramFrame, l, err := c.frameParser.ParseDatagramFrame(frameType, data, c.version)
 			if err != nil {
@@ -2107,19 +2120,31 @@ func (c *Conn) handleFramesWithFECFlag(
 						CongestionPolicerActive() bool
 						CongestionFreezeFECUp() bool
 						CongestionRandLossEst() float64
+						CongestionMinRTT() time.Duration
 						SetFECDormant(bool)
 					}); ok {
 						for _, seq := range ff.Seqs {
-							if pn, found := c.fec.LookupPN(seq); found {
+							pn, found, valid := c.fec.LookupValidPN(seq)
+							if !valid {
+								handleErr = &qerr.TransportError{
+									ErrorCode:    qerr.ProtocolViolation,
+									ErrorMessage: "optimistic or out-of-range FEC_RECOVERED sequence",
+								}
+								break
+							}
+							if found {
 								if fecAck.MarkFECRecovered(pn, rcvTime) {
 									c.fec.retransmissionsSaved.Add(1)
 								}
 							}
 						}
+						if handleErr != nil {
+							break
+						}
 						wl, nEff := fecAck.WireLossRateAndSamples()
 						red := c.fec.UpdateObservedLoss(
 							wl, nEff, fecAck.WireLossBurstExcess(),
-							c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT(),
+							c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), fecAck.CongestionMinRTT(),
 							fecAck.CongestionPolicerActive(), fecAck.CongestionFreezeFECUp(), fecAck.CongestionRandLossEst(),
 						)
 						if red >= 0 {
@@ -2145,15 +2170,35 @@ func (c *Conn) handleFramesWithFECFlag(
 		}
 	}
 
+	if handleErr == nil {
+		if sawFECSource && !sawFrameAfterFECSource {
+			handleErr = &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "FEC_SOURCE frame without protected payload frames",
+			}
+		} else if isFECRecovered && !sawNonPaddingFrame {
+			handleErr = &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "empty FEC-recovered payload",
+			}
+		}
+	}
+
 	if log != nil {
 		log(frames)
-		if handleErr != nil {
-			return false, false, nil, handleErr
-		}
+	}
+	if handleErr != nil {
+		return false, false, nil, handleErr
 	}
 
 	// Deliver any lost 1-RTT packet frames recovered by encrypted FEC immediately.
 	for _, recPayload := range fecRecovered {
+		if len(recPayload) == 0 {
+			return false, false, nil, &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "empty FEC-recovered payload",
+			}
+		}
 		if _, _, _, recErr := c.handleFramesWithFECFlag(recPayload, protocol.ConnectionID{}, protocol.Encryption1RTT, nil, rcvTime, true); recErr != nil {
 			return false, false, nil, recErr
 		}
@@ -2193,7 +2238,14 @@ func (c *Conn) handleFrameWithFECFlag(
 	case *wire.CryptoFrame:
 		err = c.handleCryptoFrame(frame, encLevel, rcvTime)
 	case *wire.ConnectionCloseFrame:
-		err = c.handleConnectionCloseFrame(frame)
+		if isFECRecovered {
+			err = &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "CONNECTION_CLOSE frame inside FEC-recovered payload",
+			}
+		} else {
+			err = c.handleConnectionCloseFrame(frame)
+		}
 	case *wire.ResetStreamFrame:
 		err = c.streamsMap.HandleResetStreamFrame(frame, rcvTime)
 	case *wire.MaxDataFrame:
@@ -2210,7 +2262,14 @@ func (c *Conn) handleFrameWithFECFlag(
 		err = c.streamsMap.HandleStopSendingFrame(frame)
 	case *wire.PingFrame:
 	case *wire.PathChallengeFrame:
-		pathChallenge = frame
+		if isFECRecovered {
+			err = &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "PATH_CHALLENGE frame inside FEC-recovered payload",
+			}
+		} else {
+			pathChallenge = frame
+		}
 	case *wire.PathResponseFrame:
 		err = c.handlePathResponseFrame(frame)
 	case *wire.NewTokenFrame:
@@ -2447,12 +2506,13 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 			CongestionPolicerActive() bool
 			CongestionFreezeFECUp() bool
 			CongestionRandLossEst() float64
+			CongestionMinRTT() time.Duration
 			SetFECDormant(bool)
 		}); ok {
 			wl, nEff := lr.WireLossRateAndSamples()
 			red := c.fec.UpdateObservedLoss(
 				wl, nEff, lr.WireLossBurstExcess(),
-				c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), c.rttStats.MinRTT(),
+				c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), lr.CongestionMinRTT(),
 				lr.CongestionPolicerActive(), lr.CongestionFreezeFECUp(), lr.CongestionRandLossEst(),
 			)
 			if red >= 0 {
