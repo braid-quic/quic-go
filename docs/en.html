@@ -213,6 +213,40 @@
       border: 1px dashed var(--border);
     }
     .example-box strong { color: var(--green); }
+    details.explainer {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent-2);
+      border-radius: 10px;
+      padding: 12px 18px;
+      margin: 14px 0 18px;
+    }
+    details.explainer summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 14.5px;
+      color: var(--accent);
+      list-style: none;
+      user-select: none;
+    }
+    details.explainer summary::-webkit-details-marker { display: none; }
+    details.explainer summary::before {
+      content: "▸";
+      display: inline-block;
+      margin-right: 8px;
+      transition: transform 0.15s ease;
+      color: var(--accent-2);
+    }
+    details.explainer[open] summary::before { transform: rotate(90deg); }
+    details.explainer .explainer-body {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px dashed var(--border);
+      font-size: 14px;
+      line-height: 1.75;
+    }
+    details.explainer .explainer-body p { margin: 8px 0; }
+    details.explainer .explainer-body ul { margin: 6px 0 10px 20px; }
     code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 0.87em;
@@ -340,24 +374,24 @@
 
     <div class="kpi-grid">
       <div class="kpi">
-        <div class="label">6s Sustained Bulk (250M / 200ms)</div>
-        <div class="value cyan">69.8% - 85.4%</div>
-        <div class="desc">Always-adaptive 0%–40% loss reaches <code>74.3%–85.4%</code> Shannon; 60% (100M Shannon ceiling) hits <code>69.8%</code> (<code>+34.6%</code> over no-FEC comp BBRv3 @ 40%)</div>
+        <div class="label">Shannon Limit Utilization</div>
+        <div class="value cyan">74%–85%</div>
+        <div class="desc">Sustained throughput at 0%–40% loss (250M / 200ms link)</div>
       </div>
       <div class="kpi">
-        <div class="label">Router FIFO &amp; Shallow/AQM Steady</div>
-        <div class="value green">203.3M / 0.99×</div>
-        <div class="desc">50ms FIFO <code>203.3M (1.06×)</code>; 10ms shallow FIFO <code>246.3M</code> (steady <code>0.99×</code>); CoDel 5ms 2-flow Jain <code>0.985</code></div>
+        <div class="label">Throughput at 40% Loss</div>
+        <div class="value green">113.2 Mbps</div>
+        <div class="desc">On 250M / 200ms link (plain BBRv3: <code>0.38 Mbps</code>)</div>
       </div>
       <div class="kpi">
-        <div class="label">Interactive &amp; 60fps Video P99</div>
-        <div class="value purple">109 ms / 144 ms</div>
-        <div class="desc">1% single-pkt burst P99 <code>109.4 ms</code> (100% zero-retx); 60fps @ 10–40% is <code>3.1×–14.3×</code> lower than comp no-FEC (down to <code>143.6 ms</code>)</div>
+        <div class="label">Video Frame P99 Latency (40% Loss)</div>
+        <div class="value purple">143.6 ms</div>
+        <div class="desc">200ms RTT, plain BBRv3: <code>1,639 ms</code></div>
       </div>
       <div class="kpi">
-        <div class="label">1-RTT Encryption &amp; SIMD Endurance</div>
-        <div class="value amber">0 B Payload Plaintext / 59.7 Gbps</div>
-        <div class="desc">Dynamic repair length; 2,000,000-pkt 100.000% recovery, 0 errors; 8-core <code>59.7 Gbps</code> @ 10% loss</div>
+        <div class="label">Encrypted SIMD Codec</div>
+        <div class="value amber">59.7 Gbps</div>
+        <div class="desc"><code>0 B</code> plaintext in 1-RTT ciphertext; 8-core SIMD on Apple M5 Max</div>
       </div>
     </div>
 
@@ -586,6 +620,20 @@
       <li><strong>Always include the 4 newest packets</strong>: Inside <code>[WinR - WinLen + 1, WinR]</code>, the 4 most recent packets (<code>WinR .. WinR-3</code>) are unconditionally included before randomly sampling the remaining slots. This guarantees every newly sent packet is immediately covered by upcoming repairs—preventing isolated packets from being skipped by chance.</li>
       <li><strong>Mix sparse XOR and GF(2<sup>8</sup>)</strong>: 64-bit unrolled XOR peels isolated drops directly at low loss and serves as low-CPU GF(2) sparse linear equations inside the solver at medium/high loss, while GF(2<sup>8</sup>) multiply-accumulate eliminates linear rank collisions under heavy multi-packet loss.</li>
     </ol>
+
+    <details class="explainer">
+      <summary>Background: Intuition Behind XOR &amp; GF(2<sup>8</sup>) Coding</summary>
+      <div class="explainer-body">
+        <p>
+          Forward error correction is fundamentally <strong>solving a system of linear equations</strong>: treat each packet as an unknown (<code>x</code>, <code>y</code>) and each repair packet as an equation. Once you receive at least as many independent equations as lost packets, the missing bytes can be recovered.
+        </p>
+        <ul>
+          <li><strong>XOR coding (coefficient 1 only)</strong>: Bitwise XOR (<code>⊕</code>) satisfies <code>x ⊕ x = 0</code> with no carry. Sending <code>x</code>, <code>y</code>, and <code>R = x ⊕ y</code> recovers a lost <code>x</code> in one step via <code>R ⊕ y</code>. However, if both <code>x</code> and <code>y</code> are lost, XOR only allows coefficient <code>1</code>, so every equation reduces to <code>x ⊕ y</code> (linearly dependent) and cannot solve for two unknowns.</li>
+          <li><strong>GF(2<sup>8</sup>) coding (coefficients 1–255)</strong>: Using non-proportional coefficients (e.g., <code>1·x + 1·y = R<sub>1</sub></code> and <code>3·x + 7·y = R<sub>2</sub></code>) lets standard elimination solve multiple unknowns uniquely. Since a byte only holds <code>0–255</code> (2<sup>8</sup> values), ordinary multiplication overflows and division yields fractions; GF(2<sup>8</sup>) defines closed arithmetic over <code>0–255</code> where addition/subtraction is XOR, multiplication/division stay exact within <code>0–255</code>, and standard algebraic laws still hold.</li>
+          <li><strong>Why mix both</strong>: XOR is ultra-fast for peeling isolated single drops at low loss, while GF(2<sup>8</sup>)'s 255 non-zero coefficients keep rank collisions near zero (≈ <code>1/255</code>) to recover multi-packet bursts at high loss.</li>
+        </ul>
+      </div>
+    </details>
 
     <!-- Section 3.1 Encoder SVG Diagram -->
     <div class="svg-box">
@@ -1649,7 +1697,7 @@
     </div>
 
     <div class="callout info">
-      <strong>CPU Throughput &amp; Platform Support</strong>: GF(2<sup>8</sup>) multiply-accumulate ships with built-in <strong>ARM64 NEON</strong> and <strong>AMD64 SSSE3/AVX2</strong> assembly kernels, reaching <strong>23.3 / 25.5 Gbps</strong> single-core encode/decode and <strong>59.7 Gbps</strong> across 8 cores at 10% loss (17.7 Gbps across 8 cores at 50% loss). Other architectures automatically fall back to a portable pure-Go table implementation (also selectable via <code>-tags=purego</code>).
+      <strong>CPU Throughput &amp; Platform Support</strong>: GF(2<sup>8</sup>) multiply-accumulate ships with built-in <strong>ARM64 NEON</strong> and <strong>AMD64 SSSE3/AVX2</strong> assembly kernels, reaching <strong>23.3 / 25.5 Gbps</strong> single-core encode/decode and <strong>59.7 Gbps</strong> across 8 cores at 10% loss on Apple M5 Max (17.7 Gbps across 8 cores at 50% loss). Other architectures automatically fall back to a portable pure-Go table implementation (also selectable via <code>-tags=purego</code>).
     </div>
   </section>
 

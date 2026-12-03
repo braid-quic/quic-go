@@ -213,6 +213,40 @@
       border: 1px dashed var(--border);
     }
     .example-box strong { color: var(--green); }
+    details.explainer {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent-2);
+      border-radius: 10px;
+      padding: 12px 18px;
+      margin: 14px 0 18px;
+    }
+    details.explainer summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 14.5px;
+      color: var(--accent);
+      list-style: none;
+      user-select: none;
+    }
+    details.explainer summary::-webkit-details-marker { display: none; }
+    details.explainer summary::before {
+      content: "▸";
+      display: inline-block;
+      margin-right: 8px;
+      transition: transform 0.15s ease;
+      color: var(--accent-2);
+    }
+    details.explainer[open] summary::before { transform: rotate(90deg); }
+    details.explainer .explainer-body {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px dashed var(--border);
+      font-size: 14px;
+      line-height: 1.75;
+    }
+    details.explainer .explainer-body p { margin: 8px 0; }
+    details.explainer .explainer-body ul { margin: 6px 0 10px 20px; }
     code {
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 0.87em;
@@ -340,24 +374,24 @@
 
     <div class="kpi-grid">
       <div class="kpi">
-        <div class="label">6 秒持续大流吞吐 (250M / 200ms)</div>
-        <div class="value cyan">69.8% - 85.4%</div>
-        <div class="desc">0%–40% 全自适应稳态达 <code>74.3%–85.4%</code> 香农极限，60%（香农上限 100M）达 <code>69.8%</code>，40% 超无 FEC 补偿版 <code>+34.6%</code></div>
+        <div class="label">香农极限利用率</div>
+        <div class="value cyan">74%–85%</div>
+        <div class="desc">250M / 200ms 链路，0%–40% 随机丢包持续吞吐</div>
       </div>
       <div class="kpi">
-        <div class="label">路由器队列 &amp; 浅缓存/AQM 稳态</div>
-        <div class="value green">203.3M / 0.99×</div>
-        <div class="desc">50ms FIFO <code>203.3M (1.06×)</code>；10ms 浅缓存单流 <code>246.3M</code>（稳态 <code>0.99×</code>）；CoDel 5ms 双流 Jain <code>0.985</code></div>
+        <div class="label">40% 丢包实测速率</div>
+        <div class="value green">113.2 Mbps</div>
+        <div class="desc">250M / 200ms 链路，普通 BBRv3 仅 <code>0.38 Mbps</code></div>
       </div>
       <div class="kpi">
-        <div class="label">交互消息 &amp; 60fps 视频 P99</div>
-        <div class="value purple">109 ms / 144 ms</div>
-        <div class="desc">1% 单包突发 P99 <code>109.4 ms</code>（100% 免重传）；60fps @ 10/20/40% 比补偿版无 FEC 低 <code>3.1×–14.3×</code>（低至 <code>143.6 ms</code>）</div>
+        <div class="label">40% 丢包视频帧 P99 延迟</div>
+        <div class="value purple">143.6 ms</div>
+        <div class="desc">200ms RTT，普通 BBRv3 为 <code>1,639 ms</code></div>
       </div>
       <div class="kpi">
-        <div class="label">1-RTT 加密 &amp; SIMD 耐力压测</div>
-        <div class="value amber">0 B 载荷明文 / 59.7 Gbps</div>
-        <div class="desc">动态包长不填充；200 万包 100.000% 恢复、0 损坏；10% 丢包 8 核聚合 <code>59.7 Gbps</code></div>
+        <div class="label">加密与编解码性能</div>
+        <div class="value amber">59.7 Gbps</div>
+        <div class="desc">全程 1-RTT 密文（<code>0 B</code> 明文），Apple M5 Max 8 核 SIMD 实测</div>
       </div>
     </div>
 
@@ -590,6 +624,20 @@
       <li><strong>强制覆盖最新的 4 个源包</strong>：在滑动窗口 <code>[WinR - WinLen + 1, WinR]</code> 中，首先将最新的 4 个源包（<code>WinR, WinR-1, WinR-2, WinR-3</code>）无条件纳入采样集合，其余名额再从窗口更早的源包中随机不重复抽取。这样可以确保任意新发出的源包都能被紧随其后的修复包立即覆盖，避免出现「连续数十个修复包均未覆盖该源包」的孤立情况。</li>
       <li><strong>混合使用 XOR 与 GF(2<sup>8</sup>)</strong>：若全部采用 XOR，虽然计算极快，但在高丢包场景下多个 XOR 方程容易线性相关而无法满秩求解；若全部采用 GF(2<sup>8</sup>)，在低丢包场景下则增加了不必要的计算开销。因此编码器将一部分修复包构造为稀疏 64 位展开异或（低丢包下直接单步剥离孤立丢包，中高丢包下作为低 CPU 开销的 GF(2) 线性方程参与消元），另一部分构造为 GF(2<sup>8</sup>) 随机系数线性组合（高效求解多包连续丢失的联立方程组）。</li>
     </ol>
+
+    <details class="explainer">
+      <summary>原理补充：XOR 与 GF(2<sup>8</sup>) 编码直观理解</summary>
+      <div class="explainer-body">
+        <p>
+          前向纠错的本质是<strong>解一次方程组</strong>：把每个数据包看作未知数（如 <code>x</code>、<code>y</code>），修复包就是由它们列出的方程。只要收到的独立方程数 ≥ 丢失包数，就能还原丢失的数据。
+        </p>
+        <ul>
+          <li><strong>XOR 编码（系数只有 1）</strong>：按位异或 <code>⊕</code> 满足 <code>x ⊕ x = 0</code>，加减等价且不进位。发送 <code>x</code>、<code>y</code> 与修复包 <code>R = x ⊕ y</code>，丢掉 <code>x</code> 时计算 <code>R ⊕ y</code> 即可一步找回。但如果 <code>x</code>、<code>y</code> 同时丢失，XOR 非零系数只能取 <code>1</code>，写出的方程永远只有 <code>x ⊕ y</code> 一种（线性相关），无法联立求解。</li>
+          <li><strong>GF(2<sup>8</sup>) 编码（系数扩展到 1–255）</strong>：给方程配上不成比例的系数（如 <code>1·x + 1·y = R<sub>1</sub></code>、<code>3·x + 7·y = R<sub>2</sub></code>），就能用加减消元唯一解出多个未知数。由于单字节只能存 <code>0–255</code>（2<sup>8</sup> 个值），普通乘除法会溢出或产生小数；GF(2<sup>8</sup>) 在 <code>0–255</code> 上定义了封闭的四则运算——加减即 XOR，乘除结果也精确落在 <code>0–255</code> 内且满足交换律、结合律与分配律，消元法可直接沿用。</li>
+          <li><strong>为何混用</strong>：XOR 运算极快，适合低丢包下随手解单包丢失；GF(2<sup>8</sup>) 拥有 255 个非零系数，方程几乎不撞车（线性相关概率约 <code>1/255</code>），适合高丢包下联立恢复多包连丢。</li>
+        </ul>
+      </div>
+    </details>
 
     <!-- Section 3.1 Encoder SVG Diagram -->
     <div class="svg-box">
@@ -1793,7 +1841,7 @@
     </div>
 
     <div class="callout info">
-      <strong>算力与平台支持</strong>：GF(2<sup>8</sup>) 向量乘加已内置 <strong>ARM64 NEON</strong> 与 <strong>AMD64 SSSE3/AVX2</strong> 汇编加速，10% 丢包下实测单核编解码分别达 <strong>23.3 / 25.5 Gbps</strong>、8 核聚合 <strong>59.7 Gbps</strong>（50% 丢包下 8 核聚合 17.7 Gbps），常规千兆/万兆链路下 CPU 开销极低；其余架构平台自动回退至纯 Go 查表实现（也可通过 <code>-tags=purego</code> 强制启用纯 Go）。
+      <strong>算力与平台支持</strong>：GF(2<sup>8</sup>) 向量乘加已内置 <strong>ARM64 NEON</strong> 与 <strong>AMD64 SSSE3/AVX2</strong> 汇编加速，10% 丢包下 Apple M5 Max 实测单核编解码分别达 <strong>23.3 / 25.5 Gbps</strong>、8 核聚合 <strong>59.7 Gbps</strong>（50% 丢包下 8 核聚合 17.7 Gbps），常规千兆/万兆链路下 CPU 开销极低；其余架构平台自动回退至纯 Go 查表实现（也可通过 <code>-tags=purego</code> 强制启用纯 Go）。
     </div>
   </section>
 
