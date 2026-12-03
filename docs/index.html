@@ -399,8 +399,7 @@
       <a href="#sec1">1. 核心问题与设计目标</a>
       <a href="#sec2">2. 1-RTT 加密帧与协议集成</a>
       <a href="#sec3">3. 滑动窗口编解码机制</a>
-      <a href="#sec4">4. 9 个连续解析公式推导与示例</a>
-      <a href="#sec-calc">4.10 交互式公式计算器</a>
+      <a href="#sec4">4. 连续解析公式与计算器</a>
       <a href="#sec5">5. FEC、BBRv3 与 QUIC 重传协同</a>
       <a href="#sec6">6. 额外流量与冗余开销核算</a>
       <a href="#sec7">7. 测试模型说明与全量实测数据</a>
@@ -1182,7 +1181,7 @@
 
     <!-- Interactive Calculator -->
     <div id="sec-calc" class="card">
-      <h3>4.10 交互式公式计算器（拖动滑块实时查看所有参数）</h3>
+      <h3>交互式公式计算器（拖动滑块实时查看所有参数）</h3>
       <p style="font-size:13.5px;color:var(--muted);margin-top:0;">
         试着把丢包率设为 8%、超额突发方差从 0%（稳态 BEC）拖到 6%（GE4 突发），或把排队延迟从 4 ms 拖到 35 ms，观察公式 8 如何联动调整设计丢包率 <i>ε</i><sub>design</sub> 与全部编解码参数。
       </p>
