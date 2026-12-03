@@ -1188,7 +1188,7 @@
   <section id="sec5">
     <h2><span class="sec-num">5</span>Coordinating FEC, BBRv3, and QUIC Loss Recovery</h2>
     <p>
-      A fast codec alone is not enough. What keeps encrypted QUIC at 74.3%–85.4% of Shannon across 0%–40% loss (69.8% at 60%, where Shannon ceiling is 100M), 203.3 Mbps (1.06× wire) on a 50 ms tail-drop router FIFO, and 0.99×–1.11× steady wire ratio on 10 ms shallow FIFOs and 5 ms CoDel AQM are five transport-layer mechanisms built directly inside <code>quic-go</code>:
+      A fast codec alone is not enough. Sustaining high throughput under heavy packet loss without worsening congestion through blind redundancy relies on five transport-layer mechanisms built directly inside <code>quic-go</code>:
     </p>
     <div class="grid-2">
       <div class="card">

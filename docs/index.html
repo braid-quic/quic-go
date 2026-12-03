@@ -1221,7 +1221,7 @@
   <section id="sec5">
     <h2><span class="sec-num">5</span>FEC、BBRv3 与 QUIC 重传的协同机制</h2>
     <p>
-      仅有高效的编解码器还不够。真正使加密 QUIC 在 0%–40% 丢包保持 74.3%–85.4% 香农极限、60%（香农上限 100M）达 69.8%、50 ms 有限路由器队列达 203.3 Mbps（1.06× 倍率）、10 ms 浅缓冲与 CoDel 5 ms AQM 稳态倍率均控制在 0.99×–1.11× 的，是以下五项直接集成在 <code>quic-go</code> 核心层的协同机制：
+      仅有高效的编解码器还不够。要让加密 QUIC 在高丢包链路下保持高吞吐，同时在网络拥塞时不因盲目加冗余加剧丢包，关键在于以下五项直接集成在 <code>quic-go</code> 核心层的协同机制：
     </p>
     <div class="grid-2">
       <div class="card">
