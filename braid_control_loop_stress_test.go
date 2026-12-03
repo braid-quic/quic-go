@@ -461,3 +461,262 @@ func TestS3_CoDelAQM_ECNMarking_With_WirelessRandomLoss(t *testing.T) {
 		require.Greater(t, mbpsBraid, 75.0)
 	})
 }
+
+// ============================================================================
+// S3b: Shallow-Buffer Generalization Sweep & Dynamic Bottleneck Widening
+//
+//	Verifies zero magic-constant overfitting across unseen (bufferDepth x RTT x loss)
+//	shallow-FIFO points AND verifies genuine capacity step-up (70 -> 200 Mbps) unlocks!
+//
+// ============================================================================
+func TestS3b_ShallowFIFOGeneralization_And_DynamicRateLift(t *testing.T) {
+	grid := []struct {
+		name      string
+		mbps      float64
+		rtt       time.Duration
+		qBuf      time.Duration
+		loss      float64
+		maxSteady float64
+		minShPct  float64
+	}{
+		{"5ms-FIFO@60ms-RTT", 150, 60 * time.Millisecond, 5 * time.Millisecond, 0.00, 1.12, 72.0},
+		{"8ms-FIFO@100ms-RTT", 180, 100 * time.Millisecond, 8 * time.Millisecond, 0.00, 1.12, 72.0},
+		{"10ms-FIFO@120ms-RTT", 200, 120 * time.Millisecond, 10 * time.Millisecond, 0.00, 1.12, 72.0},
+		{"15ms-FIFO@200ms-RTT", 250, 200 * time.Millisecond, 15 * time.Millisecond, 0.00, 1.12, 72.0},
+		{"18ms-FIFO@300ms-RTT", 200, 300 * time.Millisecond, 18 * time.Millisecond, 0.00, 1.12, 68.0},
+		{"12ms-FIFO@160ms+5%Loss", 160, 160 * time.Millisecond, 12 * time.Millisecond, 0.05, 1.32, 68.0},
+	}
+
+	for idx, tc := range grid {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fwdCfg := simPipeConfig{
+					rateBps:       tc.mbps * 1e6 / 8.0,
+					oneWayDelay:   tc.rtt / 2,
+					maxQueueDelay: tc.qBuf,
+					dropProb:      tc.loss,
+					mtu:           1450,
+				}
+				revCfg := simPipeConfig{
+					rateBps:     tc.mbps * 1e6 / 8.0,
+					oneWayDelay: tc.rtt / 2,
+					mtu:         1450,
+				}
+				rtr, cliConn, srvConn, fwdPipe, _ := newBiDiSimPair(fwdCfg, revCfg, int64(34000+idx*17), true, true)
+				defer rtr.Close()
+
+				srvTr := &Transport{Conn: srvConn}
+				defer srvTr.Close()
+				cliTr := &Transport{Conn: cliConn}
+				defer cliTr.Close()
+
+				cfg := &Config{
+					InitialPacketSize:              1400,
+					InitialStreamReceiveWindow:     32 << 20,
+					MaxStreamReceiveWindow:         64 << 20,
+					InitialConnectionReceiveWindow: 64 << 20,
+					MaxConnectionReceiveWindow:     128 << 20,
+					MaxIdleTimeout:                 30 * time.Second,
+					EnableBBRv3:                    true,
+					EnableFEC:                      true,
+					DisablePathMTUDiscovery:        true,
+				}
+				ln, err := srvTr.Listen(generateTestTLSConfig(t), cfg)
+				require.NoError(t, err)
+				defer ln.Close()
+
+				ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+				defer cancel()
+
+				var totalRx atomic.Int64
+				srvDone := make(chan struct{})
+				go func() {
+					defer close(srvDone)
+					sc, aerr := ln.Accept(ctx)
+					if aerr != nil {
+						return
+					}
+					st, serr := sc.AcceptStream(ctx)
+					if serr != nil {
+						return
+					}
+					buf := make([]byte, 64*1024)
+					for {
+						n, rerr := st.Read(buf)
+						if n > 0 {
+							totalRx.Add(int64(n))
+						}
+						if rerr != nil {
+							return
+						}
+					}
+				}()
+
+				cc, err := cliTr.Dial(ctx, srvConn.LocalAddr(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"braid-quic-test"}}, cfg)
+				require.NoError(t, err)
+				defer cc.CloseWithError(0, "done")
+				st, err := cc.OpenStreamSync(ctx)
+				require.NoError(t, err)
+
+				stopW := make(chan struct{})
+				wDone := make(chan struct{})
+				go func() {
+					defer close(wDone)
+					chunk := make([]byte, 64*1024)
+					for {
+						select {
+						case <-stopW:
+							_ = st.Close()
+							return
+						default:
+							if _, werr := st.Write(chunk); werr != nil {
+								return
+							}
+						}
+					}
+				}()
+
+				time.Sleep(3 * time.Second)
+				rx0 := totalRx.Load()
+				w0 := fwdPipe.sentBytes.Load()
+				time.Sleep(6 * time.Second)
+				rxDelta := totalRx.Load() - rx0
+				wDelta := fwdPipe.sentBytes.Load() - w0
+				activeC := cc.fec.ActiveRedundancy()
+
+				close(stopW)
+				cc.CloseWithError(0, "done")
+				<-wDone
+				<-srvDone
+
+				mbps := float64(rxDelta*8) / (6.0 * 1e6)
+				shPct := mbps / (tc.mbps * (1.0 - tc.loss)) * 100.0
+				steadyWire := float64(wDelta) / float64(max(1, rxDelta))
+				t.Logf("S3b %-22s: Goodput=%6.1f Mbps (%5.1f%% Sh) | SteadyWire=%.2fx | c=%.3f | qDrops=%d",
+					tc.name, mbps, shPct, steadyWire, activeC, fwdPipe.qDrops.Load())
+				require.LessOrEqual(t, steadyWire, tc.maxSteady, "shallow FIFO %s must not spiral into 1/(1-p) FEC blowup", tc.name)
+				require.GreaterOrEqual(t, shPct, tc.minShPct, "shallow FIFO %s goodput too low", tc.name)
+			})
+		})
+	}
+
+	t.Run("DynamicLift_70M_to_200M", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fwdCfg := simPipeConfig{
+				rateBps:       70.0 * 1e6 / 8.0,
+				oneWayDelay:   60 * time.Millisecond,
+				maxQueueDelay: 6 * time.Millisecond, // ultra-shallow (< 12ms knee!)
+				dropProb:      0.05,
+				mtu:           1450,
+			}
+			revCfg := simPipeConfig{
+				rateBps:     200.0 * 1e6 / 8.0,
+				oneWayDelay: 60 * time.Millisecond,
+				mtu:         1450,
+			}
+			rtr, cliConn, srvConn, fwdPipe, _ := newBiDiSimPair(fwdCfg, revCfg, 34999, true, true)
+			defer rtr.Close()
+
+			srvTr := &Transport{Conn: srvConn}
+			defer srvTr.Close()
+			cliTr := &Transport{Conn: cliConn}
+			defer cliTr.Close()
+
+			cfg := &Config{
+				InitialPacketSize:              1400,
+				InitialStreamReceiveWindow:     32 << 20,
+				MaxStreamReceiveWindow:         64 << 20,
+				InitialConnectionReceiveWindow: 64 << 20,
+				MaxConnectionReceiveWindow:     128 << 20,
+				MaxIdleTimeout:                 35 * time.Second,
+				EnableBBRv3:                    true,
+				EnableFEC:                      true,
+				DisablePathMTUDiscovery:        true,
+			}
+			ln, err := srvTr.Listen(generateTestTLSConfig(t), cfg)
+			require.NoError(t, err)
+			defer ln.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+
+			var totalRx atomic.Int64
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				sc, aerr := ln.Accept(ctx)
+				if aerr != nil {
+					return
+				}
+				st, serr := sc.AcceptStream(ctx)
+				if serr != nil {
+					return
+				}
+				buf := make([]byte, 64*1024)
+				for {
+					n, rerr := st.Read(buf)
+					if n > 0 {
+						totalRx.Add(int64(n))
+					}
+					if rerr != nil {
+						return
+					}
+				}
+			}()
+
+			cc, err := cliTr.Dial(ctx, srvConn.LocalAddr(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"braid-quic-test"}}, cfg)
+			require.NoError(t, err)
+			defer cc.CloseWithError(0, "done")
+			st, err := cc.OpenStreamSync(ctx)
+			require.NoError(t, err)
+
+			stopW := make(chan struct{})
+			wDone := make(chan struct{})
+			go func() {
+				defer close(wDone)
+				chunk := make([]byte, 64*1024)
+				for {
+					select {
+					case <-stopW:
+						_ = st.Close()
+						return
+					default:
+						if _, werr := st.Write(chunk); werr != nil {
+							return
+						}
+					}
+				}
+			}()
+
+			// Phase 1: locked cleanly under 70 Mbps / 6ms shallow bottleneck + 5% wireless loss
+			time.Sleep(2500 * time.Millisecond)
+			rx1Start := totalRx.Load()
+			w1Start := fwdPipe.sentBytes.Load()
+			time.Sleep(4 * time.Second)
+			p1Mbps := float64((totalRx.Load()-rx1Start)*8) / (4.0 * 1e6)
+			p1Wire := float64(fwdPipe.sentBytes.Load()-w1Start) / float64(max(1, totalRx.Load()-rx1Start))
+
+			// Phase 2: Bottleneck widens from 70 Mbps -> 200 Mbps (still 6ms shallow buffer + 5% wireless loss!)
+			fwdPipe.updateConfig(func(c *simPipeConfig) {
+				c.rateBps = 200.0 * 1e6 / 8.0
+			})
+			time.Sleep(4 * time.Second) // allow gentle 1.10x probe to verify lossless breakthrough and ramp 1.25x
+			rx2Start := totalRx.Load()
+			w2Start := fwdPipe.sentBytes.Load()
+			time.Sleep(5 * time.Second)
+			p2Mbps := float64((totalRx.Load()-rx2Start)*8) / (5.0 * 1e6)
+			p2Wire := float64(fwdPipe.sentBytes.Load()-w2Start) / float64(max(1, totalRx.Load()-rx2Start))
+
+			close(stopW)
+			cc.CloseWithError(0, "done")
+			<-wDone
+			<-srvDone
+
+			t.Logf("S3b DynamicLift (70M->200M @ 120ms RTT, 6ms FIFO + 5%% Loss): P1=%.1f Mbps (Wire=%.2fx) -> P2=%.1f Mbps (Wire=%.2fx)",
+				p1Mbps, p1Wire, p2Mbps, p2Wire)
+			require.LessOrEqual(t, p1Wire, 1.35, "Phase 1 must stay free of shallow-FIFO FEC blowup")
+			require.LessOrEqual(t, p2Wire, 1.35, "Phase 2 must stay free of shallow-FIFO FEC blowup after widening")
+			require.Greater(t, p2Mbps, 130.0, "flow must unlock policerConfirmed and reclaim newly widened 200M bottleneck")
+		})
+	})
+}

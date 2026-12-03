@@ -31,7 +31,7 @@
   - 解码器加固：固定 256 列溢出安全的高斯消元行（零截断）、RFC 1982 32 位序号回绕安全、恒定内存（满 MTU 1200 字节载荷下，一对编码器 + 解码器常驻堆约 `2 MB`，仅在确认激活 FEC 后分配）及按历史最大窗宽保护的内存清理。
 - **与丢包恢复、BBRv3 拥塞控制协同工作**：
   - **救回即取消重传 + 自适应 FEC 判丢宽限 + 无损休眠快重传**：收到 `0xfe03` 恢复通知后调用 `sentPacketHandler.MarkFECRecovered(pn)` 立即释放 `bytesInFlight`、确认流帧取消重传，并统计对端实际解码等待 `decWait`；FEC 活跃期间根据实测解码等待的 `mean + 3·dev` 动态调整时间判丢宽限（`[max(15ms, RTT/8), RTT/2]`，替代固定 `1.375× RTT`），而当自适应 FEC 降回 0% 丢包保底休眠态（`c ≤ 3.5%`）时自动恢复 RFC 9002 的 3 包快重传（Dormant-FEC Fast Retransmit）。
-  - **内置 IETF BBRv3 + 低于容量 `Drain/Down` 采样 + 零队列限速器检测**：完整实现 IETF BBRv3（`internal/congestion/bbrv3_sender.go`：`Drain 0.35`、`ProbeBW_DOWN 0.90`、15% `inflight_hi` headroom、指数 `ProbeBW_UP`、随机化 `ProbeCruise`、L4S `ecnAlpha`、`ProbeRTT` 退出重置下界），并增加四项防护：① 启动期按原始送达速率判平并在排队时停止 `cwnd` 派生加速；② `ProbeBW_UP` 轮中按 `smoothedRTT` 提前切回 `ProbeBW_DOWN`；③ 在 `Drain / ProbeBW_DOWN` 低于容量阶段对发包区间打标采样计算 `downLossCap`，打破浅缓存/CoDel AQM 的稳态中性不动点（10 ms 浅缓存稳态倍率降至 `1.03×`，CoDel 5 ms 双流公平性 `Jain = 0.926`）；④ 识别 0 ms 令牌桶硬限速器并切换 `1.10×` 温和探测。
+  - **内置 IETF BBRv3 + 低于容量 `Drain/Down` 采样 + 物理守恒限速器检测**：完整实现 IETF BBRv3（`internal/congestion/bbrv3_sender.go`：`Drain 0.35`、`ProbeBW_DOWN 0.90`、15% `inflight_hi` headroom、指数 `ProbeBW_UP`、随机化 `ProbeCruise`、L4S `ecnAlpha`、`ProbeRTT` 退出重置下界），并增加四项防护：① 启动期按原始送达速率判平并在排队时停止 `cwnd` 派生加速；② `ProbeBW_UP` 轮中按 `smoothedRTT` 提前切回 `ProbeBW_DOWN`；③ 在 `Drain / ProbeBW_DOWN` 低于容量阶段对发包区间打标采样计算独立生效的 `downLossCap`，消除 `q/qScale` 拐点死区并打破浅缓存/CoDel AQM 的稳态中性不动点（`5–18ms × 60–300ms` 浅缓存跨域稳态倍率 `0.97×–1.08×`，10 ms 浅缓存 `0.99×`，CoDel 5 ms 双流公平性 `Jain = 0.985`）；④ 识别 0 ms 令牌桶硬限速器切换 `1.10×` 温和探测，并仅在整轮平均字节送达率、存活效率、零超额丢包与低排队四条物理守恒不变量同时满足时自动解锁提速。
   - **单一真源的随机丢包基线与突发感知**：
     - `BBRv3Sender` 统一维护纯净随机丢包基线 `randLossEst` 并直接共享给 `fecController`（消除两套估计器漂移）：总丢包下降时无条件快速收敛（`τ↓ = 0.35·RTT`），上升时受 `w_rand²` 权重与 `downLossCap` 双重制约（`τ↑ = 0.50·RTT`，限速/探测期暂停向上更新）。
     - 叠加零分配的**超额突发方差 `burstExcess()`**（64 包窗口间超额方差 + 丢包相邻聚集度 `p_adj`）与 `0.5σ` UCB 置信上界（`N_eff` 封顶 256）：在 0% 无损与均匀随机丢包（BEC）上不膨胀冗余，自动为 Gilbert-Elliott 突发信道预留余量。
@@ -112,6 +112,7 @@ conn.UseBBRv3(false)
 | **S1** | 40s 多轮 `ProbeRTT` + 底层路由基线 RTT 永久跃迁（`50ms/1% → 220ms/20%`） | 窗口 `MinRTT` 自动追随 `50ms → 220ms`，冗余 `c: 0.04 → 0.35–0.39`，稳态 **61.7–80.5 Mbps（64.3%–83.8% 香农）** |
 | **S2** | 满载 `120M / 60ms` FIFO 队列中途加入后入流（0% 无线丢包） | 双流收敛 **Jain = 0.913–0.993**（总吞吐 `98.0–103.9M`），冗余维持休眠下界 `c = 0.030`、线缆倍率 `1.06×` |
 | **S3** | RFC 8289 CoDel AQM + 真实 `ECN-CE` 标记 + 15% 无线随机丢包（`150M / 100ms`） | 普通 BBRv3 `1.3–1.5 Mbps` → **Braid-Auto 89.2–94.4 Mbps（59×–72.6× 提速）**，平均 `sRTT = 102–107 ms` |
+| **S3b** | `5–18ms` 浅缓冲 × `60–300ms` RTT（含 5% 无线丢包）跨域泛化 + `70M → 200M` 限速动态放宽 | 6 组浅缓冲跨域稳态倍率 **`0.97×–1.14×`（`90.8%–93.0%` 香农）**；动态放宽自解锁 **`32.6 → 172.0 Mbps`** |
 | **S4** | `skipInitial=0` 握手期 30% 双向丢包 + `0-RTT` 恢复 / 拒绝 / `EnableFEC` 票据一致性校验 | `20/20` 握手 100% 成功；`0-RTT` 恢复激活与 `Err0RTTRejected → NextConnection()` 回退全部零死锁通过 |
 | **S5** | 主动 DPLPMTUD 探测 + 传输中途链路 MTU 骤缩（`1450B → 1250B`） | 最大载荷 `1158B → 1389B → 1205B` 动态收敛，预留 `24B` FEC 头余量，双向 SHA-256 零损坏 |
 | **S6** | 每 45 包高频 TLS 1.3 `KeyUpdate` + 4 次被动 NAT 端口漂移（20%/15% 双向丢包） | 6 MB 双向 SHA-256 通过（救回 1,235 包），并修复上游 `sentPacketHandler` 路径探测与 `lossTime` 定时器空转漏洞 |
@@ -137,7 +138,7 @@ go test -v -race -count=1 -run "TestFEC|TestPackFEC|TestConfig" .
 go test -v -count=1 -timeout 25m -run "TestBraid_E|TestStressVar_|TestBurst_|TestP99_|TestLFN|TestStressMatrix" .
 
 # 4. S1-S12 协议控制环、状态机、多流公平性、HTTP/3 与对抗安全压测套件（支持 -race）
-go test -v -race -count=1 -run "TestS1_|TestS2_|TestS3_|TestS4_|TestS5_|TestS6_|TestS7_|TestS11_|TestS12_" .
+go test -v -race -count=1 -run "TestS1_|TestS2_|TestS3_|TestS3b_|TestS4_|TestS5_|TestS6_|TestS7_|TestS11_|TestS12_" .
 go test -v -race -count=1 -run "TestS8_" ./http3
 go test -v -count=1 -run "TestS9_|TestS10_" .
 

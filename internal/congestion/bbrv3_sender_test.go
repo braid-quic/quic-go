@@ -510,3 +510,68 @@ func TestBBRv3DownLossCapExpires(t *testing.T) {
 	require.Equal(t, -1.0, d.b.downLossCap)
 	require.Greater(t, d.b.randLossEst, 0.20)
 }
+
+func TestBBRv3PolicerLiftRejectsSubWindowSpikeAndPreservesDownCap(t *testing.T) {
+	d := newBBRTestDriver(true)
+	b := d.b
+	b.mode = bbrProbeBW
+	b.probePhase = probeBWUp
+	b.minRTT = 100 * time.Millisecond
+	b.minRTTStamp = d.now
+	b.maxBW = BandwidthFromDelta(18_000_000, time.Second)
+	b.cwnd = b.bdp(2.25)
+	b.priorInFlight = b.cwnd
+	b.roundPeakInFlight = b.cwnd
+
+	// Anchor a confirmed 18 MB/s raw ceiling with clean 0% below-capacity loss cap.
+	b.confirmPolicerCeiling(BandwidthFromDelta(18_000_000, time.Second))
+	b.downLossCap = 0.02
+	b.downLossCapAt = d.now
+	b.hasRandLoss = true
+	b.randLossEst = 0.01
+	b.lastRandLossAt = d.now
+	b.prevRoundRawBW = BandwidthFromDelta(16_000_000, time.Second) // headroom-reduced Cruise
+	b.pacingGain = 1.10
+
+	// Case 1 (Anti-Overfitting): A 20ms burst spike hits 18.2 MB/s (+13.7% above Cruise 16 MB/s,
+	// which would falsely clear both 1.05x and 1.08x magic thresholds!), while full-round
+	// conserved delivery stays at 17.8 MB/s (<= 18 MB/s ceiling) and probe sends 19.8 MB/s.
+	b.roundStartTime = d.now.Add(-100 * time.Millisecond)
+	b.roundSentBytes = 1_980_000
+	b.roundAckedBytes = 1_780_000
+	b.roundAcked = 1270
+	b.roundLost = 140 // ~10% shallow-buffer tail drops
+	b.roundRawMaxBW = BandwidthFromDelta(18_200_000, time.Second)
+	b.wireLossEst = 0.09
+	b.onRoundComplete(d.now, 102*time.Millisecond)
+	require.True(t, b.policerConfirmed, "sub-window burst at unchanged ceiling with probe drops must NOT lift policerConfirmed")
+
+	// Case 2 (Genuine Widening): Bottleneck widens above 20 MB/s; next 1.10x probe sends 19.8 MB/s
+	// and delivers 19.6 MB/s full-round (>= 18 * 1.05, >= 90% efficiency) with 0 excess drops and 0 queue.
+	d.now = d.now.Add(100 * time.Millisecond)
+	b.probePhase = probeBWUp
+	b.pacingGain = 1.10
+	b.cwnd = b.bdp(2.25)
+	b.priorInFlight = b.cwnd
+	b.roundPeakInFlight = b.cwnd
+	b.prevRoundRawBW = BandwidthFromDelta(17_800_000, time.Second)
+	b.roundStartTime = d.now.Add(-100 * time.Millisecond)
+	b.roundSentBytes = 1_980_000
+	b.roundAckedBytes = 1_960_000
+	b.roundAcked = 1400
+	b.roundLost = 0
+	b.roundRawMaxBW = BandwidthFromDelta(19_600_000, time.Second)
+	b.wireLossEst = 0.01
+	b.onRoundComplete(d.now, 101*time.Millisecond)
+	require.False(t, b.policerConfirmed, "genuine lossless capacity breakthrough must lift policerConfirmed")
+	require.InDelta(t, bbrProbeBWUpPacingGain, b.pacingGain, 1e-9, "probe must upgrade immediately to 1.25x")
+	require.True(t, b.downCapConfirmed, "below-capacity downLossCap guard must stay decoupled from probe gain toggle")
+
+	// Even with policerConfirmed=false, Cruise self-induced drops remain capped by downLossCap!
+	b.probePhase = probeBWCruise
+	for range 10 {
+		d.now = d.now.Add(100 * time.Millisecond)
+		b.updateRandLossEst(0.25, d.now)
+	}
+	require.LessOrEqual(t, b.randLossEst, 0.02+1e-9, "decoupled downCapConfirmed must prevent Cruise 1/(1-p) spiral")
+}
