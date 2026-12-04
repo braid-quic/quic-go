@@ -1193,158 +1193,141 @@
       A fast codec alone is not enough. Sustaining high throughput under heavy packet loss and bursty Wi-Fi jitter without worsening congestion on finite router queues relies on six transport-layer mechanisms built directly inside <code>quic-go</code>:
     </p>
 
-    <div class="card">
-      <h3 style="margin-top:0;">1. Instant Retransmission Suppression via <code>0xfe03</code></h3>
-      <p>
-        The sender maps <code>FECSeq → PacketNumber</code> in a 32,768-slot ring. When encrypted <code>FEC_RECOVERED</code> frames arrive, <code>sentPacketHandler.MarkFECRecovered(pn, now)</code> immediately: (a) subtracts the packet from <code>bytesInFlight</code> to free window space, (b) invokes <code>OnAcked()</code> on every contained stream frame so QUIC cancels retransmission, and (c) removes the packet from sent history while recording the measured receiver decoding wait <i>t</i><sub>dec</sub> = max(0, <i>t</i><sub>now</sub> − <i>t</i><sub>send</sub> − RTT<sub>min</sub>).
-      </p>
-    </div>
+    <h3>1. Instant Retransmission Suppression via <code>0xfe03</code></h3>
+    <p>
+      The sender maps <code>FECSeq → PacketNumber</code> in a 32,768-slot ring. When encrypted <code>FEC_RECOVERED</code> frames arrive, <code>sentPacketHandler.MarkFECRecovered(pn, now)</code> immediately: (a) subtracts the packet from <code>bytesInFlight</code> to free window space, (b) invokes <code>OnAcked()</code> on every contained stream frame so QUIC cancels retransmission, and (c) removes the packet from sent history while recording the measured receiver decoding wait <i>t</i><sub>dec</sub> = max(0, <i>t</i><sub>now</sub> − <i>t</i><sub>send</sub> − RTT<sub>min</sub>).
+    </p>
 
-    <div class="card">
-      <h3 style="margin-top:0;">2. Adaptive FEC Loss-Detection Grace When Active, 3-Packet Fast Retransmit When Dormant</h3>
-      <p>
-        Standard QUIC declares a packet lost as soon as 3 later packets arrive (packet threshold = 3)—which fires in just 0.15 ms at 250 Mbps, long before receiver-side decoding completes. While FEC is active, we disable the 3-packet threshold and adapt the time-based grace period from measured recovery wait: before 8 samples arrive, loss delay defaults to 1.375 · RTT; once ≥ 8 samples are collected, RFC 6298 EWMA smoothing sets:
-      </p>
-      <div class="math-display">
-        <span class="step">
-          <strong><i>T</i><sub>loss</sub> = RTT<sub>base</sub> + clamp(<i>μ</i><sub>dec</sub> + 3<i>σ</i><sub>dec</sub>,&nbsp; max(15 ms, RTT<sub>base</sub> / 8),&nbsp; RTT<sub>base</sub> / 2)</strong>
-        </span>
-      </div>
-      <p>
-        Bulk fallback wait shrinks from 75 ms down to ~25 ms while interactive streams keep up to 0.50 · RTT grace. <strong>On a lossless 50 ms router FIFO</strong>, once adaptive FEC settles at its 3% floor (<i>c</i> ≤ 3.5%), <code>SetFECDormant(true)</code> automatically restores RFC 9002's 3-packet fast retransmit—giving lossless links zero latency penalty.
-      </p>
+    <h3>2. Adaptive FEC Loss-Detection Grace When Active, 3-Packet Fast Retransmit When Dormant</h3>
+    <p>
+      Standard QUIC declares a packet lost as soon as 3 later packets arrive (packet threshold = 3)—which fires in just 0.15 ms at 250 Mbps, long before receiver-side decoding completes. While FEC is active, we disable the 3-packet threshold and adapt the time-based grace period from measured recovery wait: before 8 samples arrive, loss delay defaults to 1.375 · RTT; once ≥ 8 samples are collected, RFC 6298 EWMA smoothing sets:
+    </p>
+    <div class="math-display">
+      <span class="step">
+        <strong><i>T</i><sub>loss</sub> = RTT<sub>base</sub> + clamp(<i>μ</i><sub>dec</sub> + 3<i>σ</i><sub>dec</sub>,&nbsp; max(15 ms, RTT<sub>base</sub> / 8),&nbsp; RTT<sub>base</sub> / 2)</strong>
+      </span>
     </div>
+    <p>
+      Bulk fallback wait shrinks from 75 ms down to ~25 ms while interactive streams keep up to 0.50 · RTT grace. <strong>On a lossless 50 ms router FIFO</strong>, once adaptive FEC settles at its 3% floor (<i>c</i> ≤ 3.5%), <code>SetFECDormant(true)</code> automatically restores RFC 9002's 3-packet fast retransmit—giving lossless links zero latency penalty.
+    </p>
 
-    <div class="card">
-      <h3 style="margin-top:0;">3. 64-Packet Sliding EWMA + Active-Window Blending + Burst Sensing</h3>
-      <p>
-        Instead of a slow all-time cumulative ratio, <code>wireLossEstimator</code> seals windows every 64 resolved packets into an EWMA (<i>α</i> = 0.35, half-life ~100 packets) while blending the current unsealed window from 12 samples onward (tracking 50% → 1% drops within 1 RTT), and sorts lost packet numbers in place at seal time to compute zero-allocation excess burst variance <i>V</i><sub>burst</sub>.
-      </p>
+    <h3>3. 64-Packet Sliding EWMA + Active-Window Blending + Burst Sensing</h3>
+    <p>
+      Instead of a slow all-time cumulative ratio, <code>wireLossEstimator</code> seals windows every 64 resolved packets into an EWMA (<i>α</i> = 0.35, half-life ~100 packets) while blending the current unsealed window from 12 samples onward (tracking 50% → 1% drops within 1 RTT), and sorts lost packet numbers in place at seal time to compute zero-allocation excess burst variance <i>V</i><sub>burst</sub>.
+    </p>
+
+    <h3>4. Single-Source <i>ε</i><sub>rand</sub> Bandwidth Restoration &amp; Anti-Overshoot Brakes</h3>
+    <p>
+      At 40% random loss on a 250 Mbps link, surviving ACKs arrive at only 250 × 0.6 = 150 Mbps. Braid-QUIC scales delivery samples by:
+    </p>
+    <div class="math-display">
+      <span class="step">
+        <strong><i>B̂</i> = <span class="frac"><span class="top"><i>R</i><sub>raw</sub></span><span class="bot">1 − min(<i>ε</i><sub>rand</sub>, 0.72)</span></span></strong>
+      </span>
     </div>
+    <p>
+      and shares <code>BBRv3Sender</code>'s single <i>ε</i><sub>rand</sub> directly with <code>fecController</code> so FEC redundancy and BBRv3 compensation never drift apart. Two extra brakes prevent Startup/ProbeBW from overflowing finite buffers:
+    </p>
+    <ul>
+      <li><strong>Raw-bandwidth Startup plateau &amp; queue brake</strong>: Startup plateau detection tracks uncompensated raw delivery <i>R</i><sub>raw</sub> (so shallow-buffer drops cannot inflate 1 / (1 − <i>p</i>) to keep Startup running), and exits to <code>Drain</code> as soon as queuing exceeds threshold or raw delivery flattens with statistically significant excess loss.</li>
+      <li><strong>Mid-round <code>ProbeBW_UP</code> stop-loss</strong>: Switches immediately to <code>ProbeBW_DOWN</code> mid-round whenever RTT<sub>smooth</sub> (immune to single-packet reorder spikes) exceeds RTT<sub>min</sub> + <i>Q</i><sub>thresh</sub>.</li>
+    </ul>
 
-    <div class="card">
-      <h3 style="margin-top:0;">4. Single-Source <i>ε</i><sub>rand</sub> Bandwidth Restoration &amp; Anti-Overshoot Brakes</h3>
-      <p>
-        At 40% random loss on a 250 Mbps link, surviving ACKs arrive at only 250 × 0.6 = 150 Mbps. Braid-QUIC scales delivery samples by:
-      </p>
-      <div class="math-display">
-        <span class="step">
-          <strong><i>B̂</i> = <span class="frac"><span class="top"><i>R</i><sub>raw</sub></span><span class="bot">1 − min(<i>ε</i><sub>rand</sub>, 0.72)</span></span></strong>
-        </span>
-      </div>
-      <p>
-        and shares <code>BBRv3Sender</code>'s single <i>ε</i><sub>rand</sub> directly with <code>fecController</code> so FEC redundancy and BBRv3 compensation never drift apart. Two extra brakes prevent Startup/ProbeBW from overflowing finite buffers:
-      </p>
-      <ul>
-        <li><strong>Raw-bandwidth Startup plateau &amp; queue brake</strong>: Startup plateau detection tracks uncompensated raw delivery <i>R</i><sub>raw</sub> (so shallow-buffer drops cannot inflate 1 / (1 − <i>p</i>) to keep Startup running), and exits to <code>Drain</code> as soon as queuing exceeds threshold or raw delivery flattens with statistically significant excess loss.</li>
-        <li><strong>Mid-round <code>ProbeBW_UP</code> stop-loss</strong>: Switches immediately to <code>ProbeBW_DOWN</code> mid-round whenever RTT<sub>smooth</sub> (immune to single-packet reorder spikes) exceeds RTT<sub>min</sub> + <i>Q</i><sub>thresh</sub>.</li>
-      </ul>
-    </div>
+    <h3>5. Below-Capacity <code>Drain/Down</code> Sampling &amp; Zero-Queue Policer Detection</h3>
+    <p>
+      Under 0 ms token-bucket policers, 10 ms shallow FIFOs, or 5 ms CoDel AQM, queuing delay stays below the knee. During <code>Drain</code> (paced ≤ <i>β</i> · <i>R</i><sub>pre</sub>, <i>β</i> = 0.70) and low-queue high-loss <code>ProbeBW_DOWN</code>, BBRv3 tags the exact packet range [<i>PN</i><sub>start</sub>, <i>PN</i><sub>end</sub>] (pooling thin phases to 2 · CWND<sub>init</sub> = 64 packets, locked by CLT <i>Np</i>(1 − <i>p</i>) ≥ 10 and 3<i>σ</i> ≤ 0.20) to compute <i>p</i><sub>down</sub> and its 2<i>σ</i> / 3<i>σ</i> upper bound <code>downLossCap</code>:
+    </p>
+    <ol>
+      <li><strong>Breaking the steady-state neutral fixed point</strong>: Whenever the 3<i>σ</i> upper bound of <i>p</i><sub>down</sub> lies well below Startup/Cruise loss, excess drops are provably rate-dependent—BBRv3 resets <i>ε</i><sub>rand</sub> = <i>p</i><sub>down</sub>, clamps <code>maxBW</code> to <i>R</i><sub>pre</sub> / (1 − <i>p</i><sub>down</sub>), and anchors the byte-conserved ceiling <i>C</i><sub>pol</sub>.</li>
+      <li><strong>Physics-invariant lift</strong>: Confirmed policers use symmetric gentle probing and lift back to 1.25× only when a non-app-limited probe round satisfies full-round delivery ≥ 1.05 · <i>C</i><sub>pol</sub>, ≥ 90% surviving probe efficiency, zero excess loss, and low queue simultaneously.</li>
+    </ol>
+    <p>
+      <strong>Measured impact</strong>: 10 ms shallow FIFO single-flow <strong>steady wire ratio drops from 1.81× to 0.97×</strong> (222.5–246.3 Mbps); CoDel 5 ms AQM single-flow steady wire stays at <strong>1.04×</strong> with 3.5× fewer queue drops.
+    </p>
 
-    <div class="card">
-      <h3 style="margin-top:0;">5. Below-Capacity <code>Drain/Down</code> Sampling &amp; Zero-Queue Policer Detection</h3>
-      <p>
-        Under 0 ms token-bucket policers, 10 ms shallow FIFOs, or 5 ms CoDel AQM, queuing delay stays below the knee. During <code>Drain</code> (paced ≤ <i>β</i> · <i>R</i><sub>pre</sub>, <i>β</i> = 0.70) and low-queue high-loss <code>ProbeBW_DOWN</code>, BBRv3 tags the exact packet range [<i>PN</i><sub>start</sub>, <i>PN</i><sub>end</sub>] (pooling thin phases to 2 · CWND<sub>init</sub> = 64 packets, locked by CLT <i>Np</i>(1 − <i>p</i>) ≥ 10 and 3<i>σ</i> ≤ 0.20) to compute <i>p</i><sub>down</sub> and its 2<i>σ</i> / 3<i>σ</i> upper bound <code>downLossCap</code>:
-      </p>
-      <ol>
-        <li><strong>Breaking the steady-state neutral fixed point</strong>: Whenever the 3<i>σ</i> upper bound of <i>p</i><sub>down</sub> lies well below Startup/Cruise loss, excess drops are provably rate-dependent—BBRv3 resets <i>ε</i><sub>rand</sub> = <i>p</i><sub>down</sub>, clamps <code>maxBW</code> to <i>R</i><sub>pre</sub> / (1 − <i>p</i><sub>down</sub>), and anchors the byte-conserved ceiling <i>C</i><sub>pol</sub>.</li>
-        <li><strong>Physics-invariant lift</strong>: Confirmed policers use symmetric gentle probing and lift back to 1.25× only when a non-app-limited probe round satisfies full-round delivery ≥ 1.05 · <i>C</i><sub>pol</sub>, ≥ 90% surviving probe efficiency, zero excess loss, and low queue simultaneously.</li>
-      </ol>
-      <p>
-        <strong>Measured impact</strong>: 10 ms shallow FIFO single-flow <strong>steady wire ratio drops from 1.81× to 0.97×</strong> (222.5–246.3 Mbps); CoDel 5 ms AQM single-flow steady wire stays at <strong>1.04×</strong> with 3.5× fewer queue drops.
-      </p>
-    </div>
-
-    <!-- Expanded Subsection 6: Full-width Formula Cards without monospace -->
-    <h3 style="margin-top:28px;">6. Zero-Magic-Number First-Principles Formulas &amp; <code>ProbeBW_CRUISE</code>-Isolated Jitter</h3>
+    <h3>6. Zero-Magic-Number First-Principles Formulas &amp; <code>ProbeBW_CRUISE</code>-Isolated Jitter</h3>
     <p>
       Hardcoded tuning constants inevitably clash between two real-world extremes: <strong>low-RTT bursty Wi-Fi</strong> (e.g., 6 ms RTT + 0–10 ms medium-access jitter, requiring jitter tolerance without false window cuts) and <strong>high-RTT saturating FIFOs</strong> (e.g., 200 ms RTT / 50 ms buffer carrying concurrent interactive traffic, requiring tight queue control for low P95/P99). <code>BBRv3Sender</code> therefore replaces all sampling, queuing, policer, and fairness thresholds with closed-form physics and statistical formulas:
     </p>
 
-    <div class="formula-card">
-      <div class="f-title">Coordination Formula A: Delivery-Rate Sampling Floor Δ<i>t</i><sub>min</sub> &amp; Binomial-CV Widening</div>
-      <p>
-        Sampling over too short an interval lets a single pacer burst or ACK compression inflate delivery rate; under heavy random loss, too few packets <i>N</i> per sample create binomial survival variance that BBRv3's 10-round max filter turns into a systematic bandwidth overestimate. Both bounds follow directly:
-      </p>
-      <div class="math-display">
-        <span class="step">
-          <strong>Δ<i>t</i><sub>min</sub> = max(&nbsp;Δ<i>t</i><sub>pace</sub> + <i>G</i>,&nbsp; <span class="frac"><span class="top">RTT<sub>min</sub></span><span class="bot">4</span></span>&nbsp;)</strong>
-          &nbsp;&nbsp;(at least one pacer burst plus timer granularity <i>G</i>, and ≥ 4 samples per round)
-        </span>
-        <span class="step">
-          Survival relative std-dev:&nbsp;
-          <strong>CV(<i>R̂</i><sub>raw</sub>) = √<span class="frac"><span class="top"><i>p</i></span><span class="bot">(1 − <i>p</i>) · <i>N</i></span></span></strong>
-          &nbsp;&nbsp;— widen to&nbsp;
-          <strong><span class="frac"><span class="top">RTT<sub>min</sub></span><span class="bot">2</span></span></strong>
-          &nbsp;&nbsp;when CV &gt; 2 · <i>θ</i><sub>loss</sub>
-        </span>
-      </div>
-      <p style="font-size:13.5px;color:var(--muted);">
-        <strong>Physical meaning</strong>: Here <i>θ</i><sub>loss</sub> = 2% is IETF BBRv3's loss threshold and <i>N</i> ≈ CWND / (4 · MSS) is the expected packet count per base window. Lossless and low-RTT links preserve high temporal resolution while high-loss bulk flows widen automatically—eliminating hardcoded 20 ms / 5% / 100 ms constants.
-      </p>
+    <h4>Coordination Formula A: Delivery-Rate Sampling Floor Δ<i>t</i><sub>min</sub> &amp; Binomial-CV Widening</h4>
+    <p>
+      Sampling over too short an interval lets a single pacer burst or ACK compression inflate delivery rate; under heavy random loss, too few packets <i>N</i> per sample create binomial survival variance that BBRv3's 10-round max filter turns into a systematic bandwidth overestimate. Both bounds follow directly:
+    </p>
+    <div class="math-display">
+      <span class="step">
+        <strong>Δ<i>t</i><sub>min</sub> = max(&nbsp;Δ<i>t</i><sub>pace</sub> + <i>G</i>,&nbsp; <span class="frac"><span class="top">RTT<sub>min</sub></span><span class="bot">4</span></span>&nbsp;)</strong>
+        &nbsp;&nbsp;(at least one pacer burst plus timer granularity <i>G</i>, and ≥ 4 samples per round)
+      </span>
+      <span class="step">
+        Survival relative std-dev:&nbsp;
+        <strong>CV(<i>R̂</i><sub>raw</sub>) = √<span class="frac"><span class="top"><i>p</i></span><span class="bot">(1 − <i>p</i>) · <i>N</i></span></span></strong>
+        &nbsp;&nbsp;— widen to&nbsp;
+        <strong><span class="frac"><span class="top">RTT<sub>min</sub></span><span class="bot">2</span></span></strong>
+        &nbsp;&nbsp;when CV &gt; 2 · <i>θ</i><sub>loss</sub>
+      </span>
     </div>
+    <p style="font-size:13.5px;color:var(--muted);">
+      <strong>Physical meaning</strong>: Here <i>θ</i><sub>loss</sub> = 2% is IETF BBRv3's loss threshold and <i>N</i> ≈ CWND / (4 · MSS) is the expected packet count per base window. Lossless and low-RTT links preserve high temporal resolution while high-loss bulk flows widen automatically—eliminating hardcoded 20 ms / 5% / 100 ms constants.
+    </p>
 
-    <div class="formula-card">
-      <div class="f-title">Coordination Formula B: <code>ProbeBW_CRUISE</code>-Isolated Path Jitter <i>J</i> &amp; 1-RTT Drainable Queue Threshold <i>Q</i><sub>thresh</sub></div>
-      <p>
-        RFC 9002's per-ACK <code>rttVar</code> uses a 1/4 EWMA (~4-ACK time constant): at 200 Mbps, 4 ACKs span just <strong>0.2 ms</strong>, so during 5–10 ms correlated Wi-Fi TXOP jitter <code>rttVar</code> decays to ~0 ms and collapses jitter immunity. Conversely, absorbing <code>Startup</code> (2.77×) or <code>ProbeBW_UP</code> (1.25×) FIFO queue swings into jitter blinds BBRv3 to real 50 ms buffers and inflates concurrent P95/P99 latency.
-      </p>
-      <p>
-        <strong>Clean decoupling</strong>: Update round-timescale path jitter <i>J</i> via symmetric 3/4 EWMA exclusively during steady-rate <strong><code>ProbeBW_CRUISE</code></strong> (1.00×) rounds, and anchor the congestion trigger to the exact queue depth that one <code>ProbeBW_DOWN</code> (<i>g</i><sub>down</sub> = 0.90) round can drain completely:
-      </p>
-      <div class="math-display">
-        <span class="step">
-          Updated only at <code>ProbeBW_CRUISE</code> round end:&nbsp;
-          <strong><i>J</i><sub><i>k</i></sub> = <span class="frac"><span class="top">3</span><span class="bot">4</span></span> <i>J</i><sub><i>k</i>−1</sub> + <span class="frac"><span class="top">1</span><span class="bot">4</span></span> max<sub>round</sub>(rttVar)</strong>
-        </span>
-        <span class="step">
-          Continuous effective queuing delay:&nbsp;
-          <strong><i>Q</i>(<i>t</i>) = max(&nbsp;RTT<sub>stand</sub> − RTT<sub>min</sub>,&nbsp; max(0,&nbsp; RTT<sub>latest</sub> − RTT<sub>min</sub> − 3 <i>J</i>)&nbsp;)</strong>
-        </span>
-        <span class="step">
-          1-RTT drainable queue threshold:&nbsp;
-          <strong><i>Q</i><sub>thresh</sub> = max(&nbsp;(1 − <i>g</i><sub>down</sub>) · RTT<sub>min</sub>,&nbsp; 2<i>G</i>,&nbsp; 3 <i>J</i> + 2<i>G</i>&nbsp;)</strong>
-          &nbsp;&nbsp;, where 1 − <i>g</i><sub>down</sub> = 0.10
-        </span>
-      </div>
-      <div class="example-box">
-        <strong>Two extreme regimes under one unified formula (zero hard RTT split):</strong><br/>
-        • <strong>Wi-Fi 6 ms RTT + 0–10 ms burst jitter</strong>: Cruise learns <i>J</i> ≈ 3–4 ms → <i>Q</i><sub>thresh</sub> = 3<i>J</i> + 2<i>G</i> ≈ <strong>11–14 ms</strong>, absorbing wireless jitter cleanly at <strong>149.2 Mbps</strong> (0.5% drop);<br/>
-        • <strong>200 ms RTT / 50 ms FIFO (zero wireless jitter, loaded interactive coexistence)</strong>: Startup/ProbeUp spikes are excluded so Cruise sees <i>J</i> ≈ 0–1 ms → <i>Q</i><sub>thresh</sub> = 0.10 × 200 ms = <strong>20 ms</strong>; one 0.90× round empties the queue, cutting loaded P95 from 584.8 ms down to <strong>150.1 ms</strong> (P99 = <strong>359.8 ms</strong>).
-      </div>
+    <h4>Coordination Formula B: <code>ProbeBW_CRUISE</code>-Isolated Path Jitter <i>J</i> &amp; 1-RTT Drainable Queue Threshold <i>Q</i><sub>thresh</sub></h4>
+    <p>
+      RFC 9002's per-ACK <code>rttVar</code> uses a 1/4 EWMA (~4-ACK time constant): at 200 Mbps, 4 ACKs span just <strong>0.2 ms</strong>, so during 5–10 ms correlated Wi-Fi TXOP jitter <code>rttVar</code> decays to ~0 ms and collapses jitter immunity. Conversely, absorbing <code>Startup</code> (2.77×) or <code>ProbeBW_UP</code> (1.25×) FIFO queue swings into jitter blinds BBRv3 to real 50 ms buffers and inflates concurrent P95/P99 latency.
+    </p>
+    <p>
+      <strong>Clean decoupling</strong>: Update round-timescale path jitter <i>J</i> via symmetric 3/4 EWMA exclusively during steady-rate <strong><code>ProbeBW_CRUISE</code></strong> (1.00×) rounds, and anchor the congestion trigger to the exact queue depth that one <code>ProbeBW_DOWN</code> (<i>g</i><sub>down</sub> = 0.90) round can drain completely:
+    </p>
+    <div class="math-display">
+      <span class="step">
+        Updated only at <code>ProbeBW_CRUISE</code> round end:&nbsp;
+        <strong><i>J</i><sub><i>k</i></sub> = <span class="frac"><span class="top">3</span><span class="bot">4</span></span> <i>J</i><sub><i>k</i>−1</sub> + <span class="frac"><span class="top">1</span><span class="bot">4</span></span> max<sub>round</sub>(rttVar)</strong>
+      </span>
+      <span class="step">
+        Continuous effective queuing delay:&nbsp;
+        <strong><i>Q</i>(<i>t</i>) = max(&nbsp;RTT<sub>stand</sub> − RTT<sub>min</sub>,&nbsp; max(0,&nbsp; RTT<sub>latest</sub> − RTT<sub>min</sub> − 3 <i>J</i>)&nbsp;)</strong>
+      </span>
+      <span class="step">
+        1-RTT drainable queue threshold:&nbsp;
+        <strong><i>Q</i><sub>thresh</sub> = max(&nbsp;(1 − <i>g</i><sub>down</sub>) · RTT<sub>min</sub>,&nbsp; 2<i>G</i>,&nbsp; 3 <i>J</i> + 2<i>G</i>&nbsp;)</strong>
+        &nbsp;&nbsp;, where 1 − <i>g</i><sub>down</sub> = 0.10
+      </span>
     </div>
+    <p><strong>Two extreme regimes under one unified formula (zero hard RTT split):</strong></p>
+    <ul>
+      <li><strong>Wi-Fi 6 ms RTT + 0–10 ms burst jitter</strong>: Cruise learns <i>J</i> ≈ 3–4 ms → <i>Q</i><sub>thresh</sub> = 3<i>J</i> + 2<i>G</i> ≈ <strong>11–14 ms</strong>, absorbing wireless jitter cleanly at <strong>149.2 Mbps</strong> (0.5% drop);</li>
+      <li><strong>200 ms RTT / 50 ms FIFO (zero wireless jitter, loaded interactive coexistence)</strong>: Startup/ProbeUp spikes are excluded so Cruise sees <i>J</i> ≈ 0–1 ms → <i>Q</i><sub>thresh</sub> = 0.10 × 200 ms = <strong>20 ms</strong>; one 0.90× round empties the queue, cutting loaded P95 from 584.8 ms down to <strong>150.1 ms</strong> (P99 = <strong>359.8 ms</strong>).</li>
+    </ul>
 
-    <div class="formula-card">
-      <div class="f-title">Coordination Formula C: Closed-Form Policer, Excess-Loss, Fairness &amp; Handover Parameters</div>
-      <p>
-        For a zero-queue token-bucket policer of capacity <i>C</i><sub>pol</sub> and random erasure rate <i>p</i><sub>0</sub>, oversending at <i>S</i> = <i>g</i> · <i>C</i><sub>pol</sub> clips delivery to <i>C</i><sub>pol</sub>(1 − <i>p</i><sub>0</sub>), producing an exact wire-loss jump Δ<i>L</i><sub>theory</sub> = (1 − <i>p</i><sub>0</sub>)(1 − 1 / <i>g</i>). All policer, fairness, and below-capacity parameters follow in closed form:
-      </p>
-      <div class="math-display">
-        <span class="step">
-          Policer wire-loss jump threshold:&nbsp;
-          <strong>Δ<i>L</i><sub>thresh</sub>(<i>p</i><sub>0</sub>, <i>g</i>, <i>n</i>) = max(&nbsp;<span class="frac"><span class="top">1</span><span class="bot">2</span></span> (1 − <i>p</i><sub>0</sub>) · (1 − <span class="frac"><span class="top">1</span><span class="bot"><i>g</i></span></span>),&nbsp; 3 · √<span class="frac"><span class="top"><i>p</i><sub>0</sub>(1 − <i>p</i><sub>0</sub>)</span><span class="bot"><i>n</i></span></span>&nbsp;)</strong>
-        </span>
-        <span class="step">
-          Symmetric gentle probe gain &amp; hold duration:&nbsp;
-          <strong><i>g</i><sub>gentle</sub> = <span class="frac"><span class="top">1</span><span class="bot"><i>g</i><sub>down</sub></span></span> = <span class="frac"><span class="top">1</span><span class="bot">0.90</span></span> ≈ 1.111×</strong>
-          &nbsp;&nbsp;,&nbsp;&nbsp;
-          <strong><i>T</i><sub>hold</sub> = max(<i>N</i><sub>filter</sub> · RTT<sub>min</sub>,&nbsp; <i>T</i><sub>cruise</sub>)</strong>
-        </span>
-        <span class="step">
-          Startup oversend ratio &amp; Cruise AIMD factor:&nbsp;
-          <strong><i>r</i><sub>startup</sub> = √<i>g</i><sub>startup</sub> = √2.77 ≈ 1.664×</strong>
-          &nbsp;&nbsp;,&nbsp;&nbsp;
-          <strong><i>γ</i><sub>AIMD</sub> = <i>β</i><sup>1/3</sup> = 0.70<sup>1/3</sup> ≈ 0.888</strong>
-        </span>
-        <span class="step">
-          Neutral fixed-point deep-down gain (only when no fresh <code>downLossCap</code> confirms pure BEC):&nbsp;
-          <strong><i>g</i><sub>down,deep</sub> = min(&nbsp;<i>g</i><sub>down</sub>,&nbsp; max(<i>g</i><sub>drain</sub>,&nbsp; <i>g</i><sub>down</sub> · (1 − <i>p</i><sub>0</sub>))&nbsp;)</strong>
-        </span>
-      </div>
-      <p style="font-size:13.5px;color:var(--muted);">
-        <strong>Additional notes</strong>: (1) <strong>Excess-loss guard</strong> requires both the 3<i>σ</i> binomial upper bound <i>p</i><sub>0</sub> + 3<i>σ</i> and byte conservation (raw delivery clipped below expected surviving rate) on non-ECN, non-<code>ProbeBW_DOWN</code> rounds; (2) <strong>High-loss wire utilization</strong>: once a fresh <code>downLossCap</code> confirms physical BEC erasure (<i>ε</i><sub>rand</sub> ≤ <code>downLossCap</code>), <code>ProbeBW_DOWN</code> stays at standard 0.90× instead of dipping to 0.90(1 − <i>p</i><sub>0</sub>), preserving physical wire utilization at 40%–60% loss; (3) <strong>Symmetric route-change recovery</strong>: permanent upward RTT shifts refresh via <code>ProbeRTT</code> (10 s window), while established flows (round &gt; 10) experiencing a &gt; 15% base RTT drop (e.g., 4G → Wi-Fi handover) symmetrically clear stale path caps and reclaim capacity without disturbing late-comers joining a standing FIFO (<code>S2</code> converges at <strong>Jain = 0.997</strong>).
-      </p>
+    <h4>Coordination Formula C: Closed-Form Policer, Excess-Loss, Fairness &amp; Handover Parameters</h4>
+    <p>
+      For a zero-queue token-bucket policer of capacity <i>C</i><sub>pol</sub> and random erasure rate <i>p</i><sub>0</sub>, oversending at <i>S</i> = <i>g</i> · <i>C</i><sub>pol</sub> clips delivery to <i>C</i><sub>pol</sub>(1 − <i>p</i><sub>0</sub>), producing an exact wire-loss jump Δ<i>L</i><sub>theory</sub> = (1 − <i>p</i><sub>0</sub>)(1 − 1 / <i>g</i>). All policer, fairness, and below-capacity parameters follow in closed form:
+    </p>
+    <div class="math-display">
+      <span class="step">
+        Policer wire-loss jump threshold:&nbsp;
+        <strong>Δ<i>L</i><sub>thresh</sub>(<i>p</i><sub>0</sub>, <i>g</i>, <i>n</i>) = max(&nbsp;<span class="frac"><span class="top">1</span><span class="bot">2</span></span> (1 − <i>p</i><sub>0</sub>) · (1 − <span class="frac"><span class="top">1</span><span class="bot"><i>g</i></span></span>),&nbsp; 3 · √<span class="frac"><span class="top"><i>p</i><sub>0</sub>(1 − <i>p</i><sub>0</sub>)</span><span class="bot"><i>n</i></span></span>&nbsp;)</strong>
+      </span>
+      <span class="step">
+        Symmetric gentle probe gain &amp; hold duration:&nbsp;
+        <strong><i>g</i><sub>gentle</sub> = <span class="frac"><span class="top">1</span><span class="bot"><i>g</i><sub>down</sub></span></span> = <span class="frac"><span class="top">1</span><span class="bot">0.90</span></span> ≈ 1.111×</strong>
+        &nbsp;&nbsp;,&nbsp;&nbsp;
+        <strong><i>T</i><sub>hold</sub> = max(<i>N</i><sub>filter</sub> · RTT<sub>min</sub>,&nbsp; <i>T</i><sub>cruise</sub>)</strong>
+      </span>
+      <span class="step">
+        Startup oversend ratio &amp; Cruise AIMD factor:&nbsp;
+        <strong><i>r</i><sub>startup</sub> = √<i>g</i><sub>startup</sub> = √2.77 ≈ 1.664×</strong>
+        &nbsp;&nbsp;,&nbsp;&nbsp;
+        <strong><i>γ</i><sub>AIMD</sub> = <i>β</i><sup>1/3</sup> = 0.70<sup>1/3</sup> ≈ 0.888</strong>
+      </span>
+      <span class="step">
+        Neutral fixed-point deep-down gain (only when no fresh <code>downLossCap</code> confirms pure BEC):&nbsp;
+        <strong><i>g</i><sub>down,deep</sub> = min(&nbsp;<i>g</i><sub>down</sub>,&nbsp; max(<i>g</i><sub>drain</sub>,&nbsp; <i>g</i><sub>down</sub> · (1 − <i>p</i><sub>0</sub>))&nbsp;)</strong>
+      </span>
     </div>
+    <p style="font-size:13.5px;color:var(--muted);">
+      <strong>Additional notes</strong>: (1) <strong>Excess-loss guard</strong> requires both the 3<i>σ</i> binomial upper bound <i>p</i><sub>0</sub> + 3<i>σ</i> and byte conservation (raw delivery clipped below expected surviving rate) on non-ECN, non-<code>ProbeBW_DOWN</code> rounds; (2) <strong>High-loss wire utilization</strong>: once a fresh <code>downLossCap</code> confirms physical BEC erasure (<i>ε</i><sub>rand</sub> ≤ <code>downLossCap</code>), <code>ProbeBW_DOWN</code> stays at standard 0.90× instead of dipping to 0.90(1 − <i>p</i><sub>0</sub>), preserving physical wire utilization at 40%–60% loss; (3) <strong>Symmetric route-change recovery</strong>: permanent upward RTT shifts refresh via <code>ProbeRTT</code> (10 s window), while established flows (round &gt; 10) experiencing a &gt; 15% base RTT drop (e.g., 4G → Wi-Fi handover) symmetrically clear stale path caps and reclaim capacity without disturbing late-comers joining a standing FIFO (<code>S2</code> converges at <strong>Jain = 0.997</strong>).
+    </p>
   </section>
 
   <!-- SECTION 6: OVERHEAD ACCOUNTING -->
