@@ -1286,62 +1286,60 @@
       <strong>实测效果</strong>：10 ms 浅缓冲 FIFO 单流<strong>稳态发包倍率从 1.81× 骤降至 0.97×</strong>（吞吐 222.5–246.3 Mbps）；CoDel 5 ms AQM 单流稳态 <strong>1.04×</strong>，队列丢包大降 3.5×。
     </p>
 
-    <h3>6. 零 Magic Number 第一性原理公式体系与 <code>ProbeBW_CRUISE</code> 隔离抖动</h3>
+    <h3>6. BBRv3 自适应控制边界：采样、抖动隔离与限速器判定</h3>
     <p>
-      在早期调优中，经验阈值往往在两类极端真实网络之间顾此失彼：一端是<strong>低延迟 Wi-Fi 突发抖动</strong>（如 6 ms RTT + 0–10 ms 无线接入抖动，要求对随机抖动足够宽容、绝不误降窗），另一端是<strong>高延迟满载有限队列</strong>（如 200 ms RTT / 50 ms FIFO 伴随并发交互流，要求对真实排队极度敏感、严控 P95/P99 延迟）。为此，<code>BBRv3Sender</code> 将采样、排队、限速器与公平性四大模块的全部阈值重构为无魔法数的第一性原理闭式公式：
+      静态经验阈值很难同时适应差异极大的真实链路：低延迟 Wi-Fi 存在 5–10 ms 无线接入抖动，需要避免将非拥塞 RTT 波动误判为排队；高延迟链路共享有限路由器 FIFO 时，又必须尽早抑制真实队列积压以保护并发交互流的尾延迟。为此，<code>BBRv3Sender</code> 将带宽采样间隔、排队触发阈值与限速器判定边界统一由链路 RTT、发送步调与二项丢包统计推导给出，避免针对特定网络硬编码分段规则：
     </p>
 
-    <h4>协同公式 A：带宽采样下界 Δ<i>t</i><sub>min</sub> 与二项存活率变异系数扩窗</h4>
+    <h4>A. 带宽采样窗口 Δ<i>t</i><sub>min</sub> 与高丢包方差扩窗</h4>
     <p>
-      采样窗口太短会被单次 Pacer 突发或 ACK 压缩把瞬时交付率高估数倍；在高随机丢包下，窗口内包数 <i>N</i> 偏少时，二项存活率波动经 BBRv3 的 10 轮极大值滤波器放大，同样会系统性高估带宽。由此直接导出两条闭式边界：
+      采样时间窗过短时，单次 Pacer 突发或 ACK 压缩会显著高估瞬时交付率；在高随机丢包下，若窗口内包数 <i>N</i> 偏少，二项存活率波动经 BBRv3 的 10 轮极大值滤波器放大后，同样会系统性高估带宽。采样窗下界由发送突发尺度与存活率相对标准差共同约束：
     </p>
     <div class="math-display">
       <span class="step">
         <strong>Δ<i>t</i><sub>min</sub> = max(&nbsp;Δ<i>t</i><sub>pace</sub> + <i>G</i>,&nbsp; <span class="frac"><span class="top">RTT<sub>min</sub></span><span class="bot">4</span></span>&nbsp;)</strong>
-        &nbsp;&nbsp;（至少覆盖 1 次 Pacer 突发与时钟粒度 <i>G</i>，且每轮至少采样 4 次）
+        &nbsp;&nbsp;（覆盖单次 Pacer 突发与时钟粒度 <i>G</i>，且每轮至少采样 4 次）
       </span>
       <span class="step">
-        高丢包大窗下存活率相对标准差：&nbsp;
         <strong>CV(<i>R̂</i><sub>raw</sub>) = √<span class="frac"><span class="top"><i>p</i></span><span class="bot">(1 − <i>p</i>) · <i>N</i></span></span></strong>
-        &nbsp;&nbsp;，当 CV &gt; 2 · <i>θ</i><sub>loss</sub> 时自动扩窗至&nbsp;
+        &nbsp;&nbsp;，当 CV &gt; 2 · <i>θ</i><sub>loss</sub> 时将采样下界放宽至&nbsp;
         <strong><span class="frac"><span class="top">RTT<sub>min</sub></span><span class="bot">2</span></span></strong>
       </span>
     </div>
     <p style="font-size:13.5px;color:var(--muted);">
-      <strong>物理解释</strong>：式中 <i>θ</i><sub>loss</sub> = 2% 为 IETF BBRv3 标准丢包阈值，<i>N</i> ≈ CWND / (4 · MSS) 为单次基础采样窗内期望包数。无丢包或低延迟链路自动保持高时间分辨率；一旦进入高丢包大窗，按真实二项方差连续决定是否扩窗，彻底取代硬编码的 20 ms / 5% / 100 ms 魔法数。
+      式中 <i>θ</i><sub>loss</sub> = 2% 为 BBRv3 丢包阈值，<i>N</i> ≈ CWND / (4 · MSS) 为基础采样窗内期望包数。无损及低延迟链路保持较高时间分辨率，高丢包大窗流则随二项方差自动扩窗以抑制带宽过估。
     </p>
 
-    <h4>协同公式 B：<code>ProbeBW_CRUISE</code> 隔离的轮次级抖动 <i>J</i> 与 1-RTT 可排空排队阈值 <i>Q</i><sub>thresh</sub></h4>
+    <h4>B. 巡航期抖动隔离 <i>J</i> 与单轮可排空排队阈值 <i>Q</i><sub>thresh</sub></h4>
     <p>
-      为什么 RFC 9002 自带的 <code>rttVar</code> 不能直接用于高速无线抖动？因为 <code>rttVar</code> 是<strong>逐 ACK 的 1/4 指数平滑</strong>（时间常数仅约 4 个 ACK）：在 200 Mbps 下每 0.05 ms 就有一个 ACK，4 个 ACK 仅相当于 <strong>0.2 ms</strong>——遇到持续 5–10 ms 的 Wi-Fi TXOP 相关性抖动时，<code>rttVar</code> 在 1 ms 内就衰减归零，导致抖动保护塌缩；反过来，若把 <code>Startup</code>（2.77×）或 <code>ProbeBW_UP</code>（1.25×）自己灌满 FIFO 产生的 RTT 剧烈充放尖峰混进抖动估计，又会把 50 ms 真实路由器排队误当成“链路抖动”而失明，拖垮并发交互流的 P95/P99。
+      RFC 9002 的 <code>rttVar</code> 采用逐 ACK 的 1/4 指数平滑（时间常数约 4 个 ACK）：在 200 Mbps 链路上 4 个 ACK 仅跨越约 0.2 ms，面对持续 5–10 ms 的 Wi-Fi TXOP 相关性抖动会迅速衰减归零，导致误降窗；反之，若将 <code>Startup</code>（2.77×）或 <code>ProbeBW_UP</code>（1.25×）主动填满 FIFO 产生的 RTT 波动计入抖动估计，则会掩盖真实的路由器排队，拖累并发交互流的 P95/P99。
     </p>
     <p>
-      <strong>解法非常干净</strong>：只在恒速稳态的 <strong><code>ProbeBW_CRUISE</code></strong>（1.00× 发包）轮次内，用对称的 3/4 轮次级 EWMA 吸收当轮观测到的峰值偏差，并把排队触发阈值直接锚定到 <code>ProbeBW_DOWN</code>（<i>g</i><sub>down</sub> = 0.90）单轮能够彻底排空的队列预算：
+      因此，路径抖动 <i>J</i> 仅在恒速稳态的 <code>ProbeBW_CRUISE</code>（1.00×）轮次结束时以轮次级 3/4 EWMA 更新，排队触发阈值则锚定在单轮 <code>ProbeBW_DOWN</code>（<i>g</i><sub>down</sub> = 0.90）能够排空的队列深度与抖动包络的较大值：
     </p>
     <div class="math-display">
       <span class="step">
-        仅在 <code>ProbeBW_CRUISE</code> 轮末更新路径抖动：&nbsp;
+        巡航轮末抖动更新：&nbsp;
         <strong><i>J</i><sub><i>k</i></sub> = <span class="frac"><span class="top">3</span><span class="bot">4</span></span> <i>J</i><sub><i>k</i>−1</sub> + <span class="frac"><span class="top">1</span><span class="bot">4</span></span> max<sub>round</sub>(rttVar)</strong>
       </span>
       <span class="step">
-        连续统一有效排队延迟：&nbsp;
+        有效排队延迟：&nbsp;
         <strong><i>Q</i>(<i>t</i>) = max(&nbsp;RTT<sub>stand</sub> − RTT<sub>min</sub>,&nbsp; max(0,&nbsp; RTT<sub>latest</sub> − RTT<sub>min</sub> − 3 <i>J</i>)&nbsp;)</strong>
       </span>
       <span class="step">
-        1-RTT 可排空排队触发阈值：&nbsp;
+        排队触发阈值：&nbsp;
         <strong><i>Q</i><sub>thresh</sub> = max(&nbsp;(1 − <i>g</i><sub>down</sub>) · RTT<sub>min</sub>,&nbsp; 2<i>G</i>,&nbsp; 3 <i>J</i> + 2<i>G</i>&nbsp;)</strong>
-        &nbsp;&nbsp;，其中 1 − <i>g</i><sub>down</sub> = 0.10
+        &nbsp;&nbsp;（1 − <i>g</i><sub>down</sub> = 0.10）
       </span>
     </div>
-    <p><strong>两类极端链路代入对照（同一组公式，零分段硬切）：</strong></p>
     <ul>
-      <li><strong>Wi-Fi 6 ms RTT + 0–10 ms 无线突发抖动</strong>：稳态 Cruise 测得 <i>J</i> ≈ 3–4 ms → <i>Q</i><sub>thresh</sub> = 3<i>J</i> + 2<i>G</i> ≈ <strong>11–14 ms</strong>，完整包住无线接入抖动，真机实测稳跑 <strong>149.2 Mbps</strong>（0.5% 丢包）；</li>
-      <li><strong>200 ms RTT / 50 ms 有限 FIFO（无无线抖动，满载并发交互流）</strong>：Startup/ProbeUp 的排队尖峰被隔离，Cruise 阶段 <i>J</i> ≈ 0–1 ms → <i>Q</i><sub>thresh</sub> = 0.10 × 200 ms = <strong>20 ms</strong>，单轮 0.90× <code>ProbeBW_DOWN</code> 即可彻底排空队列，满载共存 P95 从 584.8 ms 压回 <strong>150.1 ms</strong>（P99 = <strong>359.8 ms</strong>）。</li>
+      <li><strong>低延迟抖动链路（Wi-Fi 6 ms RTT + 0–10 ms 突发抖动）</strong>：巡航期收敛至 <i>J</i> ≈ 3–4 ms，<i>Q</i><sub>thresh</sub> = 3<i>J</i> + 2<i>G</i> ≈ 11–14 ms，覆盖无线接入抖动，实测吞吐 <strong>149.2 Mbps</strong>（丢包 0.5%）。</li>
+      <li><strong>高延迟有限队列（200 ms RTT / 50 ms FIFO，并发交互流）</strong>：启动与探测尖峰被隔离，巡航期 <i>J</i> ≈ 0–1 ms，<i>Q</i><sub>thresh</sub> = 0.10 × 200 ms = 20 ms，单轮 0.90× 即可排空队列，满载共存 P95 为 <strong>150.1 ms</strong>（P99 = <strong>359.8 ms</strong>）。</li>
     </ul>
 
-    <h4>协同公式 C：令牌桶限速器、过量丢包守卫、公平性与路由切换闭式参数</h4>
+    <h4>C. 令牌桶限速器、过量丢包与路由切换边界</h4>
     <p>
-      对于容量为 <i>C</i><sub>pol</sub>、固有随机丢包率为 <i>p</i><sub>0</sub> 的零队列令牌桶限速器，发送速率超发至 <i>S</i> = <i>g</i> · <i>C</i><sub>pol</sub> 时，交付率截平为 <i>C</i><sub>pol</sub>(1 − <i>p</i><sub>0</sub>)，理论线损跳变严格满足分段守恒律 Δ<i>L</i><sub>theory</sub> = (1 − <i>p</i><sub>0</sub>)(1 − 1 / <i>g</i>)。由此将全部限速器、过量丢包、公平性与路由切换常数统一为闭式表达：
+      在容量为 <i>C</i><sub>pol</sub>、固有随机丢包率为 <i>p</i><sub>0</sub> 的零队列令牌桶限速器下，当发送速率达到 <i>S</i> = <i>g</i> · <i>C</i><sub>pol</sub> 时，存活交付率被截平为 <i>C</i><sub>pol</sub>(1 − <i>p</i><sub>0</sub>)，理论线损增量为 Δ<i>L</i><sub>theory</sub> = (1 − <i>p</i><sub>0</sub>)(1 − 1 / <i>g</i>)。由此导出限速器判定、温和探测、公平性与深降增益的闭式参数：
     </p>
     <div class="math-display">
       <span class="step">
@@ -1349,25 +1347,28 @@
         <strong>Δ<i>L</i><sub>thresh</sub>(<i>p</i><sub>0</sub>, <i>g</i>, <i>n</i>) = max(&nbsp;<span class="frac"><span class="top">1</span><span class="bot">2</span></span> (1 − <i>p</i><sub>0</sub>) · (1 − <span class="frac"><span class="top">1</span><span class="bot"><i>g</i></span></span>),&nbsp; 3 · √<span class="frac"><span class="top"><i>p</i><sub>0</sub>(1 − <i>p</i><sub>0</sub>)</span><span class="bot"><i>n</i></span></span>&nbsp;)</strong>
       </span>
       <span class="step">
-        限速器对称温和探测增益与保持期：&nbsp;
+        温和探测增益与保持期：&nbsp;
         <strong><i>g</i><sub>gentle</sub> = <span class="frac"><span class="top">1</span><span class="bot"><i>g</i><sub>down</sub></span></span> = <span class="frac"><span class="top">1</span><span class="bot">0.90</span></span> ≈ 1.111×</strong>
         &nbsp;&nbsp;，&nbsp;&nbsp;
         <strong><i>T</i><sub>hold</sub> = max(<i>N</i><sub>filter</sub> · RTT<sub>min</sub>,&nbsp; <i>T</i><sub>cruise</sub>)</strong>
       </span>
       <span class="step">
-        Startup 超发倍率与 Cruise 公平性 AIMD 因子：&nbsp;
+        启动超发倍率与巡航 AIMD 因子：&nbsp;
         <strong><i>r</i><sub>startup</sub> = √<i>g</i><sub>startup</sub> = √2.77 ≈ 1.664×</strong>
         &nbsp;&nbsp;，&nbsp;&nbsp;
         <strong><i>γ</i><sub>AIMD</sub> = <i>β</i><sup>1/3</sup> = 0.70<sup>1/3</sup> ≈ 0.888</strong>
       </span>
       <span class="step">
-        中性不动点破除降速增益（仅在无新鲜 <code>downLossCap</code> 确认纯随机丢包时启用）：&nbsp;
+        低排队中性不动点破除增益：&nbsp;
         <strong><i>g</i><sub>down,deep</sub> = min(&nbsp;<i>g</i><sub>down</sub>,&nbsp; max(<i>g</i><sub>drain</sub>,&nbsp; <i>g</i><sub>down</sub> · (1 − <i>p</i><sub>0</sub>))&nbsp;)</strong>
       </span>
     </div>
-    <p style="font-size:13.5px;color:var(--muted);">
-      <strong>补充说明</strong>：① <strong>过量丢包守卫</strong>在无 ECN 且非 <code>ProbeBW_DOWN</code> 轮次同时检验二项 3<i>σ</i> 上界 <i>p</i><sub>0</sub> + 3<i>σ</i> 与字节守恒（原始交付低于预期存活速率），避免 ECN 拥塞控制或切换期重复压窗；② <strong>高丢包线速保护</strong>：一旦新鲜的 <code>downLossCap</code> 已确认当前为真实随机丢包信道（<i>ε</i><sub>rand</sub> ≤ <code>downLossCap</code>），<code>ProbeBW_DOWN</code> 保持标准 0.90× 而不反复深跌至 0.90(1 − <i>p</i><sub>0</sub>)，避免浪费 40%–60% 丢包下的物理发送利用率；③ <strong>双向路由切换对称释放</strong>：基础 RTT 永久变长时由 <code>ProbeRTT</code>（10 秒老化窗）发现并释放旧路径上限；成熟流（轮次 &gt; 10）基础 RTT 骤降超过 15%（如 4G 切回 Wi-Fi）时，对称释放旧路径的限速与窗口上限并立刻重探，同时不误伤刚加入满队列的后入流（<code>S2</code> 收敛 <strong>Jain = 0.997</strong>）。
-    </p>
+    <p>配套运行守卫如下：</p>
+    <ul>
+      <li><strong>过量丢包判定</strong>：仅在无 ECN 且非 <code>ProbeBW_DOWN</code> 轮次触发，并同时要求满足二项 3<i>σ</i> 上界 <i>p</i><sub>0</sub> + 3<i>σ</i> 与字节守恒约束（原始交付低于预期存活速率），避免与 ECN 或降速阶段叠加压窗。</li>
+      <li><strong>高丢包线速利用率保护</strong>：一旦近期 <code>downLossCap</code> 确认当前丢包属于无队列随机信道（<i>ε</i><sub>rand</sub> ≤ <code>downLossCap</code>），<code>ProbeBW_DOWN</code> 保持标准 0.90× 而不再深降至 0.90(1 − <i>p</i><sub>0</sub>)，避免在 40%–60% 丢包下反复损失物理发送利用率。</li>
+      <li><strong>双向路由切换恢复</strong>：基础 RTT 永久拉长时由 <code>ProbeRTT</code>（10 秒老化窗）刷新基线并解除旧上限；成熟连接（轮次 &gt; 10）基础 RTT 骤降超过 15%（如蜂窝切回 Wi-Fi）时，同步清除旧路径限速与窗口上限以立即重探，同时不干扰满队列中刚加入的后入流（<code>S2</code> 收敛 <strong>Jain = 0.997</strong>）。</li>
+    </ul>
   </section>
 
   <!-- SECTION 6: OVERHEAD & EXTRA TRAFFIC ACCOUNTING -->
