@@ -609,6 +609,7 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		h.qlogMetricsUpdated()
 	}
 
+	h.connStats.CongestionWindow.Store(uint64(cc.GetCongestionWindow()))
 	h.setLossDetectionTimer(rcvTime)
 	return acked1RTTPacket, nil
 }
@@ -1102,7 +1103,12 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 							p.wireLostRecorded = true
 						}
 					}
+					prevLost := h.connStats.PacketsLost.Load()
 					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
+					if h.connStats.PacketsLost.Load() == prevLost {
+						h.connStats.PacketsLost.Add(1)
+						h.connStats.BytesLost.Add(uint64(p.Length))
+					}
 				}
 				h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
 					PacketNumber: congestionExt.PacketNumber(pn),

@@ -410,13 +410,13 @@ func TestBBRv3ZeroQueuePolicerDetectionAndGentleProbing(t *testing.T) {
 	require.Equal(t, probeBWDown, b.probePhase)
 	require.Less(t, b.maxBW, BandwidthFromDelta(22_000_000, time.Second), "maxBW window must clamp to policer rate")
 
-	// After policer hold expires, Refill -> ProbeBW-Up must use gentle 1.10x pacing gain.
+	// After policer hold expires, Refill -> ProbeBW-Up must use gentle symmetric pacing gain.
 	d.now = b.policerHoldUntil.Add(time.Second)
 	b.probePhase = probeBWRefill
 	b.roundRawMaxBW = BandwidthFromDelta(18_000_000, time.Second)
 	b.onRoundComplete(d.now, 70*time.Millisecond)
 	require.Equal(t, probeBWUp, b.probePhase)
-	require.InDelta(t, 1.10, b.pacingGain, 1e-9, "confirmed policer must use gentle 1.10x probe gain")
+	require.InDelta(t, bbrGentleProbeUpPacingGain, b.pacingGain, 1e-9, "confirmed policer must use gentle symmetric probe gain")
 }
 
 // finishDown feeds one sealed below-capacity phase with the given counts.

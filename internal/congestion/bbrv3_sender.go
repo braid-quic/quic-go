@@ -35,6 +35,7 @@ const (
 	bbrStartupPacingGain     = 2.77 // 2 / ln(2) rounded down to BBRv3's 2.77
 	bbrStartupCwndGain       = 2.0
 	bbrDrainPacingGain       = 0.35 // BBRv3 Drain gain (1 / 2.89) drains Startup queue in ~1 RTT
+	bbrFastDrainPacingGain   = 0.75 // Classic BBRv2 ProbeBW_DOWN gain for rapid queue/overflow drain
 	bbrProbeBWDownPacingGain = 0.90 // BBRv3 ProbeBW_DOWN gain (raised from BBRv3's 0.75)
 	bbrProbeBWUpPacingGain   = 1.25
 	bbrProbeBWCwndGain       = 2.0
@@ -51,6 +52,18 @@ const (
 	bbrBWFilterRounds        = 10
 	bbrInitialCWND           = 32 // packets
 	bbrMinCWND               = 4  // packets
+
+	// Derived FEC / Policer / Fairness constants (from core BBRv3 & FEC bounds):
+	bbrMaxRandLossComp         = 0.72                                    // max FEC-recoverable erasure rate for BW compensation
+	bbrGentleProbeUpPacingGain = 1.0 / bbrProbeBWDownPacingGain          // ~1.111x: geometrically symmetric with 0.90x Down gain
+	bbrProbePlateauRatio       = 1.0 + (bbrProbeBWUpPacingGain-1.0)/2.0  // 1.125x: half of ProbeBW_UP increment
+	bbrPolicerEffThresh        = 1.0 - bbrHeadroom                       // 0.85: between 1/1.25 (0.80) policer efficiency and 1.0
+	bbrLowBDPMSS               = 3 * bbrInitialCWND                      // 96 MSS: low-BDP policer protection floor
+)
+
+var (
+	bbrCruiseAIMDFactor        = math.Cbrt(bbrBeta)              // ~0.888: spreads bbrBeta (0.70) across 3 trims (~6 rounds)
+	bbrStartupPolicerSendRatio = math.Sqrt(bbrStartupPacingGain) // ~1.664: geometric midpoint of [1.0, 2.77]
 )
 
 type bwSample struct {
@@ -151,6 +164,8 @@ type BBRv3Sender struct {
 	policerHoldUntil     monotime.Time
 	recentMaxQ           time.Duration
 	recentMaxQAt         monotime.Time
+	roundMaxRTTVar       time.Duration // peak RFC 9002 rttVar observed within the current round
+	pathJitter           time.Duration // round-timescale EWMA of rttVar (avoids 4-ACK decay on correlated jitter)
 	pacingGain           float64
 	cwndGain             float64
 
@@ -259,8 +274,103 @@ func (b *BBRv3Sender) MinRTT() time.Duration {
 	return b.minRTT
 }
 
+// excessLossUpperBound returns the 3-sigma one-sided binomial upper bound on
+// expected loss rate under the null hypothesis of pure random erasure p0 over n packets.
+func excessLossUpperBound(p0 float64, n uint64) float64 {
+	if n == 0 {
+		return 1.0
+	}
+	p := max(min(p0, 0.99), 0.01)
+	sigma := math.Sqrt(p * (1.0 - p) / float64(n))
+	return p0 + 3.0*sigma
+}
+
+// policerLossDeltaThresh returns the wire-loss jump threshold for zero-queue policer
+// detection: max of half the theoretical policer clipping jump (1-p0)*(1-1/gain) and
+// the 3-sigma binomial noise floor over n packets.
+func policerLossDeltaThresh(baseLoss, gain float64, n uint64) float64 {
+	p0 := min(max(baseLoss, 0), bbrMaxRandLossComp)
+	physHalf := 0.5 * (1.0 - p0) * (1.0 - 1.0/max(gain, 1.01))
+	if n == 0 {
+		return physHalf
+	}
+	p := max(min(p0, 0.99), 0.01)
+	statFloor := 3.0 * math.Sqrt(p*(1.0-p)/float64(n))
+	return max(physHalf, statFloor)
+}
+
+// policerHoldDuration holds a confirmed policer ceiling for at least one full
+// bandwidth filter window and one ProbeBW_CRUISE interval so pre-policer maxBW
+// samples age out cleanly.
+func (b *BBRv3Sender) policerHoldDuration() time.Duration {
+	return max(bbrBWFilterRounds*b.currentMinRTT(), b.bwProbeWait)
+}
+
+func (b *BBRv3Sender) standingRTT(latestRTT time.Duration) time.Duration {
+	if b.rttStats != nil && b.rttStats.MinRTT() > 0 {
+		if srtt := b.rttStats.SmoothedRTT(); srtt > 0 {
+			if latestRTT > 0 {
+				return min(srtt, latestRTT)
+			}
+			return srtt
+		}
+	}
+	return latestRTT
+}
+
+func (b *BBRv3Sender) effectiveJitter() time.Duration {
+	if b.pathJitter > 0 {
+		return b.pathJitter
+	}
+	if b.rttStats != nil && b.rttStats.MinRTT() > 0 {
+		return b.rttStats.MeanDeviation()
+	}
+	return 0
+}
+
+// effectiveQueueDelay estimates queuing delay Q(t) = RTT(t) - minRTT - J(t)
+// as the max of standing smoothed queue and jitter-subtracted instantaneous queue
+// (latestRTT - minRTT - 3*pathJitter), avoiding any hard RTT-regime split.
+func (b *BBRv3Sender) effectiveQueueDelay(latestRTT time.Duration) time.Duration {
+	if b.minRTT <= 0 {
+		return 0
+	}
+	standRTT := b.standingRTT(latestRTT)
+	var qStand time.Duration
+	if standRTT > b.minRTT {
+		qStand = standRTT - b.minRTT
+	}
+	var qInst time.Duration
+	if latestRTT > b.minRTT {
+		jitterEnv := 3 * b.effectiveJitter()
+		if raw := latestRTT - b.minRTT; raw > jitterEnv {
+			qInst = raw - jitterEnv
+		}
+	}
+	return max(qStand, qInst)
+}
+
+// minSampleDuration returns the delivery-rate sampling window lower bound:
+// at least one pacer burst (minPacingDelay + TimerGranularity) to avoid
+// single-burst inflation, and minRTT/4 so each round yields multiple samples.
+func (b *BBRv3Sender) minSampleDuration() time.Duration {
+	pacerBurst := minPacingDelay + protocol.TimerGranularity
+	return max(pacerBurst, b.currentMinRTT()/4)
+}
+
 func (b *BBRv3Sender) queueThresh() time.Duration {
-	return max(8*time.Millisecond, time.Duration(float64(b.minRTT)*0.12))
+	// ProbeBW_DOWN (0.90x) drains (1 - bbrProbeBWDownPacingGain) * minRTT = 0.10 * minRTT
+	// of queue per RTT; trigger once queue exceeds this 1-RTT drainable budget (or above
+	// the clean-round 3*pathJitter + 2*G noise floor on jittery low-RTT wireless paths).
+	drainableQ := time.Duration(float64(b.minRTT) * (1.0 - bbrProbeBWDownPacingGain))
+	thresh := max(drainableQ, 2*protocol.TimerGranularity)
+	if j := b.effectiveJitter(); j > 0 {
+		jitterFloor := 3*j + 2*protocol.TimerGranularity
+		if jitterFloor > thresh {
+			thresh = jitterFloor
+		}
+	}
+	return thresh
 }
 
 func (b *BBRv3Sender) policerActiveAt(now monotime.Time) bool {
@@ -325,7 +435,7 @@ func (b *BBRv3Sender) pacingRate() Bandwidth {
 	// raw delivery rate so phase-tagged downLoss sampling cannot stay trapped above
 	// a shallow-buffer or policer ceiling.
 	if b.mode == bbrDrain && b.fecMode.Load() && b.downPhasePreRawBW > 0 {
-		drainCap := Bandwidth(float64(b.downPhasePreRawBW) * 0.70)
+		drainCap := Bandwidth(float64(b.downPhasePreRawBW) * bbrBeta)
 		if drainCap > 0 && rate > drainCap {
 			rate = drainCap
 		}
@@ -505,6 +615,22 @@ func (b *BBRv3Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 		// taken with the queue still standing. Expiry is left to ProbeRTT, which drains
 		// the queue first and then adopts the lowest RTT it measured.
 		if b.minRTT == 0 || latestRTT <= b.minRTT {
+			if b.mode == bbrProbeBW && b.roundCount > bbrBWFilterRounds && b.minRTT > 0 && latestRTT < time.Duration(float64(b.minRTT)*bbrPolicerEffThresh) {
+				// Base propagation RTT dropped significantly (> bbrHeadroom) on an established
+				// flow: symmetric with ProbeRTT route-step-up, release stale caps and reclaim.
+				b.inflightHi = protocol.MaxByteCount
+				b.resetLowerBounds()
+				b.policerConfirmed = false
+				b.policerRawCeiling = 0
+				b.downCapConfirmed = false
+				b.policerHoldUntil = 0
+				b.downLossCap = -1
+				b.downAccSent, b.downAccAcked = 0, 0
+				b.recentMaxQ = 0
+				b.recentMaxQAt = now
+				b.reclaimingRoute = true
+				b.bwProbeWait = latestRTT
+			}
 			b.minRTT = latestRTT
 			b.minRTTStamp = now
 		} else if latestRTT <= b.minRTT+emptyQueueTol && b.wireLossEst < 0.005 && b.roundLost == 0 && b.ecnEvents == 0 {
@@ -516,10 +642,12 @@ func (b *BBRv3Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 		if b.mode == bbrProbeRTT && !b.probeRTTEnd.IsZero() && (b.probeRTTMin == 0 || latestRTT < b.probeRTTMin) {
 			b.probeRTTMin = latestRTT
 		}
-		var qNow time.Duration
-		if b.minRTT > 0 && latestRTT > b.minRTT {
-			qNow = latestRTT - b.minRTT
+		if b.rttStats != nil && b.rttStats.MinRTT() > 0 {
+			if rv := b.rttStats.MeanDeviation(); rv > b.roundMaxRTTVar {
+				b.roundMaxRTTVar = rv
+			}
 		}
+		qNow := b.effectiveQueueDelay(latestRTT)
 		holdWin := max(2*b.currentMinRTT(), 200*time.Millisecond)
 		if qNow >= b.recentMaxQ || now.Sub(b.recentMaxQAt) > holdWin {
 			b.recentMaxQ = qNow
@@ -542,10 +670,13 @@ func (b *BBRv3Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 		// has binomial survival variance, which a 10-round max filter turns into a +5-10% maxBW
 		// overestimate. Average over minRTT/2 (capped at 100ms) on large windows once loss > 5%,
 		// while keeping 20ms resolution on smaller windows so cwnd-limited ACK trains always sample.
-		minSampleDur := 20 * time.Millisecond
-		if b.mode != bbrStartup && b.fecMode.Load() && b.cwnd >= 64*b.maxDatagramSize &&
-			(b.randLossEst > 0.05 || b.wireLossEst > 0.05) && b.minRTT > 0 {
-			minSampleDur = max(minSampleDur, min(b.minRTT/2, 100*time.Millisecond))
+		minSampleDur := b.minSampleDuration()
+		if b.mode != bbrStartup && b.fecMode.Load() && b.cwnd >= 2*bbrInitialCWND*b.maxDatagramSize && b.minRTT > 0 {
+			pEst := min(max(b.randLossEst, b.wireLossEst), bbrMaxRandLossComp)
+			winPkts := max(float64(b.cwnd/b.maxDatagramSize)/4.0, 1.0)
+			if pEst > bbrLossThresh && math.Sqrt(pEst/((1.0-pEst)*winPkts)) > 2*bbrLossThresh {
+				minSampleDur = max(minSampleDur, b.minRTT/2)
+			}
 		}
 		if dt >= minSampleDur && b.deliveredBytes > 0 {
 			rawSample := BandwidthFromDelta(protocol.ByteCount(b.deliveredBytes), dt)
@@ -559,7 +690,7 @@ func (b *BBRv3Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 			// ECN-CE marks packets without dropping them, so wireless loss compensation stays
 			// active while ECN congestion rate control operates orthogonally via bwLo/inflightLo.
 			if b.fecMode.Load() && b.randLossEst > 0.01 {
-				effRandLoss := min(b.randLossEst, 0.72)
+				effRandLoss := min(b.randLossEst, bbrMaxRandLossComp)
 				if effRandLoss > 0.01 {
 					sample = Bandwidth(float64(sample) / (1.0 - effRandLoss))
 				}
@@ -586,7 +717,7 @@ func (b *BBRv3Sender) onPacketAckedAt(ackedPacketNumber protocol.PacketNumber, a
 	// hundreds of milliseconds of bufferbloat.
 	startupQThresh := b.queueThresh()
 	startupWall := b.fecMode.Load() && b.startupFlatRawRounds >= 1 && b.wireLossEst > 0.20
-	if !startupWall && (b.minRTT == 0 || latestRTT == 0 || latestRTT <= b.minRTT+startupQThresh) {
+	if !startupWall && (b.minRTT == 0 || latestRTT == 0 || b.effectiveQueueDelay(latestRTT) <= startupQThresh) {
 		b.growStartupWindow(2*ackedBytes, priorInFlight)
 	}
 
@@ -742,9 +873,8 @@ func (b *BBRv3Sender) sealDownSample() {
 }
 
 // downSampleMinPkts is the minimum number of below-capacity packets evaluated as one
-// sample. With fewer, binomial noise alone makes a clean 20-30% BEC link look like a
-// rate-dependent bottleneck in 1-3% of the phases (16 packets at 30% loss: 2.6%).
-const downSampleMinPkts = 64
+// sample (2*bbrInitialCWND = 64, locked by CLT N*p*(1-p) >= 10 and 3*sigma <= 0.20).
+const downSampleMinPkts = 2 * bbrInitialCWND
 
 // downSampleMaxAge bounds how long pooled below-capacity counts and the resulting
 // downLossCap stay valid. A flow that stops producing fresh samples (app-limited,
@@ -828,11 +958,11 @@ func (b *BBRv3Sender) finishDownSample(now monotime.Time) {
 		}
 		b.confirmPolicerCeiling(ceilBW)
 		if preRawBW > 0 {
-			capBW := Bandwidth(float64(preRawBW) / (1.0 - min(downLoss, 0.72)))
-			if capBW > 0 && b.maxBW > Bandwidth(float64(capBW)*1.10) {
+			capBW := Bandwidth(float64(preRawBW) / (1.0 - min(downLoss, bbrMaxRandLossComp)))
+			if capBW > 0 && b.maxBW > Bandwidth(float64(capBW)*bbrGentleProbeUpPacingGain) {
 				b.bwLo = capBW
 				b.clampBWWindow(capBW)
-				b.policerHoldUntil = now.Add(max(12*b.currentMinRTT(), 1200*time.Millisecond))
+				b.policerHoldUntil = now.Add(b.policerHoldDuration())
 				b.updateCwnd()
 			}
 		}
@@ -865,21 +995,20 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 	ecnTooHigh := (total > 0 && ecnRatio >= bbrECNThresh) || (total == 0 && b.ecnEvents > 0)
 
 	// RTT inflation congestion signal (crucial when fecMode=true!):
-	// Trigger before a finite 50ms FIFO bottleneck overflows (+24ms or +12% of minRTT).
-	qDelay := time.Duration(0)
-	if b.minRTT > 0 && latestRTT > b.minRTT {
-		qDelay = latestRTT - b.minRTT
-	}
+	// effectiveQueueDelay combines standing smoothed queue with jitter-subtracted
+	// instantaneous queue so wireless jitter does not false-trigger while finite FIFOs do.
+	qDelay := b.effectiveQueueDelay(latestRTT)
 	qThresh := b.queueThresh()
 	rttInflated := b.minRTT > 0 && latestRTT > 0 && qDelay > qThresh
 
 	var roundSendBW, roundAvgRawBW Bandwidth
 	if !b.roundStartTime.IsZero() {
-		if rDur := now.Sub(b.roundStartTime); rDur >= 20*time.Millisecond {
+		minRoundDur := b.minSampleDuration()
+		if rDur := now.Sub(b.roundStartTime); rDur >= minRoundDur {
 			if b.roundSentBytes > 0 {
 				roundSendBW = BandwidthFromDelta(protocol.ByteCount(b.roundSentBytes), rDur)
 			}
-			if b.roundAckedBytes > 0 && rDur >= max(20*time.Millisecond, b.currentMinRTT()/2) {
+			if b.roundAckedBytes > 0 && rDur >= max(minRoundDur, b.currentMinRTT()/2) {
 				roundAvgRawBW = BandwidthFromDelta(protocol.ByteCount(b.roundAckedBytes), rDur)
 			}
 		}
@@ -891,10 +1020,10 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 	}
 
 	bdpThresh := b.bdp(0.75)
-	if b.fecMode.Load() && b.randLossEst > 0.05 {
-		bdpThresh = max(bbrMinCWND*b.maxDatagramSize, protocol.ByteCount(float64(bdpThresh)*(1.0-min(b.randLossEst, 0.72))))
+	if b.fecMode.Load() && b.randLossEst > 0 {
+		bdpThresh = max(bbrMinCWND*b.maxDatagramSize, protocol.ByteCount(float64(bdpThresh)*(1.0-min(b.randLossEst, bbrMaxRandLossComp))))
 	}
-	roundAppLimited := b.roundPeakInFlight < b.cwnd/2 && (b.maxBW == 0 || b.roundPeakInFlight < bdpThresh)
+	roundAppLimited := b.roundPeakInFlight < b.cwnd/2 && (b.maxBW == 0 || b.roundPeakInFlight < bdpThresh || (b.mode == bbrStartup && b.roundPeakInFlight < 2*bbrInitialCWND*b.maxDatagramSize))
 	if !roundAppLimited {
 		b.bwRound++
 	}
@@ -903,39 +1032,41 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 	// Detects rate-dependent policing via three orthogonal rate-vs-loss slope signatures
 	// when queuing delay is absent (recentMaxQ <= qThresh):
 	//  1. Probe-Up clipping (during ProbeBW-Up or 1-RTT lagged first round of ProbeBW-Down):
-	//     raw delivery did not grow above pre-probe ceiling while wireLoss jumped >=8% and
-	//     delivery efficiency fell < 0.85.
-	//  2. Drain/Down unmasking (Drain or ProbeBW-Down): sendBW drops >=15%, yet raw delivery
-	//     stays flat (>=85% of prior round) while wireLoss drops >=6% (rate-dependent loss!).
+	//     raw delivery did not grow above pre-probe ceiling while wireLoss jumped past
+	//     policerLossDeltaThresh and delivery efficiency fell < bbrPolicerEffThresh.
+	//  2. Drain/Down unmasking (Drain or ProbeBW-Down): sendBW drops past bbrPolicerEffThresh,
+	//     yet raw delivery stays flat while wireLoss drops past policerLossDeltaThresh.
 	//  3. Startup zero-queue ceiling early-exit (4-barrier guard): 2 consecutive flat rawBW
-	//     rounds + actively climbing wireLoss + sendBW > 1.6x expected wire capacity with 0ms queue.
+	//     rounds + actively climbing wireLoss + sendBW > sqrt(2.77)x expected wire capacity.
 	policerDetected := false
 	policerLifted := false
 	minPolicerBytes := uint64(48 * b.maxDatagramSize)
+	sentPkts := max(total, b.roundSentBytes/uint64(max(b.maxDatagramSize, 1)))
 	if b.fecMode.Load() && !b.hasSeenECN && !rttInflated && b.recentMaxQ <= qThresh && b.ecnEvents == 0 &&
 		b.roundSentBytes >= minPolicerBytes && b.roundRawMaxBW > 0 && b.prevRoundRawBW > 0 && roundSendBW > 0 {
 		if b.mode == bbrStartup {
-			if !roundAppLimited && b.roundRawMaxBW <= Bandwidth(float64(b.prevRoundRawBW)*1.08) {
+			if !roundAppLimited && b.roundRawMaxBW <= Bandwidth(float64(b.prevRoundRawBW)*bbrProbePlateauRatio) {
 				b.startupFlatRawRounds++
 			} else {
 				b.startupFlatRawRounds = 0
 			}
-			baseLoss := min(b.prevRoundRandLoss, 0.72)
+			baseLoss := min(b.prevRoundRandLoss, bbrMaxRandLossComp)
 			expectedWire := float64(b.roundRawMaxBW) / (1.0 - baseLoss)
+			startupDelta := policerLossDeltaThresh(baseLoss, bbrStartupPolicerSendRatio, sentPkts)
 			startupPolicer := !roundAppLimited &&
 				b.startupFlatRawRounds >= 2 &&
-				b.wireLossEst > 0.18 &&
-				b.wireLossEst-b.prevRoundWireLoss >= 0.08 &&
-				float64(roundSendBW) > expectedWire*1.6
+				b.wireLossEst >= baseLoss+startupDelta &&
+				b.wireLossEst-b.prevRoundWireLoss >= startupDelta/2 &&
+				float64(roundSendBW) > expectedWire*bbrStartupPolicerSendRatio
 			if startupPolicer {
 				policerDetected = true
 				b.confirmPolicerCeiling(measuredRawBW)
-				policerBW := Bandwidth(float64(measuredRawBW) * 1.12)
+				policerBW := Bandwidth(float64(measuredRawBW) * bbrProbePlateauRatio)
 				if policerBW > 0 {
 					b.bwLo = policerBW
 					b.clampBWWindow(policerBW)
 				}
-				b.policerHoldUntil = now.Add(max(15*b.currentMinRTT(), 1500*time.Millisecond))
+				b.policerHoldUntil = now.Add(b.policerHoldDuration())
 				b.fullBWReached = true
 				b.mode = bbrDrain
 				b.pacingGain = bbrDrainPacingGain
@@ -954,10 +1085,10 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				refWireLoss = b.preProbeWireLoss
 				refRandLoss = b.preProbeRandLoss
 			}
-			rawDidNotGrow := b.roundRawMaxBW <= Bandwidth(float64(refRawBW)*1.12)
-			baseLoss := min(refRandLoss, 0.72)
+			rawDidNotGrow := b.roundRawMaxBW <= Bandwidth(float64(refRawBW)*bbrProbePlateauRatio)
+			baseLoss := min(refRandLoss, bbrMaxRandLossComp)
 			expectedRaw := float64(roundSendBW) * (1.0 - baseLoss)
-			lowEfficiency := expectedRaw > 0 && float64(b.roundRawMaxBW) < expectedRaw*0.85
+			lowEfficiency := expectedRaw > 0 && float64(b.roundRawMaxBW) < expectedRaw*bbrPolicerEffThresh
 
 			// Physics-based policer/shallow-ceiling lift check (zero magic-gap overfitting):
 			// A confirmed rate ceiling has genuinely widened iff a non-app-limited probe round:
@@ -997,19 +1128,22 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				}
 			}
 
+			probeDelta := policerLossDeltaThresh(baseLoss, bbrProbeBWUpPacingGain, sentPkts)
 			probeUpClip := !roundAppLimited && b.mode == bbrProbeBW && b.probePhase == probeBWUp &&
 				rawDidNotGrow && lowEfficiency &&
-				b.wireLossEst > 0.12 && b.wireLossEst-refWireLoss >= 0.08
+				b.wireLossEst > baseLoss+probeDelta && b.wireLossEst-refWireLoss >= probeDelta
 
 			laggedProbeClip := b.mode == bbrProbeBW && b.probePhase == probeBWDown && b.probedUpLastRound &&
 				rawDidNotGrow &&
-				b.wireLossEst > 0.12 && b.wireLossEst-refWireLoss >= 0.08
+				b.wireLossEst > baseLoss+probeDelta && b.wireLossEst-refWireLoss >= probeDelta
 
+			sendRatio := float64(b.prevRoundSendBW) / float64(max(roundSendBW, 1))
+			drainDelta := policerLossDeltaThresh(baseLoss, sendRatio, sentPkts)
 			drainUnmask := (b.mode == bbrDrain || (b.mode == bbrProbeBW && b.probePhase == probeBWDown)) &&
-				b.roundAcked >= 32 &&
-				b.prevRoundSendBW > 0 && roundSendBW <= Bandwidth(float64(b.prevRoundSendBW)*0.85) &&
-				b.roundRawMaxBW >= Bandwidth(float64(b.prevRoundRawBW)*0.85) &&
-				b.prevRoundWireLoss-b.wireLossEst >= 0.06
+				b.roundAcked >= bbrInitialCWND &&
+				b.prevRoundSendBW > 0 && roundSendBW <= Bandwidth(float64(b.prevRoundSendBW)*bbrPolicerEffThresh) &&
+				b.roundRawMaxBW >= Bandwidth(float64(b.prevRoundRawBW)*bbrPolicerEffThresh) &&
+				b.prevRoundWireLoss-b.wireLossEst >= drainDelta
 
 			if probeUpClip || laggedProbeClip || drainUnmask {
 				policerDetected = true
@@ -1018,7 +1152,7 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				if drainUnmask {
 					// Startup may have inflated randLossEst above true random loss; drop just above
 					// raw delivery so policer drops fall to ~0 and F1's downward bound reveals true eps_rand.
-					policerBW = Bandwidth(float64(measuredRawBW) * 1.12)
+					policerBW = Bandwidth(float64(measuredRawBW) * bbrProbePlateauRatio)
 				} else {
 					policerBW = Bandwidth(float64(measuredRawBW) / (1.0 - baseLoss))
 				}
@@ -1029,10 +1163,10 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				if (probeUpClip || laggedProbeClip) && b.randLossEst > baseLoss {
 					b.randLossEst = baseLoss
 				}
-				if b.bdp(1.0) < 96*b.maxDatagramSize {
+				if b.bdp(1.0) < bbrLowBDPMSS*b.maxDatagramSize {
 					b.policerHoldUntil = now.Add(2 * b.currentMinRTT())
 				} else {
-					b.policerHoldUntil = now.Add(max(15*b.currentMinRTT(), 1500*time.Millisecond))
+					b.policerHoldUntil = now.Add(b.policerHoldDuration())
 				}
 				if b.mode == bbrProbeBW {
 					b.probePhase = probeBWDown
@@ -1064,7 +1198,7 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			if plateauBW > Bandwidth(float64(b.fullBW)*1.25) {
 				b.fullBW = plateauBW
 				b.fullBWCount = 0
-			} else if !roundAppLimited {
+			} else if !roundAppLimited && (b.roundMaxBW > 0 || b.roundRawMaxBW > 0) {
 				b.fullBWCount++
 			}
 			// Exit Startup on BW plateau, ECN >= threshold (after initial rounds so high-RTT flows
@@ -1076,9 +1210,12 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			}
 			shouldExit := b.fullBWCount >= 3 || (ecnTooHigh && b.roundCount >= minECNStartupRounds)
 			if b.fecMode.Load() {
-				// Exit promptly once a standing queue forms and bandwidth stops accelerating,
-				// or immediately if queuing delay exceeds 2*qThresh so Startup never runs away.
-				if (rttInflated && b.fullBWCount >= 1) || (b.minRTT > 0 && latestRTT > 0 && qDelay > 2*qThresh) {
+				// Exit promptly once a standing queue forms and bandwidth stops accelerating
+				// or statistically significant excess loss occurs, or immediately if effective
+				// queuing delay exceeds 2*qThresh so Startup never overflows a finite FIFO.
+				excessStartupLoss := total >= bbrInitialCWND && b.wireLossEst > excessLossUpperBound(b.prevRoundRandLoss, total)
+				if (rttInflated && (b.fullBWCount >= 1 || excessStartupLoss)) ||
+					(b.minRTT > 0 && latestRTT > 0 && qDelay > 2*qThresh) {
 					shouldExit = true
 				}
 			} else if lossRate > bbrLossThresh && b.roundLost >= 3 {
@@ -1090,7 +1227,19 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				b.mode = bbrDrain
 				b.pacingGain = bbrDrainPacingGain
 				b.cwndGain = bbrStartupCwndGain
-				if b.fecMode.Load() && rttInflated {
+				queueExit := b.fecMode.Load() && (rttInflated || (b.minRTT > 0 && latestRTT > 0 && qDelay > 2*qThresh))
+				if queueExit {
+					// Startup hit a finite FIFO queue wall: undo any tail-drop inflation of
+					// randLossEst and maxBW so Drain/Cruise do not keep blasting at 3x link rate.
+					if b.prevRoundRandLoss < b.randLossEst {
+						b.randLossEst = b.prevRoundRandLoss
+					}
+					if rawCap := max(b.roundRawMaxBW, b.prevRoundRawBW); rawCap > 0 {
+						effCap := Bandwidth(float64(rawCap) / (1.0 - min(b.randLossEst, bbrMaxRandLossComp)))
+						if effCap > 0 && b.maxBW > effCap {
+							b.clampBWWindow(effCap)
+						}
+					}
 					b.inflightHi = max(b.bdp(1.0), protocol.ByteCount(float64(b.priorInFlight)*bbrBeta))
 				}
 				b.beginDownSample()
@@ -1115,6 +1264,34 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			}
 
 		case bbrProbeBW:
+			// Break shallow-FIFO self-induced loss positive feedback using a 3-sigma binomial
+			// excess-loss test (p0 + 3*sigma) paired with byte conservation (raw delivery below
+			// expected surviving rate effectiveBW*(1-p0)).
+			p0 := min(b.randLossEst, bbrMaxRandLossComp)
+			lossUpper := excessLossUpperBound(p0, total)
+			statExcessLoss := total >= bbrInitialCWND && lossRate > lossUpper && b.wireLossEst > lossUpper
+			expectedRawBW := Bandwidth(float64(b.effectiveBW()) * (1.0 - p0))
+			rawClipped := b.roundRawMaxBW > 0 && expectedRawBW > 0 && b.roundRawMaxBW < Bandwidth(float64(expectedRawBW)*(1.0-bbrLossThresh))
+			if b.fecMode.Load() && !b.hasSeenECN && b.probePhase != probeBWDown && statExcessLoss && rawClipped && (rttInflated || b.probePhase == probeBWCruise) {
+				if rttInflated {
+					b.randLossEst *= bbrBeta
+					if b.randLossEst < bbrLossThresh/2 {
+						b.randLossEst = 0
+					}
+				}
+				capBW := Bandwidth(float64(b.roundRawMaxBW) / (1.0 - min(b.randLossEst, bbrMaxRandLossComp)))
+				if capBW > 0 && b.maxBW > capBW {
+					b.clampBWWindow(capBW)
+				}
+				b.bwLo = capBW
+				b.inflightHi = max(b.bdp(1.0), protocol.ByteCount(float64(b.priorInFlight)*bbrBeta))
+				b.probePhase = probeBWDown
+				b.pacingGain = bbrFastDrainPacingGain
+				b.cwndGain = bbrProbeBWCwndGain
+				b.beginDownSample()
+				b.cycleStart = now
+				b.updateCwnd()
+			}
 			// If the bottleneck queue is standing (RTT inflated) while measured delivery rate
 			// fell below effectiveBW, the link capacity stepped down (e.g. Wi-Fi -> 4G handover).
 			// Tighten bwLo toward the observed roundMaxBW instead of blasting at a stale 10-round maxBW.
@@ -1122,18 +1299,18 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				b.bwLo = max(b.roundMaxBW, Bandwidth(float64(b.effectiveBW())*bbrBeta))
 			}
 			// When a standing queue (> qThresh) persists during Cruise or Down (e.g. N competing flows
-			// sharing a buffer), apply gentle Chiu-Jain AIMD (0.88x + 2*MSS) on bwLo & inflightHi
+			// sharing a buffer), apply gentle Chiu-Jain AIMD (bbrBeta^(1/3) + 2*MSS) on bwLo & inflightHi
 			// so oversized flows cannot phase-dodge congestion trims by oscillating Cruise <-> Down.
 			if (b.probePhase == probeBWCruise || b.probePhase == probeBWDown) &&
 				rttInflated && !roundAppLimited && b.roundCount >= b.lastCruiseTrimRd+2 {
 				b.lastCruiseTrimRd = b.roundCount
 				addQuantum := BandwidthFromDelta(2*b.maxDatagramSize, b.currentMinRTT())
-				trimmedBW := Bandwidth(float64(b.effectiveBW())*0.88) + addQuantum
+				trimmedBW := Bandwidth(float64(b.effectiveBW())*bbrCruiseAIMDFactor) + addQuantum
 				if trimmedBW < b.maxBW && (b.bwLo == 0 || trimmedBW < b.bwLo) {
 					b.bwLo = trimmedBW
 				}
 				if b.priorInFlight > bbrMinCWND*b.maxDatagramSize {
-					aimdCap := max(b.bdp(0.85), protocol.ByteCount(float64(b.priorInFlight)*0.88)+2*b.maxDatagramSize)
+					aimdCap := max(b.bdp(bbrPolicerEffThresh), protocol.ByteCount(float64(b.priorInFlight)*bbrCruiseAIMDFactor)+2*b.maxDatagramSize)
 					if aimdCap < b.inflightHi {
 						b.inflightHi = aimdCap
 					}
@@ -1159,7 +1336,7 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 					((!b.lastBWProbeTime.IsZero() && now.Sub(b.lastBWProbeTime) > b.bwProbeWait) ||
 						(b.lastBWProbeTime.IsZero() && now.Sub(b.cycleStart) > b.bwProbeWait) ||
 						(b.bwProbeMaxRounds > 0 && b.roundsSinceBWProbe >= b.bwProbeMaxRounds))
-				cruiseQThresh := max(6*time.Millisecond, time.Duration(float64(b.minRTT)*0.06))
+				cruiseQThresh := qThresh * 3 / 4
 				if !probeDue && (rttInflated || (b.fecMode.Load() && b.minRTT > 0 && latestRTT > 0 && qDelay > cruiseQThresh)) {
 					b.probePhase = probeBWDown
 					b.pacingGain = bbrProbeBWDownPacingGain
@@ -1195,10 +1372,10 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				if b.reclaimingRoute {
 					b.pacingGain = 2.0
 					b.cwndGain = 2.5
-				} else if b.policerConfirmed && b.bdp(1.0) >= 96*b.maxDatagramSize {
-					// Gentle 1.10x probe on confirmed zero-queue policers avoids triggering
-					// fresh bursts of policer drops while still detecting lifted rate limits.
-					b.pacingGain = 1.10
+				} else if b.policerConfirmed && b.bdp(1.0) >= bbrLowBDPMSS*b.maxDatagramSize {
+					// Gentle 1/bbrProbeBWDownPacingGain (~1.111x) probe on confirmed zero-queue
+					// policers avoids fresh drop bursts while detecting lifted rate limits.
+					b.pacingGain = bbrGentleProbeUpPacingGain
 					b.cwndGain = bbrProbeBWUpCwndGain
 				} else {
 					b.pacingGain = bbrProbeBWUpPacingGain
@@ -1226,7 +1403,7 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				// In standard BBRv3 (non-FEC), congestion is signaled by loss > 2% or ECN,
 				// so a pure routing-delay increase never collapses inflight_hi before ProbeRTT.
 				fecCongested := b.fecMode.Load() && rttInflated
-				probeQThresh := max(7*time.Millisecond, time.Duration(float64(b.minRTT)*0.07))
+				probeQThresh := qThresh * 7 / 8
 				probeQHit := b.fecMode.Load() && b.minRTT > 0 && latestRTT > 0 && qDelay >= probeQThresh
 				lossTooHigh := !b.fecMode.Load() && lossRate > bbrLossThresh && b.roundLost >= 2
 				// Check whether delivered bandwidth is actively growing into unused link capacity
@@ -1265,11 +1442,16 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 					}
 					b.reclaimingRoute = false
 					b.probePhase = probeBWDown
-					// When randLossEst > 5% under low queue (neutral fixed-point risk zone),
-					// dip briefly to 0.75x during ProbeBW_DOWN so phase-tagged downLoss probes
-					// cleanly below any over-estimated maxBW.
-					if b.fecMode.Load() && b.randLossEst > 0.05 && b.recentMaxQ <= b.queueThresh() && !b.policerConfirmed {
-						b.pacingGain = 0.75
+					// When randLossEst > bbrLossThresh under low queue without a fresh below-capacity
+					// downLossCap confirming the physical erasure floor, pace strictly below
+					// uncompensated capacity C (g_down * C/(1-p) < C => g_down < 1-p) to break any
+					// neutral fixed point. Once a fresh downLossCap confirms physical BEC loss,
+					// stay at standard bbrProbeBWDownPacingGain (0.90x) to preserve wire utilization.
+					downCap := b.activeDownLossCap(now)
+					needDeepDown := downCap < 0 || b.randLossEst > downCap
+					if b.fecMode.Load() && b.randLossEst > bbrLossThresh && b.recentMaxQ <= b.queueThresh() && !b.policerConfirmed && needDeepDown {
+						p0 := min(b.randLossEst, bbrMaxRandLossComp)
+						b.pacingGain = min(bbrProbeBWDownPacingGain, max(bbrDrainPacingGain, bbrProbeBWDownPacingGain*(1.0-p0)))
 					} else {
 						b.pacingGain = bbrProbeBWDownPacingGain
 					}
@@ -1362,6 +1544,20 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 	b.ecnEvents = 0
 	b.roundPeakInFlight = 0
 	b.roundMaxBW = 0
+	if b.roundMaxRTTVar > 0 {
+		// Only absorb rttVar into pathJitter during steady-rate ProbeBW_CRUISE rounds
+		// (excluding Startup/Drain/ProbeUp/ProbeDown queue-ramp swings), using symmetric
+		// RFC 9002 3/4 EWMA so FIFO swings never blind queueThresh() while wireless jitter
+		// is learned without chicken-and-egg deadlock.
+		if b.mode == bbrProbeBW && b.probePhase == probeBWCruise {
+			if b.pathJitter == 0 {
+				b.pathJitter = b.roundMaxRTTVar
+			} else {
+				b.pathJitter = (3*b.pathJitter + b.roundMaxRTTVar) / 4
+			}
+		}
+		b.roundMaxRTTVar = 0
+	}
 }
 
 func (b *BBRv3Sender) growStartupWindow(increment, priorInFlight protocol.ByteCount) {
