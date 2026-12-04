@@ -378,18 +378,18 @@
     <div class="kpi-grid">
       <div class="kpi">
         <div class="label">Shannon Limit Utilization</div>
-        <div class="value cyan">74%–85%</div>
-        <div class="desc">Sustained throughput at 0%–40% loss (250M / 200ms link)</div>
+        <div class="value cyan">70%–88%</div>
+        <div class="desc">Sustained throughput at 0%–40% loss (250M / 200ms, incl. LFN-3 steady)</div>
       </div>
       <div class="kpi">
         <div class="label">Throughput at 40% Loss</div>
-        <div class="value green">113.2 Mbps</div>
-        <div class="desc">On 250M / 200ms link (plain BBRv3: <code>0.38 Mbps</code>)</div>
+        <div class="value green">113.3 Mbps</div>
+        <div class="desc">On 250M / 200ms link (plain BBRv3: <code>0.23–0.38 Mbps</code>)</div>
       </div>
       <div class="kpi">
         <div class="label">Video Frame P99 Latency (40% Loss)</div>
-        <div class="value purple">143.6 ms</div>
-        <div class="desc">200ms RTT, plain BBRv3: <code>1,639 ms</code></div>
+        <div class="value purple">311.5–383.6 ms</div>
+        <div class="desc">200ms RTT, plain BBRv3: <code>1,987–2,466 ms</code></div>
       </div>
       <div class="kpi">
         <div class="label">Encrypted SIMD Codec</div>
@@ -429,7 +429,7 @@
       <h3>Failure Mode 1: Pure Retransmission (ARQ) Suffers Tail Latency Spikes &amp; Loss-Sensitive CC Collapse</h3>
       <p>
         Standard QUIC recovers lost packets via Automatic Repeat Request (ARQ: detect loss, wait for peer notification, resend) paired with loss-sensitive NewReno or plain BBRv3. Every lost packet adds at least one full RTT (200 ms) of stream head-of-line blocking, and loss above threshold shrinks the congestion window: at 250 Mbps / 200 ms RTT and 20% random loss, plain BBRv3 drops to <strong>1.0–2.1 Mbps</strong> (NewReno ~<strong>3.5 Mbps</strong>).<br/>
-        <strong>Separating the two sources of gain</strong>: Information theory shows that ARQ with feedback already has a 100% Shannon capacity ceiling <i>B</i>(1 − <i>ε</i>); therefore, bulk throughput recovery at 10% loss comes primarily from <strong>loss-tolerant congestion control</strong> (see Section 7.1b: at 10% loss, loss-compensated BBRv3 with FEC disabled reaches 187.4 Mbps). <strong>FEC's irreplaceable value is tail latency, burst resilience, and medium/high-loss HoL elimination</strong>—cutting 60fps video P99 by <strong>3.1×–14.3×</strong> vs. compensated no-FEC BBRv3 at 10%–40% loss and cutting 3-stage web waterfall P99 by <strong>1.60×–2.16×</strong>—while also preventing multi-round ARQ HoL stalls at 20%–60% loss (<strong>+8.9% / +34.6%</strong> higher bulk goodput than compensated no-FEC BBRv3 at 20% / 40% loss).
+        <strong>Separating the two sources of gain</strong>: Information theory shows that ARQ with feedback already has a 100% Shannon capacity ceiling <i>B</i>(1 − <i>ε</i>); therefore, bulk throughput recovery from ~1 Mbps at 10% loss builds on <strong>loss-tolerant congestion control</strong> (see Section 7.1b: at 10% loss, loss-compensated BBRv3 with FEC disabled reaches 108.2 Mbps). <strong>FEC's irreplaceable value is tail latency, burst resilience, and medium/high-loss HoL elimination</strong>—cutting 60fps video P99 by <strong>2.2×–7.4×</strong> vs. compensated no-FEC BBRv3 at 10%–40% loss and cutting 20%-loss 3-stage web waterfall P99 by <strong>2.82×</strong>—while also preventing multi-round ARQ HoL stalls (<strong>+81.4% / +48.5% / +88.0%</strong> higher bulk goodput than compensated no-FEC BBRv3 at 10% / 20% / 40% loss).
       </p>
 
       <h3>Failure Mode 2: External UDP FEC Proxies Leave Obvious Wire Fingerprints</h3>
@@ -1366,13 +1366,13 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td><strong>0% Lossless</strong> (dormant floor)</td><td class="num">1.00×</td><td class="num">3.0% (0 extra)</td><td class="num hi-green">1.04–1.06×</td><td class="num hi-green">+4.0%–6.0% (+0.04–0.06×)</td><td class="wrap">200.1M 6s steady (15% headroom; 246.3M on 10ms FIFO), P50 100.2 ms zero penalty</td></tr>
-          <tr><td><strong>1% Random Loss</strong></td><td class="num">1.01×</td><td class="num">4.3% (UCB 4.8%)</td><td class="num hi-cyan">1.08×</td><td class="num">+6.9% (+0.07×)</td><td class="wrap">211.3 Mbps (85.4% Sh), interactive P95 286.4 → 176.5 ms, 1KB burst P99 362.3 → 109.4 ms</td></tr>
-          <tr><td><strong>10% Random Loss</strong></td><td class="num">1.11×</td><td class="num">19.1% (UCB 20.6%)</td><td class="num hi-cyan">1.24× (full)</td><td class="num">+11.6% (+0.13×)</td><td class="wrap">172.1–172.6 Mbps (76.5%–76.7% Sh), interactive P99 767.5 → 368.2 ms, 60fps P99 3.1× lower</td></tr>
-          <tr><td><strong>20% Random Loss</strong></td><td class="num">1.25×</td><td class="num">37.3% (UCB 39.9%)</td><td class="num hi-cyan">1.44× (full)</td><td class="num">+15.2% (+0.19×)</td><td class="wrap">147.4–148.7 Mbps (73.7%–74.3% Sh, +8.9% over comp-no-FEC), 60fps P99 6.5× lower</td></tr>
-          <tr><td><strong>40% Random Loss</strong></td><td class="num">1.67×</td><td class="num">90.7% (UCB 96.2%)</td><td class="num hi-cyan">1.99–2.04× (full)</td><td class="num">+19.4%–22.4% (+0.32–0.37×)</td><td class="wrap">109.8–113.2 Mbps (73.2%–75.5% Sh, +34.6% over comp-no-FEC), 60fps P99 14.3× lower</td></tr>
-          <tr><td><strong>60% Random Loss</strong> (100.0M Shannon ceiling)</td><td class="num">2.50×</td><td class="num">196.3%</td><td class="num hi-cyan">3.10×</td><td class="num">+24.0% (+0.60×)</td><td class="wrap">69.8 Mbps (69.8% of 100.0M Shannon ceiling; 27.9% of 250M wire); plain BBRv3 stalls</td></tr>
-          <tr><td><strong>50 ms Router FIFO Queue</strong> (0% random loss)</td><td class="num">1.00×</td><td class="num">Auto → 3.0%</td><td class="num hi-green">1.06×</td><td class="num hi-green">+6.0% (+0.06×)</td><td class="wrap">203.3 Mbps (81.3% link util, ahead of 159.9–194.6M no-FEC), suppresses congestion blowup</td></tr>
+          <tr><td><strong>0% Lossless</strong> (dormant floor)</td><td class="num">1.00×</td><td class="num">3.0% (0 extra)</td><td class="num hi-green">1.04–1.06×</td><td class="num hi-green">+4.0%–6.0% (+0.04–0.06×)</td><td class="wrap">195.7M 6s steady (15% headroom; 222.5M on 10ms FIFO), P50 100.2 ms zero penalty</td></tr>
+          <tr><td><strong>1% Random Loss</strong></td><td class="num">1.01×</td><td class="num">4.3% (UCB 4.8%)</td><td class="num hi-cyan">1.08×</td><td class="num">+6.9% (+0.07×)</td><td class="wrap">201.3 Mbps (81.3% Sh), interactive P95 280.3 → 224.4 ms, 1KB burst P99 365.6 → 102.5 ms</td></tr>
+          <tr><td><strong>10% Random Loss</strong></td><td class="num">1.11×</td><td class="num">19.1% (UCB 20.6%)</td><td class="num hi-cyan">1.24× (full)</td><td class="num">+11.6% (+0.13×)</td><td class="wrap">174.6 Mbps (77.6% Sh; 3-way full 196.3M), interactive P99 717.8 → 371.9 ms, 60fps P99 2.2× lower</td></tr>
+          <tr><td><strong>20% Random Loss</strong></td><td class="num">1.25×</td><td class="num">37.3% (UCB 39.9%)</td><td class="num hi-cyan">1.42–1.44× (full)</td><td class="num">+13.6%–15.2% (+0.17–0.19×)</td><td class="wrap">139.8 Mbps (3-way full 171.9M, +48.5% over comp-no-FEC 115.7M), 60fps P99 5.5× lower</td></tr>
+          <tr><td><strong>40% Random Loss</strong></td><td class="num">1.67×</td><td class="num">90.7% (UCB 96.2%)</td><td class="num hi-cyan">1.98–2.04× (full)</td><td class="num">+18.6%–22.4% (+0.31–0.37×)</td><td class="wrap">113.3 Mbps (75.5% Sh; 3-way full 123.9M, +88.0% over comp-no-FEC), 60fps P99 7.4× lower</td></tr>
+          <tr><td><strong>60% Random Loss</strong> (100.0M Shannon ceiling)</td><td class="num">2.50×</td><td class="num">196.3%</td><td class="num hi-cyan">3.10×</td><td class="num">+24.0% (+0.60×)</td><td class="wrap">69.0 Mbps (69.0% of 100.0M Shannon ceiling; 27.6% of 250M wire); plain BBRv3 stalls</td></tr>
+          <tr><td><strong>50 ms Router FIFO Queue</strong> (0% random loss)</td><td class="num">1.00×</td><td class="num">Auto → 3.0%</td><td class="num hi-green">1.01–1.06×</td><td class="num hi-green">+1.0%–6.0%</td><td class="wrap">212.2 Mbps (84.9% link util, ahead of 174.6M no-FEC), suppresses congestion blowup</td></tr>
         </tbody>
       </table>
     </div>
@@ -1397,9 +1397,9 @@
         <tbody>
           <tr><td><strong>Single-packet RPC / Chat</strong> (1 source pkt, isolated)</td><td class="num">1 KB</td><td class="num hi-amber">+3 KB (<i>k</i><sub>1</sub> = 3)</td><td class="num hi-amber">~4.0×</td><td class="wrap">High ratio, tiny absolute cost (3 KB = 0.10 ms on 250M); P99 drops 602.8 → 116.2 ms (P50 101.2 ms, 100% zero-retx).</td></tr>
           <tr><td><strong>10–20 ms Periodic VoIP / Game</strong> (200B/pkt)</td><td class="num">200 B / 10–20ms</td><td class="num hi-cyan">Smoothly attenuated</td><td class="num hi-cyan">2.22×–2.86× (incl. hdr)</td><td class="wrap">Formula 9's <i>T</i><sub>ramp</sub> + deficit sizing eliminates the 5×–12× cliff; P50 stays 100.8–101.8 ms (150 ms isolated 5.93×).</td></tr>
-          <tr><td><strong>60fps Video Frame</strong> (3 source pkts/frame)</td><td class="num">4 KB/frame</td><td class="num hi-cyan">~+3–5 KB/frame</td><td class="num hi-cyan">~1.8×–2.3×</td><td class="wrap">Formula 7 exact binomial deficit sizing keeps 20%-loss P50 at 100.7–101.0 ms and Control P99 at 151.8 ms (6.5× lower than comp no-FEC 985.3 ms).</td></tr>
-          <tr><td><strong>Web Asset / Image</strong> (~50 source pkts)</td><td class="num">64 KB</td><td class="num hi-cyan">+28 KB</td><td class="num hi-cyan">~1.44×</td><td class="wrap">Tail flush amortizes to ~+8% over 50 packets, matching full bulk efficiency (1.44×).</td></tr>
-          <tr><td><strong>Bulk Download / Streaming</strong> (&gt;1,000 pkts)</td><td class="num">100 MB</td><td class="num hi-green">+44 MB (incl. 25M min)</td><td class="num hi-green">1.44× (full)</td><td class="wrap">Only +15.2% above the physical minimum (125 MB), delivering 147.4–148.7 Mbps (70×–148× faster than plain BBRv3).</td></tr>
+          <tr><td><strong>60fps Video Frame</strong> (3 source pkts/frame)</td><td class="num">4 KB/frame</td><td class="num hi-cyan">~+3–5 KB/frame</td><td class="num hi-cyan">~1.8×–2.3×</td><td class="wrap">Formula 7 exact binomial deficit sizing keeps 20%-loss P50 at 101.0–101.3 ms and Control P99 at 176.6 ms (5.5× lower than comp no-FEC 978.4 ms).</td></tr>
+          <tr><td><strong>Web Asset / Image</strong> (~50 source pkts)</td><td class="num">64 KB</td><td class="num hi-cyan">+28 KB</td><td class="num hi-cyan">~1.44×</td><td class="wrap">Tail flush amortizes to ~+8% over 50 packets, matching full bulk efficiency (1.42–1.44×).</td></tr>
+          <tr><td><strong>Bulk Download / Streaming</strong> (&gt;1,000 pkts)</td><td class="num">100 MB</td><td class="num hi-green">+42–44 MB (incl. 25M min)</td><td class="num hi-green">1.42–1.44× (full)</td><td class="wrap">Only +13.6%–15.2% above the physical minimum (125 MB), delivering 139.8–171.9 Mbps (tens to hundreds of times faster than plain BBRv3).</td></tr>
         </tbody>
       </table>
     </div>
@@ -1448,29 +1448,29 @@
           <text x="42" y="64" text-anchor="end" fill="#98a9c4" font-size="10">200</text>
           <text x="42" y="28" text-anchor="end" fill="#98a9c4" font-size="10">250M</text>
           <rect x="64" y="25" width="22" height="180" rx="3" fill="#334155"/>
-          <rect x="88" y="60.9" width="22" height="144.1" rx="3" fill="#38bdf8"/>
+          <rect x="88" y="64.1" width="22" height="140.9" rx="3" fill="#38bdf8"/>
           <text x="87" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">0%</text>
-          <text x="99" y="54.9" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">80.0%</text>
+          <text x="99" y="58.1" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">78.3%</text>
           <rect x="130" y="26.8" width="22" height="178.2" rx="3" fill="#334155"/>
-          <rect x="154" y="52.9" width="22" height="152.1" rx="3" fill="#38bdf8"/>
+          <rect x="154" y="60.1" width="22" height="144.9" rx="3" fill="#38bdf8"/>
           <text x="153" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">1%</text>
-          <text x="165" y="46.9" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">85.4%</text>
+          <text x="165" y="54.1" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">81.3%</text>
           <rect x="196" y="43" width="22" height="162" rx="3" fill="#334155"/>
-          <rect x="220" y="81.1" width="22" height="123.9" rx="3" fill="#38bdf8"/>
+          <rect x="220" y="79.3" width="22" height="125.7" rx="3" fill="#38bdf8"/>
           <text x="219" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">10%</text>
-          <text x="231" y="75.1" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">76.5%</text>
+          <text x="231" y="73.3" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">77.6%</text>
           <rect x="262" y="61" width="22" height="144" rx="3" fill="#334155"/>
-          <rect x="286" y="98.0" width="22" height="107.0" rx="3" fill="#38bdf8"/>
+          <rect x="286" y="104.3" width="22" height="100.7" rx="3" fill="#38bdf8"/>
           <text x="285" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">20%</text>
-          <text x="297" y="92.0" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">74.3%</text>
+          <text x="297" y="98.3" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">69.9%</text>
           <rect x="328" y="97" width="22" height="108" rx="3" fill="#334155"/>
-          <rect x="352" y="123.5" width="22" height="81.5" rx="3" fill="#38bdf8"/>
+          <rect x="352" y="123.4" width="22" height="81.6" rx="3" fill="#38bdf8"/>
           <text x="351" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">40%</text>
-          <text x="363" y="117.5" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">75.5%</text>
+          <text x="363" y="117.4" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">75.5%</text>
           <rect x="394" y="133" width="22" height="72" rx="3" fill="#334155"/>
-          <rect x="418" y="154.8" width="22" height="50.2" rx="3" fill="#38bdf8"/>
+          <rect x="418" y="155.3" width="22" height="49.7" rx="3" fill="#38bdf8"/>
           <text x="417" y="220" text-anchor="middle" fill="#e8eef8" font-size="10.5">60%</text>
-          <text x="429" y="148.8" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">69.8%</text>
+          <text x="429" y="149.3" text-anchor="middle" fill="#34d399" font-size="9.5" font-weight="700">69.0%</text>
           <rect x="115" y="232" width="12" height="8" rx="2" fill="#334155"/>
           <text x="132" y="240" fill="#98a9c4" font-size="10">Shannon Ceiling</text>
           <rect x="235" y="232" width="12" height="8" rx="2" fill="#38bdf8"/>
@@ -1492,29 +1492,29 @@
           <text x="42" y="100" text-anchor="end" fill="#98a9c4" font-size="9.5">1000</text>
           <text x="42" y="37" text-anchor="end" fill="#98a9c4" font-size="9.5">5000</text>
           <rect x="64" y="136.7" width="22" height="68.3" rx="3" fill="#fb7185"/>
-          <rect x="88" y="183.5" width="22" height="21.5" rx="3" fill="#34d399"/>
+          <rect x="88" y="185.8" width="22" height="19.2" rx="3" fill="#34d399"/>
           <text x="87" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">1KB@1%</text>
-          <text x="99" y="178.5" text-anchor="middle" fill="#34d399" font-size="9">109</text>
+          <text x="99" y="180.8" text-anchor="middle" fill="#34d399" font-size="9">103</text>
           <rect x="130" y="107.3" width="22" height="97.7" rx="3" fill="#fb7185"/>
-          <rect x="154" y="136.1" width="22" height="68.9" rx="3" fill="#34d399"/>
+          <rect x="154" y="135.7" width="22" height="69.3" rx="3" fill="#34d399"/>
           <text x="153" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">10%</text>
-          <text x="165" y="131.1" text-anchor="middle" fill="#34d399" font-size="9">368</text>
+          <text x="165" y="130.7" text-anchor="middle" fill="#34d399" font-size="9">372</text>
           <rect x="196" y="104.8" width="22" height="100.2" rx="3" fill="#fb7185"/>
-          <rect x="220" y="134.8" width="22" height="70.2" rx="3" fill="#34d399"/>
+          <rect x="220" y="135.2" width="22" height="69.8" rx="3" fill="#34d399"/>
           <text x="219" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">20%</text>
-          <text x="231" y="129.8" text-anchor="middle" fill="#34d399" font-size="9">380</text>
+          <text x="231" y="130.2" text-anchor="middle" fill="#34d399" font-size="9">376</text>
           <rect x="262" y="75.0" width="22" height="130.0" rx="3" fill="#fb7185"/>
-          <rect x="286" y="112.5" width="22" height="92.5" rx="3" fill="#34d399"/>
+          <rect x="286" y="113.9" width="22" height="91.1" rx="3" fill="#34d399"/>
           <text x="285" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">40%</text>
-          <text x="297" y="107.5" text-anchor="middle" fill="#34d399" font-size="9">672</text>
+          <text x="297" y="108.9" text-anchor="middle" fill="#34d399" font-size="9">648</text>
           <rect x="328" y="70.0" width="22" height="135.0" rx="3" fill="#fb7185"/>
-          <rect x="352" y="133.5" width="22" height="71.5" rx="3" fill="#34d399"/>
+          <rect x="352" y="134.4" width="22" height="70.6" rx="3" fill="#34d399"/>
           <text x="351" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">60fps@40%</text>
-          <text x="363" y="128.5" text-anchor="middle" fill="#34d399" font-size="9">393</text>
+          <text x="363" y="129.4" text-anchor="middle" fill="#34d399" font-size="9">384</text>
           <rect x="394" y="71.3" width="22" height="133.7" rx="3" fill="#fb7185"/>
-          <rect x="418" y="96.1" width="22" height="108.9" rx="3" fill="#34d399"/>
+          <rect x="418" y="112.5" width="22" height="92.5" rx="3" fill="#34d399"/>
           <text x="417" y="220" text-anchor="middle" fill="#e8eef8" font-size="10">WF@20%</text>
-          <text x="429" y="91.1" text-anchor="middle" fill="#34d399" font-size="9">1024</text>
+          <text x="429" y="107.5" text-anchor="middle" fill="#34d399" font-size="9">672</text>
           <rect x="112" y="232" width="12" height="8" rx="2" fill="#fb7185"/>
           <text x="129" y="240" fill="#98a9c4" font-size="10">Standard QUIC (BBRv3, No FEC)</text>
           <rect x="305" y="232" width="12" height="8" rx="2" fill="#34d399"/>
