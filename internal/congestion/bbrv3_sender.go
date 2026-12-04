@@ -152,7 +152,8 @@ type BBRv3Sender struct {
 	policerConfirmed     bool
 	downCapConfirmed     bool
 	policerRawCeiling    Bandwidth
-	startupFlatRawRounds int
+	startupFlatRawRounds   int
+	startupDeepQueueRounds int
 	backedOffThisRound   bool
 	hasSeenECN           bool
 	ecnEvents            uint64
@@ -322,10 +323,14 @@ func (b *BBRv3Sender) effectiveJitter() time.Duration {
 	if b.pathJitter > 0 {
 		return b.pathJitter
 	}
+	var j time.Duration
 	if b.rttStats != nil && b.rttStats.MinRTT() > 0 {
-		return b.rttStats.MeanDeviation()
+		j = b.rttStats.MeanDeviation()
 	}
-	return 0
+	if b.roundMaxRTTVar > j {
+		j = b.roundMaxRTTVar
+	}
+	return j
 }
 
 // effectiveQueueDelay estimates queuing delay Q(t) = RTT(t) - minRTT - J(t)
@@ -1210,11 +1215,18 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 			shouldExit := b.fullBWCount >= 3 || (ecnTooHigh && b.roundCount >= minECNStartupRounds)
 			if b.fecMode.Load() {
 				// Exit promptly once a standing queue forms and bandwidth stops accelerating
-				// or statistically significant excess loss occurs, or immediately if effective
-				// queuing delay exceeds 2*qThresh so Startup never overflows a finite FIFO.
+				// or statistically significant excess loss occurs, or if effective queuing delay
+				// exceeds 2*qThresh for two consecutive rounds (preventing single-round jitter
+				// spikes from aborting Startup while still braking on real finite FIFOs).
 				excessStartupLoss := total >= bbrInitialCWND && b.wireLossEst > excessLossUpperBound(b.prevRoundRandLoss, total)
+				deepQueue := b.minRTT > 0 && latestRTT > 0 && qDelay > 2*qThresh
+				if deepQueue {
+					b.startupDeepQueueRounds++
+				} else {
+					b.startupDeepQueueRounds = 0
+				}
 				if (rttInflated && (b.fullBWCount >= 1 || excessStartupLoss)) ||
-					(b.minRTT > 0 && latestRTT > 0 && qDelay > 2*qThresh) {
+					b.startupDeepQueueRounds >= 2 {
 					shouldExit = true
 				}
 			} else if lossRate > bbrLossThresh && b.roundLost >= 3 {
@@ -1226,7 +1238,7 @@ func (b *BBRv3Sender) onRoundComplete(now monotime.Time, latestRTT time.Duration
 				b.mode = bbrDrain
 				b.pacingGain = bbrDrainPacingGain
 				b.cwndGain = bbrStartupCwndGain
-				queueExit := b.fecMode.Load() && (rttInflated || (b.minRTT > 0 && latestRTT > 0 && qDelay > 2*qThresh))
+				queueExit := b.fecMode.Load() && (rttInflated || b.startupDeepQueueRounds >= 2)
 				if queueExit {
 					// Startup hit a finite FIFO queue wall: undo any tail-drop inflation of
 					// randLossEst and maxBW so Drain/Cruise do not keep blasting at 3x link rate.
