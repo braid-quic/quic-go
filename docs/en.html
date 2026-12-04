@@ -1190,62 +1190,66 @@
       A fast codec alone is not enough. Sustaining high throughput under heavy packet loss and bursty Wi-Fi jitter without worsening congestion on finite router queues relies on six transport-layer mechanisms built directly inside <code>quic-go</code>:
     </p>
 
-    <div class="grid-2">
-      <div class="card">
-        <h3>1. Instant Retransmission Suppression via <code>0xfe03</code></h3>
-        <p>
-          The sender maps <code>FECSeq → PacketNumber</code> in a 32,768-slot ring. When encrypted <code>FEC_RECOVERED</code> frames arrive, <code>sentPacketHandler.MarkFECRecovered(pn, now)</code> immediately: (a) subtracts the packet from <code>bytesInFlight</code> to free window space, (b) invokes <code>OnAcked()</code> on every contained stream frame so QUIC cancels retransmission, and (c) removes the packet from sent history while recording the measured receiver decoding wait <i>t</i><sub>dec</sub> = max(0, <i>t</i><sub>now</sub> − <i>t</i><sub>send</sub> − RTT<sub>min</sub>).
-        </p>
+    <div class="card">
+      <h3 style="margin-top:0;">1. Instant Retransmission Suppression via <code>0xfe03</code></h3>
+      <p>
+        The sender maps <code>FECSeq → PacketNumber</code> in a 32,768-slot ring. When encrypted <code>FEC_RECOVERED</code> frames arrive, <code>sentPacketHandler.MarkFECRecovered(pn, now)</code> immediately: (a) subtracts the packet from <code>bytesInFlight</code> to free window space, (b) invokes <code>OnAcked()</code> on every contained stream frame so QUIC cancels retransmission, and (c) removes the packet from sent history while recording the measured receiver decoding wait <i>t</i><sub>dec</sub> = max(0, <i>t</i><sub>now</sub> − <i>t</i><sub>send</sub> − RTT<sub>min</sub>).
+      </p>
+    </div>
 
-        <h3>2. Adaptive FEC Loss-Detection Grace When Active, 3-Packet Fast Retransmit When Dormant</h3>
-        <p>
-          Standard QUIC declares a packet lost as soon as 3 later packets arrive (packet threshold = 3)—which fires in just 0.15 ms at 250 Mbps, long before receiver-side decoding completes. While FEC is active, we disable the 3-packet threshold and adapt the time-based grace period from measured recovery wait: before 8 samples arrive, loss delay defaults to 1.375 · RTT; once ≥ 8 samples are collected, RFC 6298 EWMA smoothing sets:
-        </p>
-        <div class="math-display">
-          <span class="step">
-            <strong><i>T</i><sub>loss</sub> = RTT<sub>base</sub> + clamp(<i>μ</i><sub>dec</sub> + 3<i>σ</i><sub>dec</sub>,&nbsp; max(15 ms, RTT<sub>base</sub> / 8),&nbsp; RTT<sub>base</sub> / 2)</strong>
-          </span>
-        </div>
-        <p>
-          Bulk fallback wait shrinks from 75 ms down to ~25 ms while interactive streams keep up to 0.50 · RTT grace. <strong>On a lossless 50 ms router FIFO</strong>, once adaptive FEC settles at its 3% floor (<i>c</i> ≤ 3.5%), <code>SetFECDormant(true)</code> automatically restores RFC 9002's 3-packet fast retransmit—giving lossless links zero latency penalty.
-        </p>
-
-        <h3>3. 64-Packet Sliding EWMA + Active-Window Blending + Burst Sensing</h3>
-        <p>
-          Instead of a slow all-time cumulative ratio, <code>wireLossEstimator</code> seals windows every 64 resolved packets into an EWMA (<i>α</i> = 0.35, half-life ~100 packets) while blending the current unsealed window from 12 samples onward (tracking 50% → 1% drops within 1 RTT), and sorts lost packet numbers in place at seal time to compute zero-allocation excess burst variance <i>V</i><sub>burst</sub>.
-        </p>
+    <div class="card">
+      <h3 style="margin-top:0;">2. Adaptive FEC Loss-Detection Grace When Active, 3-Packet Fast Retransmit When Dormant</h3>
+      <p>
+        Standard QUIC declares a packet lost as soon as 3 later packets arrive (packet threshold = 3)—which fires in just 0.15 ms at 250 Mbps, long before receiver-side decoding completes. While FEC is active, we disable the 3-packet threshold and adapt the time-based grace period from measured recovery wait: before 8 samples arrive, loss delay defaults to 1.375 · RTT; once ≥ 8 samples are collected, RFC 6298 EWMA smoothing sets:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>T</i><sub>loss</sub> = RTT<sub>base</sub> + clamp(<i>μ</i><sub>dec</sub> + 3<i>σ</i><sub>dec</sub>,&nbsp; max(15 ms, RTT<sub>base</sub> / 8),&nbsp; RTT<sub>base</sub> / 2)</strong>
+        </span>
       </div>
+      <p>
+        Bulk fallback wait shrinks from 75 ms down to ~25 ms while interactive streams keep up to 0.50 · RTT grace. <strong>On a lossless 50 ms router FIFO</strong>, once adaptive FEC settles at its 3% floor (<i>c</i> ≤ 3.5%), <code>SetFECDormant(true)</code> automatically restores RFC 9002's 3-packet fast retransmit—giving lossless links zero latency penalty.
+      </p>
+    </div>
 
-      <div class="card">
-        <h3>4. Single-Source <i>ε</i><sub>rand</sub> Bandwidth Restoration &amp; Anti-Overshoot Brakes</h3>
-        <p>
-          At 40% random loss on a 250 Mbps link, surviving ACKs arrive at only 250 × 0.6 = 150 Mbps. Braid-QUIC scales delivery samples by:
-        </p>
-        <div class="math-display">
-          <span class="step">
-            <strong><i>B̂</i> = <span class="frac"><span class="top"><i>R</i><sub>raw</sub></span><span class="bot">1 − min(<i>ε</i><sub>rand</sub>, 0.72)</span></span></strong>
-          </span>
-        </div>
-        <p>
-          and shares <code>BBRv3Sender</code>'s single <i>ε</i><sub>rand</sub> directly with <code>fecController</code> so FEC redundancy and BBRv3 compensation never drift apart. Two extra brakes prevent Startup/ProbeBW from overflowing finite buffers:
-        </p>
-        <ul>
-          <li><strong>Raw-bandwidth Startup plateau &amp; queue brake</strong>: Startup plateau detection tracks uncompensated raw delivery <i>R</i><sub>raw</sub> (so shallow-buffer drops cannot inflate 1 / (1 − <i>p</i>) to keep Startup running), and exits to <code>Drain</code> as soon as queuing exceeds threshold or raw delivery flattens with statistically significant excess loss.</li>
-          <li><strong>Mid-round <code>ProbeBW_UP</code> stop-loss</strong>: Switches immediately to <code>ProbeBW_DOWN</code> mid-round whenever RTT<sub>smooth</sub> (immune to single-packet reorder spikes) exceeds RTT<sub>min</sub> + <i>Q</i><sub>thresh</sub>.</li>
-        </ul>
+    <div class="card">
+      <h3 style="margin-top:0;">3. 64-Packet Sliding EWMA + Active-Window Blending + Burst Sensing</h3>
+      <p>
+        Instead of a slow all-time cumulative ratio, <code>wireLossEstimator</code> seals windows every 64 resolved packets into an EWMA (<i>α</i> = 0.35, half-life ~100 packets) while blending the current unsealed window from 12 samples onward (tracking 50% → 1% drops within 1 RTT), and sorts lost packet numbers in place at seal time to compute zero-allocation excess burst variance <i>V</i><sub>burst</sub>.
+      </p>
+    </div>
 
-        <h3>5. Below-Capacity <code>Drain/Down</code> Sampling &amp; Zero-Queue Policer Detection</h3>
-        <p>
-          Under 0 ms token-bucket policers, 10 ms shallow FIFOs, or 5 ms CoDel AQM, queuing delay stays below the knee. During <code>Drain</code> (paced ≤ <i>β</i> · <i>R</i><sub>pre</sub>, <i>β</i> = 0.70) and low-queue high-loss <code>ProbeBW_DOWN</code>, BBRv3 tags the exact packet range [<i>PN</i><sub>start</sub>, <i>PN</i><sub>end</sub>] (pooling thin phases to 2 · CWND<sub>init</sub> = 64 packets, locked by CLT <i>Np</i>(1 − <i>p</i>) ≥ 10 and 3<i>σ</i> ≤ 0.20) to compute <i>p</i><sub>down</sub> and its 2<i>σ</i> / 3<i>σ</i> upper bound <code>downLossCap</code>:
-        </p>
-        <ol>
-          <li><strong>Breaking the steady-state neutral fixed point</strong>: Whenever the 3<i>σ</i> upper bound of <i>p</i><sub>down</sub> lies well below Startup/Cruise loss, excess drops are provably rate-dependent—BBRv3 resets <i>ε</i><sub>rand</sub> = <i>p</i><sub>down</sub>, clamps <code>maxBW</code> to <i>R</i><sub>pre</sub> / (1 − <i>p</i><sub>down</sub>), and anchors the byte-conserved ceiling <i>C</i><sub>pol</sub>.</li>
-          <li><strong>Physics-invariant lift</strong>: Confirmed policers use symmetric gentle probing and lift back to 1.25× only when a non-app-limited probe round satisfies full-round delivery ≥ 1.05 · <i>C</i><sub>pol</sub>, ≥ 90% surviving probe efficiency, zero excess loss, and low queue simultaneously.</li>
-        </ol>
-        <p>
-          <strong>Measured impact</strong>: 10 ms shallow FIFO single-flow <strong>steady wire ratio drops from 1.81× to 0.97×</strong> (222.5–246.3 Mbps); CoDel 5 ms AQM single-flow steady wire stays at <strong>1.04×</strong> with 3.5× fewer queue drops.
-        </p>
+    <div class="card">
+      <h3 style="margin-top:0;">4. Single-Source <i>ε</i><sub>rand</sub> Bandwidth Restoration &amp; Anti-Overshoot Brakes</h3>
+      <p>
+        At 40% random loss on a 250 Mbps link, surviving ACKs arrive at only 250 × 0.6 = 150 Mbps. Braid-QUIC scales delivery samples by:
+      </p>
+      <div class="math-display">
+        <span class="step">
+          <strong><i>B̂</i> = <span class="frac"><span class="top"><i>R</i><sub>raw</sub></span><span class="bot">1 − min(<i>ε</i><sub>rand</sub>, 0.72)</span></span></strong>
+        </span>
       </div>
+      <p>
+        and shares <code>BBRv3Sender</code>'s single <i>ε</i><sub>rand</sub> directly with <code>fecController</code> so FEC redundancy and BBRv3 compensation never drift apart. Two extra brakes prevent Startup/ProbeBW from overflowing finite buffers:
+      </p>
+      <ul>
+        <li><strong>Raw-bandwidth Startup plateau &amp; queue brake</strong>: Startup plateau detection tracks uncompensated raw delivery <i>R</i><sub>raw</sub> (so shallow-buffer drops cannot inflate 1 / (1 − <i>p</i>) to keep Startup running), and exits to <code>Drain</code> as soon as queuing exceeds threshold or raw delivery flattens with statistically significant excess loss.</li>
+        <li><strong>Mid-round <code>ProbeBW_UP</code> stop-loss</strong>: Switches immediately to <code>ProbeBW_DOWN</code> mid-round whenever RTT<sub>smooth</sub> (immune to single-packet reorder spikes) exceeds RTT<sub>min</sub> + <i>Q</i><sub>thresh</sub>.</li>
+      </ul>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0;">5. Below-Capacity <code>Drain/Down</code> Sampling &amp; Zero-Queue Policer Detection</h3>
+      <p>
+        Under 0 ms token-bucket policers, 10 ms shallow FIFOs, or 5 ms CoDel AQM, queuing delay stays below the knee. During <code>Drain</code> (paced ≤ <i>β</i> · <i>R</i><sub>pre</sub>, <i>β</i> = 0.70) and low-queue high-loss <code>ProbeBW_DOWN</code>, BBRv3 tags the exact packet range [<i>PN</i><sub>start</sub>, <i>PN</i><sub>end</sub>] (pooling thin phases to 2 · CWND<sub>init</sub> = 64 packets, locked by CLT <i>Np</i>(1 − <i>p</i>) ≥ 10 and 3<i>σ</i> ≤ 0.20) to compute <i>p</i><sub>down</sub> and its 2<i>σ</i> / 3<i>σ</i> upper bound <code>downLossCap</code>:
+      </p>
+      <ol>
+        <li><strong>Breaking the steady-state neutral fixed point</strong>: Whenever the 3<i>σ</i> upper bound of <i>p</i><sub>down</sub> lies well below Startup/Cruise loss, excess drops are provably rate-dependent—BBRv3 resets <i>ε</i><sub>rand</sub> = <i>p</i><sub>down</sub>, clamps <code>maxBW</code> to <i>R</i><sub>pre</sub> / (1 − <i>p</i><sub>down</sub>), and anchors the byte-conserved ceiling <i>C</i><sub>pol</sub>.</li>
+        <li><strong>Physics-invariant lift</strong>: Confirmed policers use symmetric gentle probing and lift back to 1.25× only when a non-app-limited probe round satisfies full-round delivery ≥ 1.05 · <i>C</i><sub>pol</sub>, ≥ 90% surviving probe efficiency, zero excess loss, and low queue simultaneously.</li>
+      </ol>
+      <p>
+        <strong>Measured impact</strong>: 10 ms shallow FIFO single-flow <strong>steady wire ratio drops from 1.81× to 0.97×</strong> (222.5–246.3 Mbps); CoDel 5 ms AQM single-flow steady wire stays at <strong>1.04×</strong> with 3.5× fewer queue drops.
+      </p>
     </div>
 
     <!-- Expanded Subsection 6: Full-width Formula Cards without monospace -->
