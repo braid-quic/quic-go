@@ -41,6 +41,28 @@ func toQlogFrame(frame wire.Frame) qlog.Frame {
 				Length: int64(len(f.Data)),
 			},
 		}
+	case *wire.FECSourceFrame:
+		return qlog.Frame{
+			Frame: &qlog.FECSourceFrame{
+				FECSeq: f.FECSeq,
+			},
+		}
+	case *wire.FECRepairFrame:
+		return qlog.Frame{
+			Frame: &qlog.FECRepairFrame{
+				WinR:     f.WinR,
+				WinLen:   f.WinLen,
+				FlagsDeg: f.FlagsDeg,
+				Seed16:   f.Seed16,
+				Length:   int64(len(f.Data)),
+			},
+		}
+	case *wire.FECRecoveredFrame:
+		return qlog.Frame{
+			Frame: &qlog.FECRecoveredFrame{
+				Seqs: slices.Clone(f.Seqs),
+			},
+		}
 	default:
 		return qlog.Frame{Frame: frame}
 	}
@@ -136,9 +158,15 @@ func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPack
 		if p.Ack != nil {
 			numFrames++
 		}
+		if p.HasFECSource {
+			numFrames++
+		}
 		fs := make([]qlog.Frame, 0, numFrames)
 		if p.Ack != nil {
 			fs = append(fs, toQlogFrame(p.Ack))
+		}
+		if p.HasFECSource {
+			fs = append(fs, qlog.Frame{Frame: &qlog.FECSourceFrame{FECSeq: p.FECSourceSeq}})
 		}
 		for _, f := range p.Frames {
 			fs = append(fs, toQlogFrame(f.Frame))

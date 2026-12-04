@@ -251,6 +251,11 @@ func (c *utlsQUICConn) ConnectionState() tls.ConnectionState {
 	}
 }
 
+func (c *utlsQUICConn) ExportKeyingMaterial(label string, context []byte, length int) ([]byte, error) {
+	s := c.conn.ConnectionState()
+	return s.ExportKeyingMaterial(label, context, length)
+}
+
 func utlsEncryptionLevel(l tls.QUICEncryptionLevel) utls.QUICEncryptionLevel {
 	switch l {
 	case tls.QUICEncryptionLevelInitial:

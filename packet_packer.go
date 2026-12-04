@@ -45,6 +45,7 @@ type payload struct {
 	// DATAGRAM frames are the last frames in frames.
 	numDatagramFrames int
 	ack               *wire.AckFrame
+	fecSource         *wire.FECSourceFrame
 	length            protocol.ByteCount
 }
 
@@ -65,6 +66,8 @@ type shortHeaderPacket struct {
 	Length               protocol.ByteCount
 	IsPathMTUProbePacket bool
 	IsPathProbePacket    bool
+	HasFECSource         bool
+	FECSourceSeq         uint32
 
 	// used for logging
 	DestConnID      protocol.ConnectionID
@@ -141,6 +144,7 @@ type packetPacker struct {
 	framer              frameSource
 	acks                ackFrameSource
 	datagramQueue       *datagramQueue
+	fec                 *fecController
 	retransmissionQueue *retransmissionQueue
 	rand                rand.Rand
 
@@ -461,7 +465,11 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 			connID = p.getDestConnID()
 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
 			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
-			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, now, v)
+			format := standalone1RTT
+			if size > 0 {
+				format = coalesced1RTT
+			}
+			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, format, now, v)
 			if oneRTTPayload.length > 0 {
 				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 			}
@@ -560,7 +568,7 @@ func (p *packetPacker) appendPacket(
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
 	connID := p.getDestConnID()
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, onlyAck, now, v)
+	pl := p.maybeGetShortHeaderPacket(sealer, hdrLen, maxPacketSize, onlyAck, standalone1RTT, now, v)
 	if pl.length == 0 {
 		return shortHeaderPacket{}, errNothingToPack
 	}
@@ -676,27 +684,37 @@ func (p *packetPacker) maybeGetAppDataPacketFor0RTT(sealer sealer, maxSize proto
 
 	hdr := p.getLongHeader(protocol.Encryption0RTT, v)
 	maxPayloadSize := maxSize - hdr.GetLength(v) - protocol.ByteCount(sealer.Overhead())
-	return hdr, p.maybeGetAppDataPacket(maxPayloadSize, false, false, now, v)
+	return hdr, p.maybeGetAppDataPacket(maxPayloadSize, false, longHeader0RTT, now, v)
 }
+
+type appDataPacketFormat uint8
+
+const (
+	longHeader0RTT appDataPacketFormat = iota
+	coalesced1RTT
+	standalone1RTT
+)
 
 func (p *packetPacker) maybeGetShortHeaderPacket(
 	sealer handshake.ShortHeaderSealer,
 	hdrLen, maxPacketSize protocol.ByteCount,
 	onlyAck bool,
+	format appDataPacketFormat,
 	now monotime.Time,
 	v protocol.Version,
 ) payload {
 	maxPayloadSize := maxPacketSize - hdrLen - protocol.ByteCount(sealer.Overhead())
-	return p.maybeGetAppDataPacket(maxPayloadSize, onlyAck, true, now, v)
+	return p.maybeGetAppDataPacket(maxPayloadSize, onlyAck, format, now, v)
 }
 
 func (p *packetPacker) maybeGetAppDataPacket(
 	maxPayloadSize protocol.ByteCount,
-	onlyAck, ackAllowed bool,
+	onlyAck bool,
+	format appDataPacketFormat,
 	now monotime.Time,
 	v protocol.Version,
 ) payload {
-	pl := p.composeNextPacket(maxPayloadSize, onlyAck, ackAllowed, now, v)
+	pl := p.composeNextPacket(maxPayloadSize, onlyAck, format, now, v)
 
 	// check if we have anything to send
 	if len(pl.frames) == 0 && len(pl.streamFrames) == 0 {
@@ -720,7 +738,8 @@ func (p *packetPacker) maybeGetAppDataPacket(
 
 func (p *packetPacker) composeNextPacket(
 	maxPayloadSize protocol.ByteCount,
-	onlyAck, ackAllowed bool,
+	onlyAck bool,
+	format appDataPacketFormat,
 	now monotime.Time,
 	v protocol.Version,
 ) payload {
@@ -736,23 +755,60 @@ func (p *packetPacker) composeNextPacket(
 	hasRetransmission := p.retransmissionQueue.HasData(protocol.Encryption1RTT)
 
 	var pl payload
-	if ackAllowed {
-		if ack := p.acks.GetAckFrame(protocol.Encryption1RTT, now, !hasRetransmission && !hasData); ack != nil {
+	if format != longHeader0RTT {
+		noOtherData := !hasRetransmission && !hasData && (p.fec == nil || (p.fec.PeekRepair() == nil && !p.fec.HasPendingRecovered()))
+		if ack := p.acks.GetAckFrame(protocol.Encryption1RTT, now, noOtherData); ack != nil {
 			ack.Truncate(maxPayloadSize, v)
 			pl.ack = ack
 			pl.length += ack.Length(v)
 		}
 	}
 
+	// Piggyback encrypted FECRecoveredFrame (notifies sender to suppress spurious retransmissions).
+	if p.fec != nil && p.fec.IsActive() && p.fec.HasPendingRecovered() {
+		// Only as many sequence numbers as fit are dequeued; the rest ride on the next packet.
+		if recf := p.fec.PopRecoveredFrame(maxPayloadSize-pl.length, v); recf != nil {
+			pl.frames = append(pl.frames, ackhandler.Frame{Frame: recf})
+			pl.length += recf.Length(v)
+		}
+	}
+
+	// If encrypted 1-RTT FEC has a queued repair frame, pack it cleanly through QUIC's native pacer.
+	if p.fec != nil && p.fec.IsActive() {
+		if rf := p.fec.PeekRepair(); rf != nil {
+			rfLen := rf.Length(v)
+			if rfLen <= maxPayloadSize-pl.length {
+				p.fec.PopRepair()
+				pl.frames = append(pl.frames, ackhandler.Frame{Frame: rf})
+				pl.length += rfLen
+				return pl
+			} else if format == standalone1RTT && rfLen > maxPayloadSize {
+				// The repair frame cannot fit even into an otherwise empty packet (the
+				// path MTU shrank since it was built). Drop it so the queue doesn't stall.
+				p.fec.DropRepair()
+			}
+			// Otherwise it only lost out to the ACK or recovery notice in this packet.
+			// It stays queued and goes into the next one.
+		}
+	}
+
+	// Reserve headroom when FEC is active so any repair frame derived from this source
+	// packet is guaranteed to fit within maxPayloadSize without exceeding path MTU.
+	effectiveMaxPayload := maxPayloadSize
+	const fecHeadroom = fecPayloadHeadroom
+	if p.fec != nil && p.fec.IsActive() && effectiveMaxPayload > pl.length+fecHeadroom+protocol.MinStreamFrameSize {
+		effectiveMaxPayload -= fecHeadroom
+	}
+
 	if hasData {
 		var lengthAdded protocol.ByteCount
-		pl.frames, lengthAdded = p.framer.AppendControlFrames(pl.frames, maxPayloadSize-pl.length, now, v)
+		pl.frames, lengthAdded = p.framer.AppendControlFrames(pl.frames, effectiveMaxPayload-pl.length, now, v)
 		pl.length += lengthAdded
 	}
 
 	if hasRetransmission {
 		for {
-			remainingLen := maxPayloadSize - pl.length
+			remainingLen := effectiveMaxPayload - pl.length
 			if remainingLen < protocol.MinStreamFrameSize {
 				break
 			}
@@ -773,7 +829,7 @@ func (p *packetPacker) composeNextPacket(
 				break
 			}
 			size := f.Length(v)
-			if size > maxPayloadSize-pl.length {
+			if size > effectiveMaxPayload-pl.length {
 				// The DATAGRAM frame might still fit without the length field.
 				// In that case, less than MinStreamFrameSize bytes would then remain, so no STREAM frames
 				// will be packed, and the DATAGRAM frame will be the last frame in the packet.
@@ -783,7 +839,7 @@ func (p *packetPacker) composeNextPacket(
 			// RFC 9221, Section 3: DATAGRAM frames MUST NOT be larger than the peer's max_datagram_frame_size.
 			// Frames queued during 0-RTT can exceed it if the server rejected 0-RTT and reduced the limit.
 			tooLarge := size > p.maxDatagramFrameSize
-			if !tooLarge && size <= maxPayloadSize-pl.length { // DATAGRAM frame fits
+			if !tooLarge && size <= effectiveMaxPayload-pl.length { // DATAGRAM frame fits
 				p.datagramQueue.Pop()
 				p.peekTimes = 0
 				pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
@@ -794,7 +850,7 @@ func (p *packetPacker) composeNextPacket(
 					// This DATAGRAM frame only fit without the length field, so it has to be the last frame in the packet.
 					break
 				}
-			} else if tooLarge || (pl.ack == nil && len(pl.frames) == 0) {
+			} else if tooLarge || (format == standalone1RTT && pl.ack == nil && len(pl.frames) == 0) {
 				// The DATAGRAM frame exceeds the peer's limit,
 				// or it doesn't fit and the packet doesn't contain an ACK or any other frames.
 				// Discard this frame. There's no point in retrying this in the next packet,
@@ -829,7 +885,7 @@ func (p *packetPacker) composeNextPacket(
 	if hasData {
 		var lengthAdded protocol.ByteCount
 		startLen := len(pl.frames)
-		pl.frames, pl.streamFrames, lengthAdded = p.framer.AppendStreamFrames(pl.frames, pl.streamFrames, maxPayloadSize-pl.length, v)
+		pl.frames, pl.streamFrames, lengthAdded = p.framer.AppendStreamFrames(pl.frames, pl.streamFrames, effectiveMaxPayload-pl.length, v)
 		pl.length += lengthAdded
 		// Move STREAM_DATA_BLOCKED and DATA_BLOCKED frames in front of the DATAGRAM frames,
 		// such that the DATAGRAM frames remain the last frames.
@@ -842,6 +898,32 @@ func (p *packetPacker) composeNextPacket(
 		}
 	}
 
+	// Tag application- and flow-control-carrying 1-RTT packets with an encrypted FECSourceFrame.
+	hasFECProtectedPayload := len(pl.streamFrames) > 0 || pl.numDatagramFrames > 0
+	if !hasFECProtectedPayload {
+		for _, f := range pl.frames {
+			switch f.Frame.(type) {
+			case *wire.MaxDataFrame, *wire.MaxStreamDataFrame, *wire.MaxStreamsFrame,
+				*wire.DataBlockedFrame, *wire.StreamDataBlockedFrame, *wire.StreamsBlockedFrame:
+				hasFECProtectedPayload = true
+			}
+			if hasFECProtectedPayload {
+				break
+			}
+		}
+	}
+	if p.fec != nil && p.fec.IsActive() && hasFECProtectedPayload {
+		// Consume a sequence number only once the frame is known to fit. A number that is
+		// reserved but never sent would leave a hole that no repair symbol can span.
+		sf := &wire.FECSourceFrame{FECSeq: p.fec.PeekSourceSeq()}
+		sfLen := sf.Length(v)
+		if pl.length+sfLen <= maxPayloadSize {
+			sf.FECSeq = p.fec.ReserveSourceSeq()
+			pl.fecSource = sf
+			pl.length += sfLen
+		}
+	}
+
 	// add handlers for the control frames that were added
 	for i := range pl.frames {
 		if pl.frames[i].Handler != nil {
@@ -850,6 +932,8 @@ func (p *packetPacker) composeNextPacket(
 		switch pl.frames[i].Frame.(type) {
 		case *wire.DatagramFrame:
 			// DATAGRAM frames are never retransmitted.
+		case *wire.FECRepairFrame, *wire.FECSourceFrame, *wire.FECRecoveredFrame:
+			// FEC frames are never retransmitted.
 		case *wire.PathChallengeFrame, *wire.PathResponseFrame:
 			// PATH_CHALLENGE and PATH_RESPONSE are never retransmitted.
 		default:
@@ -940,7 +1024,7 @@ func (p *packetPacker) packPTOProbePacket1RTT(maxPacketSize protocol.ByteCount, 
 	connID := p.getDestConnID()
 	pn, pnLen := p.pnManager.PeekPacketNumber(protocol.PacketNumberSpaceAppData)
 	hdrLen := wire.ShortHeaderLen(connID, pnLen)
-	pl := p.maybeGetAppDataPacket(maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen, false, true, now, v)
+	pl := p.maybeGetAppDataPacket(maxPacketSize-protocol.ByteCount(s.Overhead())-hdrLen, false, standalone1RTT, now, v)
 	if pl.length == 0 {
 		if !addPingIfEmpty {
 			return nil, nil
@@ -1091,7 +1175,7 @@ func (p *packetPacker) appendShortHeaderPacket(
 	}
 	payloadOffset := protocol.ByteCount(len(raw))
 
-	raw, err = p.appendPacketPayload(raw, pl, paddingLen, v)
+	raw, fecBodyOffset, err := p.appendPacketPayloadWithFEC(raw, pl, paddingLen, v)
 	if err != nil {
 		return shortHeaderPacket{}, err
 	}
@@ -1100,13 +1184,23 @@ func (p *packetPacker) appendShortHeaderPacket(
 			return shortHeaderPacket{}, fmt.Errorf("PacketPacker BUG: packet too large (%d bytes, allowed %d bytes)", size, maxPacketSize)
 		}
 	}
+	if pl.fecSource != nil && p.fec != nil && fecBodyOffset > 0 && fecBodyOffset < len(raw) {
+		isFin := false
+		for _, sf := range pl.streamFrames {
+			if sf.Frame.Fin {
+				isFin = true
+				break
+			}
+		}
+		p.fec.OnSourcePacked(pl.fecSource.FECSeq, raw[fecBodyOffset:], isFin)
+	}
 	raw = p.encryptPacket(raw, sealer, pn, payloadOffset, protocol.ByteCount(pnLen))
 	buffer.Data = buffer.Data[:len(buffer.Data)+len(raw)]
 
 	if newPN := p.pnManager.PopPacketNumber(protocol.PacketNumberSpaceAppData); newPN != pn {
 		return shortHeaderPacket{}, fmt.Errorf("packetPacker BUG: Peeked and Popped packet numbers do not match: expected %d, got %d", pn, newPN)
 	}
-	return shortHeaderPacket{
+	shp := shortHeaderPacket{
 		PacketNumber:         pn,
 		PacketNumberLen:      pnLen,
 		KeyPhase:             kp,
@@ -1116,22 +1210,41 @@ func (p *packetPacker) appendShortHeaderPacket(
 		Length:               protocol.ByteCount(len(raw)),
 		DestConnID:           connID,
 		IsPathMTUProbePacket: isMTUProbePacket,
-	}, nil
+	}
+	if pl.fecSource != nil {
+		shp.HasFECSource = true
+		shp.FECSourceSeq = pl.fecSource.FECSeq
+	}
+	return shp, nil
 }
 
 // appendPacketPayload serializes the payload of a packet into the raw byte slice.
 // It modifies the order of payload.frames.
 func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen protocol.ByteCount, v protocol.Version) ([]byte, error) {
+	b, _, err := p.appendPacketPayloadWithFEC(raw, pl, paddingLen, v)
+	return b, err
+}
+
+func (p *packetPacker) appendPacketPayloadWithFEC(raw []byte, pl payload, paddingLen protocol.ByteCount, v protocol.Version) ([]byte, int, error) {
 	payloadOffset := len(raw)
 	if pl.ack != nil {
 		var err error
 		raw, err = pl.ack.Append(raw, v)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if paddingLen > 0 {
 		raw = append(raw, make([]byte, paddingLen)...)
+	}
+	fecBodyOffset := 0
+	if pl.fecSource != nil {
+		var err error
+		raw, err = pl.fecSource.Append(raw, v)
+		if err != nil {
+			return nil, 0, err
+		}
+		fecBodyOffset = len(raw)
 	}
 	// Randomize the order of the control frames.
 	// This makes sure that the receiver doesn't rely on the order in which frames are packed.
@@ -1148,21 +1261,21 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		var err error
 		raw, err = f.Frame.Append(raw, v)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	for _, f := range pl.streamFrames {
 		var err error
 		raw, err = f.Frame.Append(raw, v)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 
 	if payloadSize := protocol.ByteCount(len(raw)-payloadOffset) - paddingLen; payloadSize != pl.length {
-		return nil, fmt.Errorf("PacketPacker BUG: payload size inconsistent (expected %d, got %d bytes)", pl.length, payloadSize)
+		return nil, 0, fmt.Errorf("PacketPacker BUG: payload size inconsistent (expected %d, got %d bytes)", pl.length, payloadSize)
 	}
-	return raw, nil
+	return raw, fecBodyOffset, nil
 }
 
 func (p *packetPacker) encryptPacket(raw []byte, sealer sealer, pn protocol.PacketNumber, payloadOffset, pnLen protocol.ByteCount) []byte {

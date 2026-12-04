@@ -53,6 +53,8 @@ type (
 	AckFrequencyFrame = wire.AckFrequencyFrame
 	// An ImmediateAckFrame is an IMMEDIATE_ACK frame.
 	ImmediateAckFrame = wire.ImmediateAckFrame
+	// A FECSourceFrame is a Braid-QUIC FEC_SOURCE frame.
+	FECSourceFrame = wire.FECSourceFrame
 )
 
 type AckRange = wire.AckRange
@@ -74,6 +76,20 @@ type StreamFrame struct {
 // A DatagramFrame is a DATAGRAM frame.
 type DatagramFrame struct {
 	Length int64
+}
+
+// A FECRepairFrame is a Braid-QUIC FEC_REPAIR frame (without repair payload bytes).
+type FECRepairFrame struct {
+	WinR     uint32
+	WinLen   uint8
+	FlagsDeg uint8
+	Seed16   uint16
+	Length   int64
+}
+
+// A FECRecoveredFrame is a Braid-QUIC FEC_RECOVERED frame.
+type FECRecoveredFrame struct {
+	Seqs []uint32
 }
 
 func (fs frames) encode(enc *jsontext.Encoder) error {
@@ -134,6 +150,12 @@ func (f Frame) Encode(enc *jsontext.Encoder) error {
 		return encodeAckFrequencyFrame(enc, frame)
 	case *ImmediateAckFrame:
 		return encodeImmediateAckFrame(enc, frame)
+	case *FECSourceFrame:
+		return encodeFECSourceFrame(enc, frame)
+	case *FECRepairFrame:
+		return encodeFECRepairFrame(enc, frame)
+	case *FECRecoveredFrame:
+		return encodeFECRecoveredFrame(enc, frame)
 	default:
 		panic("unknown frame type")
 	}
@@ -498,6 +520,12 @@ func frameTypeName(t wire.FrameType) string {
 		return "immediate_ack"
 	case wire.FrameTypeDatagramNoLength, wire.FrameTypeDatagramWithLength:
 		return "datagram"
+	case wire.FrameTypeFECSource:
+		return "fec_source"
+	case wire.FrameTypeFECRepair:
+		return "fec_repair"
+	case wire.FrameTypeFECRecovered:
+		return "fec_recovered"
 	default:
 		return ""
 	}
@@ -545,6 +573,51 @@ func encodeImmediateAckFrame(enc *jsontext.Encoder, _ *ImmediateAckFrame) error 
 	h.WriteToken(jsontext.BeginObject)
 	h.WriteToken(jsontext.String("frame_type"))
 	h.WriteToken(jsontext.String("immediate_ack"))
+	h.WriteToken(jsontext.EndObject)
+	return h.err
+}
+
+func encodeFECSourceFrame(enc *jsontext.Encoder, f *FECSourceFrame) error {
+	h := encoderHelper{enc: enc}
+	h.WriteToken(jsontext.BeginObject)
+	h.WriteToken(jsontext.String("frame_type"))
+	h.WriteToken(jsontext.String("fec_source"))
+	h.WriteToken(jsontext.String("fec_seq"))
+	h.WriteToken(jsontext.Uint(uint64(f.FECSeq)))
+	h.WriteToken(jsontext.EndObject)
+	return h.err
+}
+
+func encodeFECRepairFrame(enc *jsontext.Encoder, f *FECRepairFrame) error {
+	h := encoderHelper{enc: enc}
+	h.WriteToken(jsontext.BeginObject)
+	h.WriteToken(jsontext.String("frame_type"))
+	h.WriteToken(jsontext.String("fec_repair"))
+	h.WriteToken(jsontext.String("win_r"))
+	h.WriteToken(jsontext.Uint(uint64(f.WinR)))
+	h.WriteToken(jsontext.String("win_len"))
+	h.WriteToken(jsontext.Uint(uint64(f.WinLen)))
+	h.WriteToken(jsontext.String("flags_deg"))
+	h.WriteToken(jsontext.Uint(uint64(f.FlagsDeg)))
+	h.WriteToken(jsontext.String("seed"))
+	h.WriteToken(jsontext.Uint(uint64(f.Seed16)))
+	h.WriteToken(jsontext.String("length"))
+	h.WriteToken(jsontext.Int(f.Length))
+	h.WriteToken(jsontext.EndObject)
+	return h.err
+}
+
+func encodeFECRecoveredFrame(enc *jsontext.Encoder, f *FECRecoveredFrame) error {
+	h := encoderHelper{enc: enc}
+	h.WriteToken(jsontext.BeginObject)
+	h.WriteToken(jsontext.String("frame_type"))
+	h.WriteToken(jsontext.String("fec_recovered"))
+	h.WriteToken(jsontext.String("seqs"))
+	h.WriteToken(jsontext.BeginArray)
+	for _, seq := range f.Seqs {
+		h.WriteToken(jsontext.Uint(uint64(seq)))
+	}
+	h.WriteToken(jsontext.EndArray)
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }

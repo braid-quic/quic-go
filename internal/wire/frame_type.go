@@ -38,6 +38,11 @@ const (
 
 	FrameTypeDatagramNoLength   FrameType = 0x30
 	FrameTypeDatagramWithLength FrameType = 0x31
+
+	// Braid-QUIC encrypted 1-RTT FEC extension frames
+	FrameTypeFECSource    FrameType = 0xfe01
+	FrameTypeFECRepair    FrameType = 0xfe02
+	FrameTypeFECRecovered FrameType = 0xfe03
 )
 
 func (t FrameType) IsStreamFrameType() bool {
@@ -56,7 +61,16 @@ func (t FrameType) IsDatagramFrameType() bool {
 	return t == FrameTypeDatagramNoLength || t == FrameTypeDatagramWithLength
 }
 
+func (t FrameType) IsFECFrameType() bool {
+	return t == FrameTypeFECSource || t == FrameTypeFECRepair || t == FrameTypeFECRecovered
+}
+
 func (t FrameType) isAllowedAtEncLevel(encLevel protocol.EncryptionLevel) bool {
+	// The FEC extension is negotiated in the handshake or 1-RTT control channel
+	// and defined for 1-RTT packets only.
+	if t.IsFECFrameType() {
+		return encLevel == protocol.Encryption1RTT
+	}
 	//nolint:exhaustive
 	switch encLevel {
 	case protocol.EncryptionInitial, protocol.EncryptionHandshake:

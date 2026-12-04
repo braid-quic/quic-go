@@ -18,6 +18,7 @@ import (
 
 	"github.com/sagernet/quic-go/congestion"
 	"github.com/sagernet/quic-go/internal/ackhandler"
+	internalCongestion "github.com/sagernet/quic-go/internal/congestion"
 	"github.com/sagernet/quic-go/internal/handshake"
 	"github.com/sagernet/quic-go/internal/monotime"
 	"github.com/sagernet/quic-go/internal/protocol"
@@ -233,6 +234,7 @@ type Conn struct {
 	keepAliveInterval time.Duration
 
 	datagramQueue *datagramQueue
+	fec           *fecController
 
 	connStateMutex sync.Mutex
 	connState      ConnectionState
@@ -333,6 +335,15 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
+	if s.config.EnableBBRv3 || s.config.EnableFEC {
+		if setter, ok := s.sentPacketHandler.(interface {
+			SetInternalCongestionControl(internalCongestion.SendAlgorithm)
+		}); ok {
+			// Start BBRv3 in standard mode (fecMode=false); FEC-aware mode is enabled only
+			// after handshake completion or Conn.ActivateFEC confirms mutual FEC support.
+			setter.SetInternalCongestionControl(internalCongestion.NewBBRv3Sender(s.rttStats, s.initialPacketSize(), false, s.qlogger))
+		}
+	}
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.initialPacketSize())))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
@@ -357,6 +368,7 @@ var newConnection = func(
 		InitialSourceConnectionID: srcConnID,
 		RetrySourceConnectionID:   retrySrcConnID,
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
+		EnableFEC:                 conf.EnableFEC && !conf.OmitFECTransportParam,
 	}
 	if s.config.EnableDatagrams && !s.config.OmitMaxDatagramFrameSize {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
@@ -382,7 +394,9 @@ var newConnection = func(
 		s.version,
 	)
 	s.cryptoStreamHandler = cs
-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, false, s.qlogger)
+	pk := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, false, s.qlogger)
+	pk.fec = s.fec
+	s.packer = pk
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
 	return w
 }
@@ -474,6 +488,15 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
+	if s.config.EnableBBRv3 || s.config.EnableFEC {
+		if setter, ok := s.sentPacketHandler.(interface {
+			SetInternalCongestionControl(internalCongestion.SendAlgorithm)
+		}); ok {
+			// Start BBRv3 in standard mode (fecMode=false); FEC-aware mode is enabled only
+			// after handshake completion or Conn.ActivateFEC confirms mutual FEC support.
+			setter.SetInternalCongestionControl(internalCongestion.NewBBRv3Sender(s.rttStats, s.initialPacketSize(), false, s.qlogger))
+		}
+	}
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(s.initialPacketSize())))
 	params := &wire.TransportParameters{
 		InitialMaxStreamDataBidiRemote: protocol.ByteCount(s.config.InitialStreamReceiveWindow),
@@ -494,6 +517,7 @@ var newClientConnection = func(
 		ActiveConnectionIDLimit:   protocol.MaxActiveConnectionIDs,
 		InitialSourceConnectionID: srcConnID,
 		EnableResetStreamAt:       conf.EnableStreamResetPartialDelivery,
+		EnableFEC:                 conf.EnableFEC && !conf.ChromeParrot && !conf.OmitFECTransportParam,
 	}
 	if s.config.EnableDatagrams && !s.config.OmitMaxDatagramFrameSize {
 		params.MaxDatagramFrameSize = wire.MaxDatagramSize
@@ -529,7 +553,9 @@ var newClientConnection = func(
 	}
 	s.cryptoStreamHandler = cs
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.config.ChromeParrot, s.qlogger)
+	pk := newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.config.ChromeParrot, s.qlogger)
+	pk.fec = s.fec
+	s.packer = pk
 	if token != nil {
 		s.packer.SetToken(token.data)
 	}
@@ -547,6 +573,9 @@ func (c *Conn) preSetup(r *pathReceiver) {
 		c.config.EnableStreamResetPartialDelivery,
 		false, // ACK_FREQUENCY is not supported yet
 	)
+	if c.config.EnableFEC {
+		c.fec = newFECController(c.scheduleSending)
+	}
 	c.rttStats = utils.NewRTTStats()
 	c.connFlowController = newConnectionFlowController(
 		protocol.ByteCount(c.config.InitialConnectionReceiveWindow),
@@ -590,7 +619,12 @@ func (c *Conn) preSetup(r *pathReceiver) {
 
 // run the connection main loop
 func (c *Conn) run() (err error) {
-	defer func() { c.ctxCancel(err) }()
+	defer func() {
+		if c.fec != nil {
+			c.fec.Close()
+		}
+		c.ctxCancel(err)
+	}()
 
 	// drain queued packets that will never be processed
 	defer c.receivedPackets.Clear()
@@ -807,9 +841,13 @@ func (c *Conn) ConnectionState() ConnectionState {
 	if p := c.peerParams.Load(); p != nil {
 		c.connState.SupportsDatagrams.Remote = c.peerMaxDatagramFrameSize(p) > 0
 		c.connState.SupportsStreamResetPartialDelivery.Remote = p.EnableResetStreamAt
+		c.connState.SupportsFEC.Remote = p.EnableFEC || c.fec.IsActive()
+	} else {
+		c.connState.SupportsFEC.Remote = c.fec.IsActive()
 	}
 	c.connState.SupportsDatagrams.Local = c.config.EnableDatagrams
 	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
+	c.connState.SupportsFEC.Local = c.config.EnableFEC
 	c.connState.RequireStreamCreditRelease = c.config.RequireStreamCreditRelease
 	c.connState.GSO = c.conn.capabilities().GSO
 	return c.connState
@@ -857,12 +895,19 @@ type ConnectionStats struct {
 	// (does not monotonically increase, because packets that are declared lost
 	// can subsequently be received).
 	PacketsLost uint64
+	// FEC statistics (when Config.EnableFEC is negotiated or activated).
+	FECRepairsSent      uint64
+	FECRepairsReceived  uint64
+	FECRecoveredPackets uint64
+	// FECRetransmissionsSaved counts outstanding packets with retransmittable
+	// frames acknowledged by FEC feedback. DATAGRAM-only packets are excluded.
+	FECRetransmissionsSaved uint64
 }
 
 // ConnectionStats returns statistics about the connection.
 // It can be called concurrently with other connection operations.
 func (c *Conn) ConnectionStats() ConnectionStats {
-	return ConnectionStats{
+	stats := ConnectionStats{
 		MinRTT:        c.rttStats.MinRTT(),
 		LatestRTT:     c.rttStats.LatestRTT(),
 		SmoothedRTT:   c.rttStats.SmoothedRTT(),
@@ -877,6 +922,13 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		BytesLost:       uint64(c.connStats.BytesLost.Load()),
 		PacketsLost:     uint64(c.connStats.PacketsLost.Load()),
 	}
+	if c.fec != nil {
+		stats.FECRepairsSent = c.fec.repairsSent.Load()
+		stats.FECRepairsReceived = c.fec.repairsReceived.Load()
+		stats.FECRecoveredPackets = c.fec.packetsRecovered.Load()
+		stats.FECRetransmissionsSaved = c.fec.retransmissionsSaved.Load()
+	}
+	return stats
 }
 
 // Time when the connection should time out
@@ -988,6 +1040,27 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 			ChosenALPN: c.cryptoStreamHandler.ConnectionState().NegotiatedProtocol,
 		})
 		c.qlogger.RecordEvent(qlog.ConnectionStateUpdated{State: qlog.ConnectionStateHandshakeComplete})
+	}
+
+	// Activate encrypted 1-RTT FEC with TLS 1.3 ExportKeyingMaterial secret if both peers negotiated it
+	// via transport parameters. When ChromeParrot or OmitFECTransportParam is set, 0xff0f was omitted
+	// on the wire, so we only enable local frame parser readiness here and wait for post-handshake
+	// Conn.ActivateFEC once the application control channel confirms mutual FEC support.
+	if c.fec != nil {
+		if c.config.ChromeParrot || c.config.OmitFECTransportParam {
+			c.frameParser.SetSupportsFEC(true)
+		} else if p := c.peerParams.Load(); p != nil && p.EnableFEC {
+			secret, err := c.exportFECSecret()
+			if err != nil {
+				c.logger.Errorf("failed to export TLS keying material for FEC: %s", err)
+			} else {
+				c.frameParser.SetSupportsFEC(true)
+				c.fec.Activate(secret)
+				if fe, ok := c.sentPacketHandler.(interface{ SetFECEnabled(bool) }); ok {
+					fe.SetFECEnabled(true)
+				}
+			}
+		}
 	}
 
 	// The server applies transport parameters right away, but the client side has to wait for handshake completion.
@@ -1922,6 +1995,17 @@ func (c *Conn) handleFrames(
 	log func([]qlog.Frame),
 	rcvTime monotime.Time,
 ) (isAckEliciting, isNonProbing bool, pathChallenge *wire.PathChallengeFrame, _ error) {
+	return c.handleFramesWithFECFlag(data, destConnID, encLevel, log, rcvTime, false)
+}
+
+func (c *Conn) handleFramesWithFECFlag(
+	data []byte,
+	destConnID protocol.ConnectionID,
+	encLevel protocol.EncryptionLevel,
+	log func([]qlog.Frame),
+	rcvTime monotime.Time,
+	isFECRecovered bool,
+) (isAckEliciting, isNonProbing bool, pathChallenge *wire.PathChallengeFrame, _ error) {
 	// Only used for tracing.
 	// If we're not tracing, this slice will always remain empty.
 	var frames []qlog.Frame
@@ -1931,6 +2015,10 @@ func (c *Conn) handleFrames(
 	handshakeWasComplete := c.handshakeComplete
 	var handleErr error
 	var skipHandling bool
+	var fecRecovered [][]byte
+	var sawFECSource bool
+	var sawFrameAfterFECSource bool
+	var sawNonPaddingFrame bool
 
 	for len(data) > 0 {
 		frameType, l, err := c.frameParser.ParseType(data, encLevel)
@@ -1943,6 +2031,10 @@ func (c *Conn) handleFrames(
 			return false, false, nil, err
 		}
 		data = data[l:]
+		sawNonPaddingFrame = true
+		if sawFECSource {
+			sawFrameAfterFECSource = true
+		}
 
 		if ackhandler.IsFrameTypeAckEliciting(frameType) {
 			isAckEliciting = true
@@ -1982,8 +2074,15 @@ func (c *Conn) handleFrames(
 			if skipHandling {
 				continue
 			}
-			wire.LogFrame(c.logger, ackFrame, false)
-			handleErr = c.handleAckFrame(ackFrame, encLevel, rcvTime)
+			if isFECRecovered {
+				handleErr = &qerr.TransportError{
+					ErrorCode:    qerr.ProtocolViolation,
+					ErrorMessage: "ACK frame inside FEC-recovered payload",
+				}
+			} else {
+				wire.LogFrame(c.logger, ackFrame, false)
+				handleErr = c.handleAckFrame(ackFrame, encLevel, rcvTime)
+			}
 		} else if frameType.IsDatagramFrameType() {
 			datagramFrame, l, err := c.frameParser.ParseDatagramFrame(frameType, data, c.version)
 			if err != nil {
@@ -2014,11 +2113,99 @@ func (c *Conn) handleFrames(
 			if skipHandling {
 				continue
 			}
-			pc, err := c.handleFrame(frame, encLevel, destConnID, rcvTime)
-			if pc != nil {
-				pathChallenge = pc
+			switch ff := frame.(type) {
+			case *wire.FECSourceFrame:
+				if isFECRecovered {
+					handleErr = &qerr.TransportError{
+						ErrorCode:    qerr.ProtocolViolation,
+						ErrorMessage: "FEC_SOURCE frame inside FEC-recovered payload",
+					}
+					break
+				}
+				if sawFECSource {
+					// A packet is one FEC source symbol. A second tag would register the
+					// same bytes under another sequence number.
+					handleErr = &qerr.TransportError{
+						ErrorCode:    qerr.ProtocolViolation,
+						ErrorMessage: "multiple FEC_SOURCE frames in one packet",
+					}
+					break
+				}
+				sawFECSource = true
+				if c.fec != nil && encLevel == protocol.Encryption1RTT {
+					rec, alreadyHad := c.fec.OnSourceReceived(ff.FECSeq, data)
+					if len(rec) > 0 {
+						fecRecovered = append(fecRecovered, rec...)
+					}
+					if alreadyHad {
+						// This source packet's remaining frames were already recovered by FEC
+						// and delivered earlier. Skip re-handling them (preventing duplicate
+						// DATAGRAM delivery) while continuing to parse for qlog and
+						// ACK-eliciting / probing accounting.
+						skipHandling = true
+					}
+				}
+			case *wire.FECRepairFrame:
+				if isFECRecovered {
+					handleErr = &qerr.TransportError{
+						ErrorCode:    qerr.ProtocolViolation,
+						ErrorMessage: "FEC_REPAIR frame inside FEC-recovered payload",
+					}
+					break
+				}
+				if c.fec != nil && encLevel == protocol.Encryption1RTT {
+					if rec := c.fec.OnRepairReceived(ff); len(rec) > 0 {
+						fecRecovered = append(fecRecovered, rec...)
+					}
+				}
+			case *wire.FECRecoveredFrame:
+				if c.fec != nil && encLevel == protocol.Encryption1RTT {
+					if fecAck, ok := c.sentPacketHandler.(interface {
+						MarkFECRecovered(protocol.PacketNumber, monotime.Time) bool
+						WireLossRateAndSamples() (float64, float64)
+						WireLossBurstExcess() float64
+						CongestionPolicerActive() bool
+						CongestionFreezeFECUp() bool
+						CongestionRandLossEst() float64
+						CongestionMinRTT() time.Duration
+						SetFECDormant(bool)
+					}); ok {
+						for _, seq := range ff.Seqs {
+							pn, found, valid := c.fec.LookupValidPN(seq)
+							if !valid {
+								handleErr = &qerr.TransportError{
+									ErrorCode:    qerr.ProtocolViolation,
+									ErrorMessage: "optimistic or out-of-range FEC_RECOVERED sequence",
+								}
+								break
+							}
+							if found {
+								if fecAck.MarkFECRecovered(pn, rcvTime) {
+									c.fec.retransmissionsSaved.Add(1)
+								}
+							}
+						}
+						if handleErr != nil {
+							break
+						}
+						wl, nEff := fecAck.WireLossRateAndSamples()
+						red := c.fec.UpdateObservedLoss(
+							wl, nEff, fecAck.WireLossBurstExcess(),
+							c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), fecAck.CongestionMinRTT(),
+							fecAck.CongestionPolicerActive(), fecAck.CongestionFreezeFECUp(), fecAck.CongestionRandLossEst(),
+						)
+						if red >= 0 {
+							fecAck.SetFECDormant(red <= 0.035)
+						}
+					}
+				}
+			default:
+				pc, err := c.handleFrameWithFECFlag(frame, encLevel, destConnID, rcvTime, isFECRecovered)
+				if pc != nil {
+					pathChallenge = pc
+				}
+				handleErr = err
 			}
-			handleErr = err
 		}
 
 		if handleErr != nil {
@@ -2030,10 +2217,37 @@ func (c *Conn) handleFrames(
 		}
 	}
 
+	if handleErr == nil {
+		if sawFECSource && !sawFrameAfterFECSource {
+			handleErr = &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "FEC_SOURCE frame without protected payload frames",
+			}
+		} else if isFECRecovered && !sawNonPaddingFrame {
+			handleErr = &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "empty FEC-recovered payload",
+			}
+		}
+	}
+
 	if log != nil {
 		log(frames)
-		if handleErr != nil {
-			return false, false, nil, handleErr
+	}
+	if handleErr != nil {
+		return false, false, nil, handleErr
+	}
+
+	// Deliver any lost 1-RTT packet frames recovered by encrypted FEC immediately.
+	for _, recPayload := range fecRecovered {
+		if len(recPayload) == 0 {
+			return false, false, nil, &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "empty FEC-recovered payload",
+			}
+		}
+		if _, _, _, recErr := c.handleFramesWithFECFlag(recPayload, protocol.ConnectionID{}, protocol.Encryption1RTT, nil, rcvTime, true); recErr != nil {
+			return false, false, nil, recErr
 		}
 	}
 
@@ -2055,13 +2269,30 @@ func (c *Conn) handleFrame(
 	destConnID protocol.ConnectionID,
 	rcvTime monotime.Time,
 ) (pathChallenge *wire.PathChallengeFrame, _ error) {
+	return c.handleFrameWithFECFlag(f, encLevel, destConnID, rcvTime, false)
+}
+
+func (c *Conn) handleFrameWithFECFlag(
+	f wire.Frame,
+	encLevel protocol.EncryptionLevel,
+	destConnID protocol.ConnectionID,
+	rcvTime monotime.Time,
+	isFECRecovered bool,
+) (pathChallenge *wire.PathChallengeFrame, _ error) {
 	var err error
 	wire.LogFrame(c.logger, f, false)
 	switch frame := f.(type) {
 	case *wire.CryptoFrame:
 		err = c.handleCryptoFrame(frame, encLevel, rcvTime)
 	case *wire.ConnectionCloseFrame:
-		err = c.handleConnectionCloseFrame(frame)
+		if isFECRecovered {
+			err = &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "CONNECTION_CLOSE frame inside FEC-recovered payload",
+			}
+		} else {
+			err = c.handleConnectionCloseFrame(frame)
+		}
 	case *wire.ResetStreamFrame:
 		err = c.streamsMap.HandleResetStreamFrame(frame, rcvTime)
 	case *wire.MaxDataFrame:
@@ -2078,7 +2309,14 @@ func (c *Conn) handleFrame(
 		err = c.streamsMap.HandleStopSendingFrame(frame)
 	case *wire.PingFrame:
 	case *wire.PathChallengeFrame:
-		pathChallenge = frame
+		if isFECRecovered {
+			err = &qerr.TransportError{
+				ErrorCode:    qerr.ProtocolViolation,
+				ErrorMessage: "PATH_CHALLENGE frame inside FEC-recovered payload",
+			}
+		} else {
+			pathChallenge = frame
+		}
 	case *wire.PathResponseFrame:
 		err = c.handlePathResponseFrame(frame)
 	case *wire.NewTokenFrame:
@@ -2086,7 +2324,12 @@ func (c *Conn) handleFrame(
 	case *wire.NewConnectionIDFrame:
 		err = c.connIDManager.Add(frame)
 	case *wire.RetireConnectionIDFrame:
-		err = c.connIDGenerator.Retire(frame.SequenceNumber, destConnID, rcvTime.Add(3*c.rttStats.PTO(false)))
+		expiry := rcvTime.Add(3 * c.rttStats.PTO(false))
+		if isFECRecovered {
+			err = c.connIDGenerator.RetireRecovered(frame.SequenceNumber, expiry)
+		} else {
+			err = c.connIDGenerator.Retire(frame.SequenceNumber, destConnID, expiry)
+		}
 	case *wire.HandshakeDoneFrame:
 		err = c.handleHandshakeDoneFrame(rcvTime)
 	default:
@@ -2300,6 +2543,29 @@ func (c *Conn) handleAckFrame(frame *wire.AckFrame, encLevel protocol.Encryption
 	acked1RTTPacket, err := c.sentPacketHandler.ReceivedAck(frame, encLevel, c.lastPacketReceivedTime)
 	if err != nil {
 		return err
+	}
+	// An ACK for an original packet that FEC already delivered can still
+	// correct the loss estimate after the packet left the retransmission history.
+	if encLevel == protocol.Encryption1RTT && c.fec.IsActive() {
+		if lr, ok := c.sentPacketHandler.(interface {
+			WireLossRateAndSamples() (float64, float64)
+			WireLossBurstExcess() float64
+			CongestionPolicerActive() bool
+			CongestionFreezeFECUp() bool
+			CongestionRandLossEst() float64
+			CongestionMinRTT() time.Duration
+			SetFECDormant(bool)
+		}); ok {
+			wl, nEff := lr.WireLossRateAndSamples()
+			red := c.fec.UpdateObservedLoss(
+				wl, nEff, lr.WireLossBurstExcess(),
+				c.rttStats.LatestRTT(), c.rttStats.SmoothedRTT(), lr.CongestionMinRTT(),
+				lr.CongestionPolicerActive(), lr.CongestionFreezeFECUp(), lr.CongestionRandLossEst(),
+			)
+			if red >= 0 {
+				lr.SetFECDormant(red <= 0.035)
+			}
+		}
 	}
 	if !acked1RTTPacket {
 		return nil
@@ -2951,6 +3217,9 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 	if p.Ack != nil {
 		largestAcked = p.Ack.LargestAcked()
 	}
+	if p.HasFECSource && c.fec != nil {
+		c.fec.MapSeqToPN(p.FECSourceSeq, p.PacketNumber)
+	}
 	c.sentPacketHandler.SentPacket(
 		now,
 		p.PacketNumber,
@@ -3002,6 +3271,9 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 		largestAcked := protocol.InvalidPacketNumber
 		if p.Ack != nil {
 			largestAcked = p.Ack.LargestAcked()
+		}
+		if p.HasFECSource && c.fec != nil {
+			c.fec.MapSeqToPN(p.FECSourceSeq, p.PacketNumber)
 		}
 		c.sentPacketHandler.SentPacket(
 			now,
@@ -3252,9 +3524,18 @@ func (c *Conn) SendDatagram(p []byte) error {
 	f := &wire.DatagramFrame{DataLenPresent: true}
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
+	maxPayload := protocol.ByteCount(c.maxPayloadSizeEstimate.Load())
+	if c.fec != nil {
+		p := c.peerParams.Load()
+		if c.fec.IsActive() || (p != nil && p.EnableFEC) {
+			// With FEC negotiated, the packer keeps this much of every source packet free.
+			// Accepting a larger datagram would mean silently dropping it at packing time.
+			maxPayload -= fecPayloadHeadroom
+		}
+	}
 	maxDataLen := min(
 		f.MaxDataLen(maxDatagramFrameSize, c.version),
-		protocol.ByteCount(c.maxPayloadSizeEstimate.Load()),
+		maxPayload,
 	)
 	// An empty DATAGRAM frame with a length field is 2 bytes.
 	if protocol.ByteCount(len(p)) > maxDataLen || maxDatagramFrameSize == 1 {
@@ -3368,16 +3649,69 @@ func (c *Conn) NextConnection(ctx context.Context) (*Conn, error) {
 	}
 }
 
-// estimateMaxPayloadSize estimates the maximum payload size for short header packets.
-// It is not very sophisticated: it just subtracts the size of header (assuming the maximum
-// connection ID length), and the size of the encryption tag.
+// estimateMaxPayloadSize is the guaranteed DATAGRAM data budget in a short-header
+// packet. Both the destination ID and the packet number length can change after
+// SendDatagram queues the frame. The last DATAGRAM can omit its length field.
 func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
-	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
+	const maxHeader = 1 + protocol.MaxConnIDLen + protocol.ByteCount(protocol.PacketNumberLen4)
+	const tagLen = 16
+	return mtu - maxHeader - tagLen - 1 // DATAGRAM frame type
 }
 
 // SetCongestionControl replace the current congestion control algorithm with a new one.
 func (c *Conn) SetCongestionControl(cc congestion.CongestionControl) {
 	c.sentPacketHandler.SetCongestionControl(cc)
+}
+
+func (c *Conn) exportFECSecret() ([]byte, error) {
+	if exp, ok := c.cryptoStreamHandler.(interface {
+		ExportKeyingMaterial(label string, context []byte, length int) ([]byte, error)
+	}); ok {
+		return exp.ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)
+	}
+	cs := c.cryptoStreamHandler.ConnectionState()
+	return cs.ExportKeyingMaterial("EXPORTER-braid-quic-v1", nil, 32)
+}
+
+// ActivateFEC activates Braid-QUIC encrypted 1-RTT adaptive FEC after the QUIC
+// handshake completes (for example, when FEC was negotiated inside a 1-RTT application
+// control channel so the 0xff0f transport parameter could be omitted for fingerprint
+// resistance).
+//
+// Requires Config.EnableFEC to be true. Redundancy is always auto-adapted from observed
+// wire loss and queuing delay. It also installs or updates BBRv3 in FEC-aware mode and
+// enables FEC-aware loss detection. Calling ActivateFEC when FEC is already active is a no-op.
+func (c *Conn) ActivateFEC() error {
+	if c.fec == nil {
+		return errors.New("quic: ActivateFEC requires Config.EnableFEC")
+	}
+	if c.fec.IsActive() {
+		return nil
+	}
+	secret, err := c.exportFECSecret()
+	if err != nil {
+		return fmt.Errorf("quic: failed to export TLS keying material for FEC: %w", err)
+	}
+	c.frameParser.SetSupportsFEC(true)
+	c.fec.Activate(secret)
+	if cc, ok := c.sentPacketHandler.(interface {
+		UseBBRv3(protocol.ByteCount, bool)
+		SetFECEnabled(bool)
+	}); ok {
+		cc.UseBBRv3(protocol.ByteCount(c.InitialPacketSize()), true)
+		cc.SetFECEnabled(true)
+	}
+	return nil
+}
+
+// UseBBRv3 installs quic-go's built-in BBRv3 congestion controller (or updates its
+// FEC mode if BBRv3 is already active).
+func (c *Conn) UseBBRv3(fecMode bool) {
+	if setter, ok := c.sentPacketHandler.(interface {
+		UseBBRv3(protocol.ByteCount, bool)
+	}); ok {
+		setter.UseBBRv3(protocol.ByteCount(c.InitialPacketSize()), fecMode)
+	}
 }
 
 // InitialPacketSize returns the datagram size the connection starts out with,

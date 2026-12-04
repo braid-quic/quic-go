@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	"github.com/sagernet/quic-go/internal/protocol"
 	"github.com/sagernet/quic-go/internal/qerr"
@@ -18,10 +19,17 @@ type FrameParser struct {
 	supportsDatagrams     bool
 	supportsResetStreamAt bool
 	supportsAckFrequency  bool
+	supportsFEC           atomic.Bool
 
 	// To avoid allocating when parsing, keep a single ACK frame struct.
 	// It is used over and over again.
 	ackFrame *AckFrame
+}
+
+// SetSupportsFEC enables parsing of encrypted 1-RTT FEC extension frames.
+// Safe for concurrent use from outside the connection run loop.
+func (p *FrameParser) SetSupportsFEC(v bool) {
+	p.supportsFEC.Store(v)
 }
 
 // NewFrameParser creates a new frame parser.
@@ -66,7 +74,8 @@ func (p *FrameParser) ParseType(b []byte, encLevel protocol.EncryptionLevel) (Fr
 		valid := ft.isValidRFC9000() ||
 			(p.supportsDatagrams && ft.IsDatagramFrameType()) ||
 			(p.supportsResetStreamAt && ft == FrameTypeResetStreamAt) ||
-			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck))
+			(p.supportsAckFrequency && (ft == FrameTypeAckFrequency || ft == FrameTypeImmediateAck)) ||
+			(p.supportsFEC.Load() && ft.IsFECFrameType())
 		if !valid {
 			return 0, parsed, &qerr.TransportError{
 				ErrorCode:    qerr.FrameEncodingError,
@@ -176,6 +185,12 @@ func (p *FrameParser) ParseLessCommonFrame(frameType FrameType, data []byte, v p
 		frame, l, err = parseAckFrequencyFrame(data, v)
 	case FrameTypeImmediateAck:
 		frame = &ImmediateAckFrame{}
+	case FrameTypeFECSource:
+		frame, l, err = parseFECSourceFrame(data, v)
+	case FrameTypeFECRepair:
+		frame, l, err = parseFECRepairFrame(data, v)
+	case FrameTypeFECRecovered:
+		frame, l, err = parseFECRecoveredFrame(data, v)
 	default:
 		err = errUnknownFrameType
 	}

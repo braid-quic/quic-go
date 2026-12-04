@@ -713,6 +713,16 @@ func (h *cryptoSetup) ConnectionState() ConnectionState {
 	}
 }
 
+func (h *cryptoSetup) ExportKeyingMaterial(label string, context []byte, length int) ([]byte, error) {
+	if exp, ok := h.conn.(interface {
+		ExportKeyingMaterial(label string, context []byte, length int) ([]byte, error)
+	}); ok {
+		return exp.ExportKeyingMaterial(label, context, length)
+	}
+	cs := h.conn.ConnectionState()
+	return cs.ExportKeyingMaterial(label, context, length)
+}
+
 func wrapError(err error) error {
 	if alertErr, ok := errors.AsType[tls.AlertError](err); ok {
 		return qerr.NewLocalCryptoError(uint8(alertErr), err)

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	congestionExt "github.com/sagernet/quic-go/congestion"
@@ -143,6 +144,12 @@ type sentPacketHandler struct {
 
 	enableECN  bool
 	ecnTracker ecnHandler
+	fecEnabled       atomic.Bool
+	fecDormant       atomic.Bool // true when auto-FEC is at 0%-loss floor (c <= 0.035): restore fast retransmit
+	wireLoss         *wireLossEstimator
+	fecDecodeWait    time.Duration // EWMA of receiver-side FEC decode + notification delay above minRTT
+	fecDecodeWaitVar time.Duration // EWMA mean deviation of fecDecodeWait (RFC 6298 style)
+	fecDecodeSamples uint32        // number of FEC recovery timing samples absorbed
 
 	perspective protocol.Perspective
 
@@ -588,7 +595,12 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 			congested := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE))
 			if congested {
 				if cc == nil {
-					h.congestion.OnCongestionEvent(largestAcked)
+					intCC := h.getInternalCongestion()
+					if ecnCC, ok := intCC.(interface{ OnECNCongestionEvent(protocol.PacketNumber) }); ok {
+						ecnCC.OnECNCongestionEvent(largestAcked)
+					} else {
+						intCC.OnCongestionEvent(largestAcked)
+					}
 				} else {
 					for i := len(ackedPackets) - 1; i >= 0; i-- {
 						if cc.reports(ackedPackets[i].PacketNumber, ackedPackets[i].packet) {
@@ -611,10 +623,14 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 			h.detectLostPathProbes(rcvTime)
 		}
 	}
+	if encLevel == protocol.Encryption1RTT {
+		h.flushWireLossRate()
+	}
 	// report spurious losses after any new congestion events from this ACK
 	if cc == nil {
+		intCC := h.getInternalCongestion()
 		for _, pn := range spuriousLosses {
-			h.congestion.OnSpuriousLoss(pn)
+			intCC.OnSpuriousLoss(pn)
 		}
 	}
 	if len(ackedPackets) == 0 {
@@ -636,7 +652,14 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	for _, p := range ackedPackets {
 		if p.includedInBytesInFlight {
 			if cc == nil {
-				h.congestion.OnPacketAcked(p.PacketNumber, priorInFlight)
+				intCC := h.getInternalCongestion()
+				if bbr, ok := intCC.(interface {
+					OnPacketAckedEx(protocol.PacketNumber, protocol.ByteCount, protocol.ByteCount, monotime.Time)
+				}); ok {
+					bbr.OnPacketAckedEx(p.PacketNumber, p.Length, priorInFlight, rcvTime)
+				} else {
+					intCC.OnPacketAcked(p.PacketNumber, priorInFlight)
+				}
 			} else if cc.reports(p.PacketNumber, p.packet) {
 				cc.OnPacketAcked(congestionExt.PacketNumber(p.PacketNumber), congestionExt.ByteCount(p.Length), congestionExt.ByteCount(priorInFlight), rcvTime)
 				h.ackedPacketsInfo = append(h.ackedPacketsInfo, congestionExt.AckedPacketInfo{
@@ -812,7 +835,15 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 		h.logger.Debugf("\tnewly acked packets (%d): %d", len(pns), pns)
 	}
 
+	if encLevel == protocol.Encryption1RTT {
+		if wl := h.ensureWireLoss(); wl != nil {
+			wl.acknowledge(ack)
+		}
+	}
 	for _, p := range h.ackedPackets {
+		if wl := h.ensureWireLoss(); wl != nil && p.EncryptionLevel == protocol.Encryption1RTT && p.Outstanding() && !p.wireLostRecorded {
+			wl.record(p.PacketNumber, false)
+		}
 		if p.LargestAcked != protocol.InvalidPacketNumber && encLevel == protocol.Encryption1RTT && h.ignorePacketsBelow != nil {
 			h.ignorePacketsBelow(p.LargestAcked + 1)
 		}
@@ -958,11 +989,18 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 
 	// early retransmit timer or time loss detection
 	lossTime, encLevel := h.getLossTimeAndSpace()
-	if !lossTime.IsZero() && (pathProbeLossTime.IsZero() || lossTime.Before(pathProbeLossTime)) {
+	if !lossTime.IsZero() {
+		if pathProbeLossTime.IsZero() || lossTime.Before(pathProbeLossTime) {
+			return alarmTimer{
+				Time:            lossTime,
+				TimerType:       qlog.TimerTypeACK,
+				EncryptionLevel: encLevel,
+			}
+		}
 		return alarmTimer{
-			Time:            lossTime,
-			TimerType:       qlog.TimerTypeACK,
-			EncryptionLevel: encLevel,
+			Time:            pathProbeLossTime,
+			TimerType:       qlog.TimerTypePathProbe,
+			EncryptionLevel: protocol.Encryption1RTT,
 		}
 	}
 	ptoTime, encLevel := h.getPTOTimeAndSpace(now)
@@ -1024,15 +1062,35 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 	timeThresholdEighths := uint8(defaultTimeThresholdEighths)
 	if space == protocol.PacketNumberSpaceAppData {
 		timeThresholdEighths = h.timeThresholdEighths
+		if h.fecEnabled.Load() && !h.fecDormant.Load() && timeThresholdEighths < 3 {
+			// Give FECRecoveredFrame (8+3)/8 = 1.375x RTT grace to arrive through transient queues
+			timeThresholdEighths = 3
+		}
 	}
 
+	baseRTT := max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT())
 	lossDelay := max(
-		max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT())*time.Duration(8+timeThresholdEighths)/8,
+		baseRTT*time.Duration(8+timeThresholdEighths)/8,
 		protocol.TimerGranularity,
 	)
+	if space == protocol.PacketNumberSpaceAppData && h.fecEnabled.Load() && !h.fecDormant.Load() && h.fecDecodeSamples >= 8 && baseRTT > 0 {
+		grace := h.fecDecodeWait + 3*h.fecDecodeWaitVar
+		minGrace := max(15*time.Millisecond, baseRTT/8)
+		maxGrace := baseRTT / 2
+		if grace < minGrace {
+			grace = minGrace
+		} else if grace > maxGrace {
+			grace = maxGrace
+		}
+		lossDelay = max(baseRTT+grace, protocol.TimerGranularity)
+	}
 
 	// Packets sent before this time are deemed lost.
 	lostSendTime := now.Add(-lossDelay)
+
+	if h.fecEnabled.Load() && !h.fecDormant.Load() && encLevel == protocol.Encryption1RTT {
+		usePacketThreshold = false
+	}
 
 	priorInFlight := h.bytesInFlight
 	for pn, p := range h.hist.Packets() {
@@ -1099,6 +1157,12 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			}
 			pnSpace.lossTime = lossTime
 		}
+		if h.fecEnabled.Load() && encLevel == protocol.Encryption1RTT && p.Outstanding() && !p.wireLostRecorded && (packetLost || distance >= packetThreshold) {
+			if wl := h.ensureWireLoss(); wl != nil {
+				wl.record(pn, true)
+				p.wireLostRecorded = true
+			}
+		}
 		if packetLost {
 			if p.Outstanding() && space == protocol.PacketNumberSpaceAppData {
 				h.lostPackets.Add(pn, p.SendTime, p.Length)
@@ -1112,10 +1176,16 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 				h.removeFromBytesInFlight(p)
 				h.queueFramesForRetransmission(p)
 				if !p.IsPathMTUProbePacket {
+					if !p.wireLostRecorded {
+						if wl := h.ensureWireLoss(); wl != nil && p.EncryptionLevel == protocol.Encryption1RTT {
+							wl.record(pn, true)
+							p.wireLostRecorded = true
+						}
+					}
 					h.connStats.PacketsLost.Add(1)
 					h.connStats.BytesLost.Add(int64(p.Length))
 					if cc == nil {
-						h.congestion.OnCongestionEvent(pn)
+						h.getInternalCongestion().OnCongestionEvent(pn)
 					} else if cc.reports(pn, p) {
 						cc.OnCongestionEvent(congestionExt.PacketNumber(pn), congestionExt.ByteCount(p.Length), congestionExt.ByteCount(priorInFlight))
 						h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
@@ -1148,7 +1218,7 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 	}
 
 	earliestLossTime, encLevel := h.getLossTimeAndSpace()
-	if !earliestLossTime.IsZero() {
+	if !earliestLossTime.IsZero() && !earliestLossTime.After(now) {
 		if h.logger.Debug() {
 			h.logger.Debugf("Loss detection alarm fired in loss timer mode. Loss time: %s", earliestLossTime)
 		}
@@ -1164,6 +1234,9 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		priorInFlight := h.bytesInFlight
 		h.lostPacketsInfo = h.lostPacketsInfo[:0]
 		h.detectLostPackets(now, encLevel, cc)
+		if encLevel == protocol.Encryption1RTT {
+			h.flushWireLossRate()
+		}
 		if cc != nil && cc.extended != nil && len(h.lostPacketsInfo) != 0 {
 			cc.extended.OnCongestionEventEx(congestionExt.ByteCount(priorInFlight), now, nil, h.lostPacketsInfo)
 			h.notifyLeastUnacked(cc)
@@ -1453,7 +1526,11 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	h.packetThresholdDisabled = false
 	h.timeThresholdEighths = defaultTimeThresholdEighths
 	h.minPNToRelaxReordering = protocol.InvalidPacketNumber
+	h.appDataPackets.lossTime = 0
 	h.lostPackets.Reset()
+	if h.wireLoss != nil {
+		*h.wireLoss = wireLossEstimator{}
+	}
 	cc := h.getInjectedCongestionControl()
 	for pn, p := range h.hist.Packets() {
 		if p.EncryptionLevel.PacketNumberSpace() != protocol.PacketNumberSpaceAppData {
@@ -1471,7 +1548,13 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.qlogger)
+	h.injectedCongestionMutex.Lock()
+	if bbr, ok := h.congestion.(*congestion.BBRv3Sender); ok {
+		h.congestion = congestion.NewBBRv3Sender(h.rttStats, initialMaxDatagramSize, bbr.FECMode(), h.qlogger)
+	} else {
+		h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.qlogger)
+	}
+	h.injectedCongestionMutex.Unlock()
 	h.maxDatagramSize = initialMaxDatagramSize
 	h.connStats.CongestionWindow.Store(uint64(h.congestionWindow(cc)))
 	if h.ecnTracker != nil {
@@ -1508,4 +1591,240 @@ func (h *sentPacketHandler) UpdateAppLimited(now monotime.Time, hasPendingData b
 	} else if h.appLimitedSince.IsZero() {
 		h.appLimitedSince = now
 	}
+}
+
+func (h *sentPacketHandler) getInternalCongestion() congestion.SendAlgorithm {
+	h.injectedCongestionMutex.RLock()
+	cc := h.congestion
+	h.injectedCongestionMutex.RUnlock()
+	return cc
+}
+
+// SetInternalCongestionControl replaces the congestion controller with an internal
+// quic-go implementation (e.g. BBRv3Sender). Safe for concurrent use.
+func (h *sentPacketHandler) SetInternalCongestionControl(cc congestion.SendAlgorithm) {
+	if cc == nil {
+		return
+	}
+	h.injectedCongestionMutex.Lock()
+	h.congestion = cc
+	h.injectedCongestion = nil
+	if h.fecEnabled.Load() {
+		if fecCC, ok := h.congestion.(interface{ SetFECMode(bool) }); ok {
+			fecCC.SetFECMode(true)
+		}
+	}
+	h.injectedCongestionMutex.Unlock()
+}
+
+// UseBBRv3 installs BBRv3Sender (or updates its FEC mode if already installed).
+// Safe for concurrent use from outside the connection run loop.
+func (h *sentPacketHandler) UseBBRv3(initialMaxDatagramSize protocol.ByteCount, fecMode bool) {
+	h.injectedCongestionMutex.Lock()
+	h.injectedCongestion = nil
+	if bbr, ok := h.congestion.(*congestion.BBRv3Sender); ok {
+		bbr.SetFECMode(fecMode)
+		h.injectedCongestionMutex.Unlock()
+		return
+	}
+	if initialMaxDatagramSize == 0 {
+		initialMaxDatagramSize = h.maxDatagramSize
+	}
+	if initialMaxDatagramSize == 0 {
+		initialMaxDatagramSize = protocol.InitialPacketSize
+	}
+	h.congestion = congestion.NewBBRv3Sender(h.rttStats, initialMaxDatagramSize, fecMode, h.qlogger)
+	h.injectedCongestionMutex.Unlock()
+}
+
+// ensureWireLoss lazily initializes h.wireLoss on the connection run loop
+// whenever FEC or loss-tolerant BBRv3 mode is enabled, avoiding any data race with
+// concurrent SetFECEnabled / UseBBRv3 calls.
+func (h *sentPacketHandler) ensureWireLoss() *wireLossEstimator {
+	if !h.fecEnabled.Load() && !h.CongestionFECMode() {
+		return nil
+	}
+	if h.wireLoss == nil {
+		h.wireLoss = new(wireLossEstimator)
+	}
+	return h.wireLoss
+}
+
+// SetFECEnabled raises the RFC 9002 packetThreshold for 1-RTT loss detection so QUIC
+// does not prematurely retransmit lost packets before the peer's encrypted FEC decoder
+// recovers them and returns FECRecoveredFrame, and synchronizes the congestion controller's
+// FEC mode once both peers have negotiated FEC. Safe for concurrent use.
+func (h *sentPacketHandler) SetFECEnabled(v bool) {
+	h.fecEnabled.Store(v)
+	cc := h.getInternalCongestion()
+	if fecCC, ok := cc.(interface{ SetFECMode(bool) }); ok {
+		fecCC.SetFECMode(v)
+	}
+}
+
+// CongestionFECMode reports whether the underlying congestion controller has FEC mode enabled.
+func (h *sentPacketHandler) CongestionFECMode() bool {
+	if fecCC, ok := h.getInternalCongestion().(interface{ FECMode() bool }); ok {
+		return fecCC.FECMode()
+	}
+	return false
+}
+
+// SetFECDormant informs loss detection whether auto-FEC is currently dormant at its
+// 0%-loss floor so RFC 9002 packet-threshold fast retransmit can recover FIFO tail-drops.
+func (h *sentPacketHandler) SetFECDormant(dormant bool) {
+	h.fecDormant.Store(dormant)
+}
+
+// CongestionPolicerActive reports whether the congestion controller recently detected a
+// zero-queue rate policer.
+func (h *sentPacketHandler) CongestionPolicerActive() bool {
+	if pCC, ok := h.getInternalCongestion().(interface{ PolicerActive() bool }); ok {
+		return pCC.PolicerActive()
+	}
+	return false
+}
+
+// CongestionFreezeFECUp reports whether the congestion controller is probing above cruise
+// or holding a policer cap, during which FEC upward redundancy updates should freeze.
+func (h *sentPacketHandler) CongestionFreezeFECUp() bool {
+	if fCC, ok := h.getInternalCongestion().(interface{ FreezeFECUp() bool }); ok {
+		return fCC.FreezeFECUp()
+	}
+	return h.CongestionPolicerActive()
+}
+
+// CongestionRandLossEst returns the congestion controller's decoupled random erasure
+// estimate, or -1 if the active controller does not track one.
+func (h *sentPacketHandler) CongestionRandLossEst() float64 {
+	if rCC, ok := h.getInternalCongestion().(interface{ RandLossEst() float64 }); ok {
+		return rCC.RandLossEst()
+	}
+	return -1
+}
+
+// CongestionMinRTT returns the congestion controller's windowed MinRTT (which tracks
+// upward base-RTT routing shifts via ProbeRTT), falling back to rttStats.MinRTT().
+func (h *sentPacketHandler) CongestionMinRTT() time.Duration {
+	if mCC, ok := h.getInternalCongestion().(interface{ MinRTT() time.Duration }); ok {
+		if m := mCC.MinRTT(); m > 0 {
+			return m
+		}
+	}
+	return h.rttStats.MinRTT()
+}
+
+func (h *sentPacketHandler) flushWireLossRate() {
+	wl := h.ensureWireLoss()
+	if wl == nil {
+		return
+	}
+	wl.flush()
+	if h.fecEnabled.Load() || h.CongestionFECMode() {
+		if wlCC, ok := h.getInternalCongestion().(interface{ SetWireLossRate(float64) }); ok {
+			if r := wl.rate(); r >= 0 {
+				wlCC.SetWireLossRate(r)
+			}
+		}
+	}
+}
+
+// MarkFECRecovered marks a 1-RTT packet as recovered by the peer's encrypted FEC decoder.
+// It removes the packet from bytes-in-flight, acknowledges all contained STREAM/control
+// frames (preventing spurious QUIC retransmissions), and removes it from sent history so
+// detectLostPackets never declares it lost or triggers a false congestion event.
+// It returns true when the packet still had frames pending retransmission on loss.
+func (h *sentPacketHandler) MarkFECRecovered(pn protocol.PacketNumber, now monotime.Time) bool {
+	cc := h.getInternalCongestion()
+	p := h.hist.Get(pn)
+	if p == nil {
+		if h.lostPackets.Delete(pn) > 0 {
+			cc.OnSpuriousLoss(pn)
+		}
+		return false
+	}
+	if p.EncryptionLevel != protocol.Encryption1RTT || p.isPathProbePacket {
+		return false
+	}
+	if minRTT := h.rttStats.MinRTT(); minRTT > 0 && now.After(p.SendTime) {
+		decWait := max(time.Duration(0), now.Sub(p.SendTime)-minRTT)
+		if decWait > minRTT {
+			decWait = minRTT
+		}
+		if h.fecDecodeSamples == 0 {
+			h.fecDecodeWait = decWait
+			h.fecDecodeWaitVar = decWait / 2
+		} else {
+			diff := decWait - h.fecDecodeWait
+			if diff < 0 {
+				diff = -diff
+			}
+			h.fecDecodeWaitVar = (3*h.fecDecodeWaitVar + diff) / 4
+			h.fecDecodeWait = (7*h.fecDecodeWait + decWait) / 8
+		}
+		h.fecDecodeSamples++
+	}
+	if !p.wireLostRecorded {
+		if wl := h.ensureWireLoss(); wl != nil {
+			wl.record(pn, true)
+			p.wireLostRecorded = true
+			h.flushWireLossRate()
+		}
+	}
+	if p.LargestAcked != protocol.InvalidPacketNumber && h.ignorePacketsBelow != nil {
+		h.ignorePacketsBelow(p.LargestAcked + 1)
+	}
+	priorInFlight := h.bytesInFlight
+	if p.includedInBytesInFlight {
+		h.removeFromBytesInFlight(p)
+	}
+	if fecCC, ok := cc.(interface {
+		OnFECRecovered(protocol.ByteCount, protocol.ByteCount)
+	}); ok {
+		fecCC.OnFECRecovered(p.Length, priorInFlight)
+	}
+	var savedRetransmission bool
+	for _, f := range p.Frames {
+		if f.Handler != nil {
+			savedRetransmission = true
+			f.Handler.OnAcked(f.Frame)
+		}
+	}
+	for _, f := range p.StreamFrames {
+		if f.Handler != nil {
+			savedRetransmission = true
+			f.Handler.OnAcked(f.Frame)
+		}
+	}
+	_ = h.hist.Remove(pn)
+	putPacket(p)
+	h.setLossDetectionTimer(now)
+	return savedRetransmission
+}
+
+// WireLossRate estimates physical loss over resolved 1-RTT packets. An ordinary
+// ACK can correct either a QUIC loss declaration or an earlier FEC recovery.
+func (h *sentPacketHandler) WireLossRate() float64 {
+	if !h.fecEnabled.Load() || h.wireLoss == nil {
+		return -1
+	}
+	return h.wireLoss.rate()
+}
+
+// WireLossRateAndSamples returns the unbiased physical wire-loss estimate alongside
+// its variance-equivalent effective sample size N_eff for FEC confidence-bound sizing.
+func (h *sentPacketHandler) WireLossRateAndSamples() (float64, float64) {
+	if !h.fecEnabled.Load() || h.wireLoss == nil {
+		return -1, 0
+	}
+	return h.wireLoss.rateAndEffSamples()
+}
+
+// WireLossBurstExcess returns excess loss variability beyond stationary i.i.d. BEC
+// (window-to-window excess std + lag-1 consecutive-loss overdispersion).
+func (h *sentPacketHandler) WireLossBurstExcess() float64 {
+	if !h.fecEnabled.Load() || h.wireLoss == nil {
+		return 0
+	}
+	return h.wireLoss.burstExcess()
 }
