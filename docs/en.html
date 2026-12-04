@@ -1227,8 +1227,18 @@
           <li><strong>Breaking the steady-state neutral fixed point &amp; physics-invariant lift</strong>: Using the conservative 3<i>σ</i> bound <i>p</i><sub>3σ</sub>, whenever <code>max(randLossEst, preLoss) &gt; p_3σ + 6%</code> and <code>p_3σ &lt; 0.70 × preLoss</code> (eliminating the <code>q / qScale ∈ [0.75, 0.95]</code> inflection deadband while misfiring in &lt; 0.1% of 64-packet evaluations on a clean 20% random-loss link), excess drops are provably rate-dependent—BBRv3 resets <code>randLossEst = p_down</code>, clamps <code>maxBW</code> to <code>preRawBW / (1 − p_down)</code>, anchors the byte-conserved <code>policerRawCeiling</code>, and asserts decoupled <code>downCapConfirmed</code> and <code>policerConfirmed</code> (gentle <code>1.10×</code> probes). Thereafter, <code>downLossCap</code> independently bounds <code>ProbeBW_CRUISE</code> until natural sample expiry or an upward <code>ProbeRTT</code> route shift (never torn down by probe-gain transitions), while <code>policerConfirmed</code> lifts back to <code>1.25×</code> probing only when a non-app-limited probe round satisfies all <strong>four byte-conservation invariants</strong>: full-round <code>roundAvgRawBW ≥ 1.05 × policerRawCeiling</code>, ≥ 90% surviving probe delivery efficiency, neither round loss nor <code>wireLossEst</code> exceeding the baseline cap, and no standing queue or high ECN.</li>
         </ol>
         <p>
-          <strong>Measured impact</strong>: 10 ms shallow FIFO single-flow <strong>steady wire ratio drops from 1.81× to 0.99×</strong> (246.3 Mbps); CoDel 5 ms AQM single-flow steady wire stays at <strong>1.11×</strong> and 2-flow fairness vs. Plain BBRv3 jumps from <code>Jain 0.833</code> to <strong><code>Jain 0.985</code></strong> (steady 1.07×).
+          <strong>Measured impact</strong>: 10 ms shallow FIFO single-flow <strong>steady wire ratio drops from 1.81× to 0.97×</strong> (222.5–246.3 Mbps); CoDel 5 ms AQM single-flow steady wire stays at <strong>1.04×</strong> with 3.5× fewer queue drops.
         </p>
+
+        <h3>6. Zero-Magic-Number First-Principles Refactoring &amp; <code>ProbeBW_CRUISE</code>-Isolated <code>pathJitter</code></h3>
+        <p>
+          To eliminate hardcoded thresholds that conflict between low-RTT Wi-Fi burst jitter (6 ms RTT + 0–10 ms jitter) and high-RTT saturating FIFOs (200 ms RTT / 50 ms buffer), <code>BBRv3Sender</code> replaces all sampling, queuing, policer, and fairness thresholds with closed-form physics/statistical expressions:
+        </p>
+        <ul>
+          <li><strong>Sampling floor &amp; binomial-CV widening</strong>: Base floor <code>minSampleDuration() = max(minPacingDelay + G, minRTT / 4)</code>, widening to <code>minRTT / 2</code> only when binomial survival CV <code>sqrt(p / ((1-p)·N)) &gt; 2·bbrLossThresh</code>.</li>
+          <li><strong><code>ProbeBW_CRUISE</code>-isolated <code>pathJitter</code> &amp; 1-RTT drainable queue threshold</strong>: RFC 9002's per-ACK <code>rttVar</code> (4-ACK time constant) decays to 0 ms within 0.2 ms at 200 Mbps, collapsing jitter immunity on Wi-Fi; conversely, absorbing <code>Startup / ProbeBW_UP</code> queue swings into jitter blinds BBRv3 to real 50 ms FIFOs. <code>BBRv3Sender</code> therefore updates <code>pathJitter</code> via symmetric 3/4 EWMA exclusively during steady-rate <code>ProbeBW_CRUISE</code> rounds, and aligns the queue trigger to the 1-RTT drainable budget of <code>0.90×</code> <code>ProbeBW_DOWN</code>: <code>queueThresh() = max((1 − 0.90)·minRTT, 2·G, 3·pathJitter + 2·G)</code>.</li>
+          <li><strong>Closed-form policer, fairness &amp; route-shortening rules</strong>: Policer loss jumps use <code>max(0.5·(1−p<sub>0</sub>)·(1−1/g), 3σ)</code>; gentle probing uses the symmetric inverse <code>1 / 0.90 ≈ 1.111×</code> with hold <code>max(10·minRTT, bwProbeWait)</code>; Cruise AIMD uses <code>bbrBeta<sup>1/3</sup> ≈ 0.888</code>; deep <code>ProbeBW_DOWN</code> dips are skipped once a fresh <code>downLossCap</code> confirms physical BEC loss; and established flows (<code>roundCount &gt; 10</code>) symmetrically release stale path caps when base RTT drops &gt; 15% (e.g., 4G → Wi-Fi handover).</li>
+        </ul>
       </div>
     </div>
   </section>
@@ -1581,14 +1591,38 @@
         </thead>
         <tbody>
           <tr><td><strong>S1 · Route RTT Step-Up</strong></td><td class="wrap">40s multi-<code>ProbeRTT</code> + permanent route shift from <code>50ms/1%</code> to <code>220ms/20%</code></td><td class="num hi-green">MinRTT 50→220ms · c: 0.04→0.35–0.39 · Steady 61.7–80.5M (64.3%–83.8% Sh)</td><td>PASS</td></tr>
-          <tr><td><strong>S2 · Full-FIFO Late-Comer</strong></td><td class="wrap">Late-comer joining saturated <code>120M/60ms</code> FIFO queue (0% wireless loss)</td><td class="num hi-green">Jain 0.913–0.993 · c=0.030 · Wire 1.06×</td><td>PASS</td></tr>
-          <tr><td><strong>S3 · CoDel+ECN+Loss</strong></td><td class="wrap">RFC 8289 CoDel AQM + real <code>ECN-CE</code> marking + 15% wireless erasure</td><td class="num hi-green">1.3–1.5M → 89.2–94.4 Mbps (59×–72.6×) · sRTT 102–107ms</td><td>PASS</td></tr>
-          <tr><td><strong>S3b · Shallow-FIFO Sweep</strong></td><td class="wrap"><code>5–18ms</code> FIFO × <code>60–300ms</code> RTT generalization (incl. +5% loss) + <code>70M → 200M</code> dynamic policer lift</td><td class="num hi-green">SteadyWire 0.97×–1.14× (90.8%–93.0% Sh) · Lift 32.6→172.0M</td><td>PASS</td></tr>
-          <tr><td><strong>S4–S7 · QUIC State Machine</strong></td><td class="wrap">30% handshake loss + 0-RTT ticket guard, DPLPMTUD shrinkage, KeyUpdate + 4 NAT rebinds, 32KB flow control + <code>RESET_STREAM_AT</code></td><td class="num hi-green">20/20 handshakes · MTU 1389→1205B · 6MB SHA-256 · 6/6 prefixes</td><td>PASS</td></tr>
-          <tr><td><strong>S8 · HTTP/3 Stack</strong></td><td class="wrap">AI SSE 200 tokens @ 20% loss, 72-req QPACK + 25% cancel storm, RFC 9297 H3 Datagrams</td><td class="num hi-cyan">SSE P99: 725.7 → 125.0ms (5.81×) · 240/240 echo, 0 dups</td><td>PASS</td></tr>
+          <tr><td><strong>S2 · Full-FIFO Late-Comer</strong></td><td class="wrap">Late-comer joining saturated <code>120M/60ms</code> FIFO queue (0% wireless loss)</td><td class="num hi-green">Jain 0.923–0.997 · c=0.030 · qDrops 3,960 (10× lower)</td><td>PASS</td></tr>
+          <tr><td><strong>S3 · CoDel+ECN+Loss</strong></td><td class="wrap">RFC 8289 CoDel AQM + real <code>ECN-CE</code> marking + 15% wireless erasure</td><td class="num hi-green">1.5M → 90.9 Mbps (60.6×) · sRTT 100ms</td><td>PASS</td></tr>
+          <tr><td><strong>S3b · Shallow-FIFO Sweep</strong></td><td class="wrap"><code>5–18ms</code> FIFO × <code>60–300ms</code> RTT generalization (incl. +5% loss) + <code>70M → 200M</code> dynamic policer lift</td><td class="num hi-green">90.4%–96.4% Sh (Steady 1.00×–1.14×) · Lift 56.6→170.3M</td><td>PASS</td></tr>
+          <tr><td><strong>S4–S7 · QUIC State Machine</strong></td><td class="wrap">30% handshake loss + 0-RTT ticket guard, DPLPMTUD shrinkage, KeyUpdate + 4 NAT rebinds, 32KB flow control + <code>RESET_STREAM_AT</code></td><td class="num hi-green">20/20 handshakes · MTU 1389→1189B · 6MB SHA-256 · 6/6 prefixes</td><td>PASS</td></tr>
+          <tr><td><strong>S8 · HTTP/3 Stack</strong></td><td class="wrap">AI SSE 200 tokens @ 20% loss, 72-req QPACK + 25% cancel storm, RFC 9297 H3 Datagrams</td><td class="num hi-cyan">SSE P50: 325→100ms · P99: 575→325ms · 240/240 echo, 0 dups</td><td>PASS</td></tr>
           <tr><td><strong>S9 · 500-Conn Churn</strong></td><td class="wrap">500-connection multi-tenant storm (250 FEC + 250 Plain @ 10% loss) leak audit</td><td class="num hi-green">500/500 done · GoroutineDelta = +0 (2→2)</td><td>PASS</td></tr>
-          <tr><td><strong>S10 · 16-Flow &amp; Cross-RTT</strong></td><td class="wrap">16-flow competition (12ms shallow / 80ms deep FIFO + 10% loss) + <code>20ms vs 160ms</code> 8:1 CoDel+ECN</td><td class="num hi-green">16-Flow Jain 0.944–0.952 / 0.935–0.948 · 8:1 Cross-RTT Jain 0.690–0.989</td><td>PASS</td></tr>
+          <tr><td><strong>S10 · 16-Flow &amp; Cross-RTT</strong></td><td class="wrap">16-flow competition (12ms shallow / 80ms deep FIFO + 10% loss) + <code>20ms vs 160ms</code> 8:1 CoDel+ECN</td><td class="num hi-green">16-Flow Deep Jain 0.947 / Shallow 0.868–0.980 · 8:1 Cross-RTT Jain 0.983</td><td>PASS</td></tr>
           <tr><td><strong>S11–S12 · Security &amp; Kernel</strong></td><td class="wrap">Optimistic <code>FEC_RECOVERED</code> spoofing defense, 11 forbidden inner frames, min-heap wheel + real kernel <code>*net.UDPConn</code> OOB</td><td class="num hi-green">100% PROTOCOL_VIOLATION blocked · Kernel OOB 367.4 Mbps</td><td>PASS</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.5 Real-World Proxy E2E Benchmark (<code>hysteria</code> Server + <code>sing-box</code> Client, 7 Scenarios incl. Wi-Fi Jitter &amp; 2 ms Zero-Queue Policer)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Scenario (Real Separate-Process Binaries + UDP Pipe)</th>
+            <th class="num">Goodput</th>
+            <th class="num">LoadRTT (p50 / p95)</th>
+            <th class="num">S2C Drop</th>
+            <th class="num">Steady txMbps / Loss</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>Wi-Fi 6ms + Burst Jitter (0–10ms)</strong> · 200M / 0% loss</td><td class="num hi-green">149.2 Mbps</td><td class="num">24ms / 56ms</td><td class="num hi-green">0.5%</td><td class="num">136–198M / 0.9%–1.4%</td></tr>
+          <tr><td><strong>Low-RTT High-Speed</strong> · 10ms RTT / 300M / 50ms FIFO / 0% loss</td><td class="num hi-green">259.7 Mbps</td><td class="num hi-green">11ms / 14ms</td><td class="num hi-green">0.0%</td><td class="num">274–275M / 0.0%</td></tr>
+          <tr><td><strong>J2 High Jitter</strong> · 100ms RTT + 0–25ms jitter / 200M / 0% loss</td><td class="num hi-green">156.2 Mbps</td><td class="num">129ms / 162ms</td><td class="num hi-green">0.8%</td><td class="num">167.7M / 0.2%</td></tr>
+          <tr><td><strong>H1 Shallow FIFO</strong> · 200ms RTT / 200M / 50ms real FIFO / 0% loss</td><td class="num hi-green">136.9 Mbps</td><td class="num">202ms / 262ms</td><td class="num hi-green">2.5%</td><td class="num">166.5M / 0.9%</td></tr>
+          <tr><td><strong>H2 High Loss</strong> · 200ms RTT / 200M / 20% bi-dir loss</td><td class="num hi-cyan">128.3 Mbps</td><td class="num">201ms / 327ms</td><td class="num">20.1% (0% queue drop)</td><td class="num">220–224M / FEC active</td></tr>
+          <tr><td><strong>J3 Jitter + High Loss</strong> · 150ms + 0–20ms jitter + 15% bi-dir loss / 200M</td><td class="num hi-cyan">140.1 Mbps</td><td class="num">173ms / 269ms</td><td class="num">15.0% (0% queue drop)</td><td class="num">209.1M / FEC active</td></tr>
+          <tr><td><strong>P1 Zero-Queue Policer</strong> · 100ms RTT / 100M / 2ms token bucket / 0% loss</td><td class="num hi-green">85.5 Mbps</td><td class="num hi-green">101ms / 103ms</td><td class="num">8.2%</td><td class="num hi-green">99.8M / 1.6%</td></tr>
         </tbody>
       </table>
     </div>
