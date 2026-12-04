@@ -370,9 +370,10 @@
         <a href="en.html">English</a>
       </div>
     </div>
-    <h1>Braid-QUIC：把前向纠错直接写进 QUIC 加密层的高速低延迟传输方案</h1>
+    <h1>Braid-QUIC：内嵌加密 FEC 与自适应拥塞控制的 QUIC 传输方案</h1>
     <p class="subtitle">
-      <strong>Braid-QUIC</strong>（「Braid」意为编织：把原始数据包与长、短两种修复包编织在同一条加密 QUIC 数据流中）是一套面向高丢包、高延迟网络（如跨洋专线、无线弱网、卫星链路）的传输协议增强方案。它在 <code>quic-go</code> 内部把<strong>滑动窗口前向纠错（FEC）</strong>、<strong>RFC 9002 丢包重传</strong>和 <strong>BBRv3 拥塞控制</strong>完整打通，全部编码信息藏在 QUIC 1-RTT 加密载荷里面（配合 <code>OmitFECTransportParam</code> 可实现握手期零指纹）；所有运行参数均由连续光滑的经验解析曲线实时求值，替代了易跳变的离散分段档位。
+      <strong>Braid-QUIC</strong> 面向高丢包、高延迟网络，适用于跨洋专线、无线弱网、卫星链路以及限速或浅缓冲环境。「Braid」意为编织：把原始数据包与长、短两种修复包编织在同一条加密 QUIC 数据流里。<br/>
+      它在 <code>quic-go</code> 内部同时集成了<strong>加密滑动窗口前向纠错（FEC）</strong>、<strong>基于 BBRv3 的自适应拥塞控制算法</strong>和 <strong>RFC 9002 丢包重传</strong>。所有编码头和修复数据都藏在 1-RTT 密文里，配合 <code>OmitFECTransportParam</code> 可实现握手期零指纹，参数也全部由连续解析公式实时计算。拥塞控制端则能区分随机链路丢包与真实拥塞，在高丢包下还原物理带宽，同时避免无线抖动误降速、浅缓冲过发和多流竞争失衡。
     </p>
 
     <div class="kpi-grid">
@@ -403,7 +404,7 @@
       <a href="#sec2">2. 1-RTT 加密帧与协议集成</a>
       <a href="#sec3">3. 滑动窗口编解码机制</a>
       <a href="#sec4">4. 连续解析公式与计算器</a>
-      <a href="#sec5">5. FEC、BBRv3 与 QUIC 重传协同</a>
+      <a href="#sec5">5. 自适应 BBRv3 与 FEC / 重传协同</a>
       <a href="#sec6">6. 额外流量与冗余开销核算</a>
       <a href="#sec7">7. 测试模型说明与全量实测数据</a>
       <a href="#sec8">8. 压测中定位并修复的 12 类工程与安全问题</a>
@@ -422,17 +423,27 @@
       250 Mbps = 31.25 MB/s。乘以 0.2 秒的 RTT，意味着任意时刻处于链路上尚未确认的在途数据高达 <strong>6.25 MB</strong>，按每包 1,400 字节折算，大约是 <strong>4,464 个数据包</strong>。
     </div>
     <p>
-      在这样的高带宽高延迟链路上，一旦出现 <strong>10%–60% 的丢包</strong>（如国际出口抖动、Wi-Fi/蜂窝弱网或卫星链路），现有方案通常会面临四个现实问题：
+      在这样的高带宽高延迟链路上，一旦出现 <strong>10%–60% 的丢包</strong>（如国际出口抖动、Wi-Fi/蜂窝弱网或卫星链路），或叠加路由器有限缓冲、AQM 与令牌桶限速器，现有方案通常会面临五个现实问题：
     </p>
 
     <div class="card">
       <h3>问题一：纯靠丢包重传（ARQ），高丢包下吞吐受阻且尾延迟严重放大</h3>
       <p>
         标准 QUIC 依赖「检测丢包 → 等待对端反馈 → 重新发送」（即 ARQ 重传机制）来保证可靠传输，且默认采用 NewReno 或普通丢包敏感型 BBRv3。每丢失一个数据包，不仅至少额外等待 1 个往返时间（RTT = 200 ms，同一流中的后续数据会被队头阻塞），丢包率超过阈值还会触发拥塞窗口收缩。在 250 Mbps / 200 ms RTT、20% 随机丢包下，未做抗丢包补偿的普通 BBRv3 吞吐跌至 <strong>1.0–2.1 Mbps</strong>（NewReno 约 <strong>3.5 Mbps</strong>）。<br/>
-        <strong>需要清晰区分两类收益来源</strong>：从信息论角度，有反馈的纯重传（ARQ）理论上限本来就是 100% 香农极限 <i>B</i>(1 − <i>ε</i>)，因此 10% 丢包下大流吞吐从 ~1 Mbps 恢复至上百 Mbps 的重要基础是<strong>不把随机丢包误判为拥塞的拥塞控制</strong>（见第 7.1b 节三方对照：10% 丢包下仅开启抗丢包补偿、关闭 FEC 的 BBRv3 达 108.2 Mbps）；而 <strong>FEC 的核心不可替代价值在于尾延迟、抗突发与中高丢包队头阻塞治理</strong>（10%–40% 丢包下将 60fps 视频 P99 压低 <strong>2.2×–7.4×</strong>，将 20% 丢包网页瀑布流 P99 压低 <strong>2.82×</strong>），同时避免多轮重传导致的队头阻塞与窗口停滞（10% / 20% / 40% 丢包时大流吞吐反超「抗丢包 BBRv3 无 FEC」<strong>+81.4% / +48.5% / +88.0%</strong>）。
+        <strong>需要清晰区分两类收益来源</strong>：从信息论角度，有反馈的纯重传（ARQ）理论上限本来就是 100% 香农极限 <i>B</i>(1 − <i>ε</i>)，因此 10% 丢包下大流吞吐从 ~1 Mbps 恢复至上百 Mbps 的重要基础是<strong>不把随机丢包误判为拥塞的拥塞控制改造</strong>（见第 7.1b 节三方对照：10% 丢包下仅开启抗丢包补偿、关闭 FEC 的 BBRv3 达 108.2 Mbps）；而 <strong>FEC 的核心不可替代价值在于尾延迟、抗突发与中高丢包队头阻塞治理</strong>（10%–40% 丢包下将 60fps 视频 P99 压低 <strong>2.2×–7.4×</strong>，将 20% 丢包网页瀑布流 P99 压低 <strong>2.82×</strong>），同时避免多轮重传导致的队头阻塞与窗口停滞（10% / 20% / 40% 丢包时大流吞吐反超「抗丢包 BBRv3 无 FEC」<strong>+81.4% / +48.5% / +88.0%</strong>）。
       </p>
 
-      <h3>问题二：在 QUIC 外部套用独立 UDP FEC 代理，流量特征过于明显</h3>
+      <h3>问题二：标准 BBRv3 在高随机丢包下会严重降速，而简单「忽略丢包」又会在浅缓冲和限速器下失控</h3>
+      <p>
+        很多人以为换上标准 BBR 就能不怕随机丢包。实际上，IETF BBRv3（<code>draft-ietf-ccwg-bbr</code>）在 10%–60% 随机丢包下有两个硬伤，而简单绕过又会引出第三个问题：
+      </p>
+      <ul>
+        <li><strong>2% 丢包阈值会锁死窗口</strong>：为了和 Reno/CUBIC 公平共存，标准 BBRv3 在单轮丢包超过 2% 时就会把速率和窗口乘以 0.70。启动期丢满 8 个包也会提前退出。遇到 20%–40% 的随机链路丢包，几乎每一轮都在降速，吞吐被压在 <code>0.23–2.1 Mbps</code>。</li>
+        <li><strong>投递率会系统性低估</strong>：就算关掉 2% 丢包退避，BBRv3 仍然按收到的 ACK 字节来算带宽 <i>R</i><sub>raw</sub>。在 250 Mbps、40% 丢包的链路上，能活着到达对端的只有 150 Mbps。如果不把丢掉的比例还原回去，估计出的 <code>maxBW</code> 就会一直偏低。</li>
+        <li><strong>粗暴放大带宽会引发正反馈</strong>：反过来，如果直接忽略所有丢包，并无条件按 <i>R</i><sub>raw</sub> / (1 − <i>p</i>) 放大带宽，遇到 10 ms 浅缓冲、5 ms CoDel AQM 或 0 ms 限速器就会失控。超发造成更多丢包，丢包又把放大倍数推得更高，形成越丢越快的死循环。在 Wi-Fi 高抖动或跨 RTT 多流竞争下，这样也容易误降速，或者把长延迟流饿死。</li>
+      </ul>
+
+      <h3>问题三：在 QUIC 外部套用独立 UDP FEC 代理，流量特征过于明显</h3>
       <p>
         常见做法是在 QUIC 外部增加一层独立 UDP 转发程序实现 FEC，这会引入三个容易被识别的外部特征：
       </p>
@@ -442,19 +453,19 @@
         <li><strong>发包节奏异常</strong>：每发送若干数据包便瞬间集中发出一组修复包，包间时间间隔分布与正常业务流量明显不同。</li>
       </ul>
 
-      <h3>问题三：FEC 与 QUIC 协议栈缺乏协同，引发大量重复重传</h3>
+      <h3>问题四：FEC 与 QUIC 协议栈缺乏协同，引发大量重复重传</h3>
       <p>
         即使外部代理或协议栈内部通过 FEC 恢复了丢失的数据包，如果 QUIC 丢包检测规则未同步调整，仍会产生严重的重复重传：按照 RFC 9002 标准，发送端在收到后续第 <strong>3 个包（N+3）的 ACK</strong> 时就会立刻判定包 N 丢失。由于包 N+3 的 ACK 与接收端解出包 N 后发出的 <code>FEC_RECOVERED</code> 走的是同一条反向路径（耗时同为约半个 RTT），真正决定谁先到达发送端的，是<strong>「接收端等待足够修复包完成解码的时间 Δ<sub>dec</sub>」与「连续发出 3 个包的间隔」之间的竞速</strong>。在 250 Mbps 链路上，连续发出 3 个包仅需 <strong>0.15 毫秒</strong>，只要接收端解码等待时间超过 0.15 毫秒，N+3 的 ACK 就会早一步到达发送端并触发重传，导致对端已经还原的数据又被白白重传一遍。
       </p>
 
-      <h3>问题四：遇到路由器有限队列拥塞时，盲目增加 FEC 会加剧丢包</h3>
+      <h3>问题五：遇到路由器有限队列拥塞时，盲目增加 FEC 会加剧丢包</h3>
       <p>
         真实网络中的丢包主要有两类：一类是<strong>链路随机丢包</strong>（如无线信道干扰，此时路由器队列为空，适度增加修复包即可恢复）；另一类是<strong>路由器队列满溢引发的尾丢弃</strong>（如瓶颈路由器仅有 50 ms 缓冲，发送过快导致队列溢出，新到达的数据包直接被丢弃）。若自适应 FEC 无法区分这两类丢包，把队列拥塞误判为随机丢包，就会持续提高冗余率，进一步加剧队列拥塞。压测中未做区分时，总发包量曾膨胀至有效数据的 <strong>2.59 倍</strong>。
       </p>
     </div>
 
     <p>
-      <strong>Braid-QUIC 的核心思路十分明确</strong>：不再采用外挂代理，而是将 FEC 编解码器、QUIC 丢包检测与 BBRv3 拥塞控制直接融合在 <code>quic-go</code> 内部，使三者共享同一套加密层、同一个发包节奏器（Pacer，负责按均匀时间间隔平滑发包，避免突发集中发包）以及同一份 RTT 与丢包观测状态。
+      <strong>Braid-QUIC 的做法很直接</strong>：不用外挂代理，也不照搬标准拥塞控制，而是在 <code>quic-go</code> 内部把<strong>加密滑动窗口 FEC</strong>、<strong>RFC 9002 丢包检测</strong>和<strong>自适应 BBRv3</strong> 整合在一起。三者共用同一套 1-RTT 加密层和原生 Pacer 发包节奏器，也共用由 BBRv3 维护的随机丢包估计 <i>ε</i><sub>rand</sub>、路径抖动基线 <i>J</i> 和排队/限速状态。
     </p>
 
     <!-- Plain-Language Architecture SVG -->
@@ -1109,7 +1120,7 @@
         <code>wireLossEstimator</code> 将「丢包统计」与「QUIC 重传触发」彻底解耦：虽然 FEC 活跃时 QUIC 重传会等待 <code>1.375× RTT</code>（为对端返回 <code>FEC_RECOVERED</code> 留出时间），但只要 ACK 跳过 <code>≥ 3</code> 个包号，统计器就会<strong>立即记录一次物理丢包</strong>；若该数据包只是乱序晚到、后续收到真实 ACK，<code>acknowledge()</code> 会将其原地更正为「已送达」，避免重复计数。连接建立后满 <code>12</code> 个包即可输出初始估计，此后每 <code>64</code> 个包封口更新一次指数滑动平均（新窗权重 <code>α = 0.35</code>），同时按比例融合当前未满 64 包的活跃窗口，并计算加权平均背后的精确等效样本量 <i>N</i><sub>eff</sub> = 1 / ∑(<i>w</i><sub>i</sub><sup>2</sup> / <i>n</i><sub>i</sub>)。
       </p>
       <p>
-        <strong>第二步：单一真源的随机丢包基线（<code>randLossEst</code>）与「低于容量阶段」采样上限（<code>downLossCap</code>）</strong><br/>
+        <strong>第二步：统一维护的随机丢包基线（<code>randLossEst</code>）与「低于容量阶段」采样上限（<code>downLossCap</code>）</strong><br/>
         <code>BBRv3Sender</code> 作为整条连接 <code>randLossEst</code> 的<strong>唯一维护者</strong>，<code>fecController</code> 直接读取 <code>bbr.RandLossEst()</code>（仅在非 BBR 拥塞控制时回退本地估算），彻底消除 FEC 冗余与 BBRv3 带宽补偿之间的估计漂移。计算过程融合两条正交线索：① 计算排队延迟 <i>q</i> = max(0, max(LatestRTT, SmoothedRTT) − minRTT) 在 <strong>2 个 RTT 峰值保持窗口</strong>内的归一化值 <i>r</i><sub>q</sub>，代入平滑 Logistic 权重 <i>w</i><sub>rand</sub>；② 在 BBRv3 主动降速至容量以下的 <strong><code>Drain</code> / <code>ProbeBW_DOWN</code> 阶段</strong>，直接记录该阶段发出数据包区间 <code>[startPN, endPN]</code> 的实测丢包率 <i>p</i><sub>down</sub> 及其 2<i>σ</i> 置信上界 <code>downLossCap</code>，从而在不依赖排队延迟的浅缓冲与 AQM 链路上也能直接标定真实随机丢包上限。<br/>
         <strong>关键在于 <i>w</i><sub>rand</sub> 与 <code>downLossCap</code> 的协同</strong>：如果直接采用 <code>总丢包 × w_rand</code>，在 40%–60% 高丢包链路上短暂排队就会将 FEC 瞬间压回 3% 导致断连；而如果只靠排队延迟刹车，浅缓冲（&lt; 17 ms）上的拥塞丢包又会在 <code>ProbeBW_CRUISE</code> 阶段推高基线。因此控制器利用<strong>总丢包率恒 ≥ 随机丢包率</strong>的物理约束：
       </p>
@@ -1221,109 +1232,192 @@
 
   <!-- SECTION 5 -->
   <section id="sec5">
-    <h2><span class="sec-num">5</span>FEC、BBRv3 与 QUIC 重传的协同机制</h2>
+    <h2><span class="sec-num">5</span>自适应 BBRv3 拥塞控制与 FEC / QUIC 重传协同</h2>
     <p>
-      仅有高效的编解码器还不够。要让加密 QUIC 在高丢包链路下保持高吞吐、在 Wi-Fi 高抖动下不误降速，同时在路由器有限队列拥塞时不因盲目加冗余加剧丢包，关键在于以下六项直接集成在 <code>quic-go</code> 核心层的协同机制：
+      光有前向纠错（FEC）还不够。拥塞控制决定了发送端「每秒能发多快」。如果它把 10%–60% 的随机链路丢包当成网络堵车，发送速率就会被压死在 1 Mbps 左右；反过来说，如果它分不清随机丢包和路由器排队、AQM 或限速器丢包的区别，继续无脑发包只会越发越堵。
+    </p>
+    <p>
+      因此，Braid-QUIC 在 <code>quic-go</code> 中内置了完整的 IETF BBRv3 实现（<code>internal/congestion/bbrv3_sender.go</code>），并针对高丢包、高抖动、浅缓冲与多流竞争场景，把它扩展为<strong>自适应 BBRv3</strong>。下面按「从原理到细节」的顺序，逐项讲清楚它做了哪些改动、为什么这么改。
     </p>
 
-    <h3>1. 收到 <code>0xfe03</code> 恢复通知后立即取消重传</h3>
+    <h3>5.1 先了解 BBRv3 的基本工作方式，以及我们改了什么</h3>
     <p>
-      发送端维护一张 <code>FECSeq → PacketNumber</code> 映射表（32,768 槽环形缓冲）。一旦收到对端返回的加密 <code>FEC_RECOVERED</code> 帧，立即调用 <code>sentPacketHandler.MarkFECRecovered(pn, now)</code> 执行三项操作：
+      标准 BBRv3 不像传统算法那样「一丢包就减半窗口」，而是通过持续测量链路的<strong>最大带宽（<code>maxBW</code>）</strong>和<strong>无排队时的最低往返延迟（<code>minRTT</code>）</strong>，按四个状态循环工作：
     </p>
-    <ol>
-      <li>将该数据包从在途字节（<code>bytesInFlight</code>）中扣除，及时释放发送窗口；</li>
-      <li>对该包包含的每个 <code>STREAM</code> 帧回调 <code>OnAcked()</code>，通知流层该数据已由对端恢复，取消重传；</li>
-      <li>将其从待确认历史表中移除，避免后续被误判为丢包而触发拥塞退避，同时记录本次实测的对端解码耗时 <i>t</i><sub>dec</sub> = max(0, <i>t</i><sub>now</sub> − <i>t</i><sub>send</sub> − RTT<sub>min</sub>)。</li>
-    </ol>
-
-    <h3>2. 自适应 FEC 判丢宽限，休眠时恢复 3 包快重传</h3>
+    <ul>
+      <li><strong><code>Startup</code>（启动）</strong>：刚建连时以 2.77× 速率快速加速，尽快试探出链路的真实带宽上限。</li>
+      <li><strong><code>Drain</code>（排空）</strong>：启动结束时，把刚才多发进路由器缓存的排队数据以 0.35× 速率放空。</li>
+      <li><strong><code>ProbeBW</code>（带宽巡航与试探）</strong>：正常传输的主阶段，内部循环四个子状态——平稳巡航（<code>CRUISE</code> 1.00×）、补足在途量（<code>REFILL</code> 1.00×）、短暂提速试探有没有更多带宽（<code>UP</code> 1.25×）、再稍微减速把试探产生的队列排掉（<code>DOWN</code> 0.90×）。</li>
+      <li><strong><code>ProbeRTT</code>（延迟重测）</strong>：每隔 10 秒短暂把在途数据降到一半（持续 200 ms），重新测一次无排队时的真实基础延迟 <code>minRTT</code>。</li>
+    </ul>
     <p>
-      标准 QUIC 只要观测到后续有 3 个包先到达（packet threshold = 3），即立即判定前序数据包丢失并触发重传。但在 250 Mbps 链路上，连续发出 3 个包仅需 0.15 ms，只要接收端解码等待超过 0.15 ms，就会触发不必要的重传。
+      <code>BBRv3Sender</code> 支持两种模式：未协商 FEC 时按<strong>标准 IETF BBRv3</strong>（<code>fecMode = false</code>）运行；协商开启 1-RTT FEC 后自动切到<strong>自适应 BBRv3</strong>（<code>fecMode = true</code>）。两者的核心区别如下：
     </p>
-    <p>
-      因此，在 1-RTT FEC 活跃期间，协议禁用 3 包乱序阈值并改用<strong>基于实测解码等待的自适应时间判丢</strong>：冷启动前 8 次恢复采用 1.375 · RTT；满 8 个样本后，按 RFC 6298 均值方差平滑得到：
-    </p>
-    <div class="math-display">
-      <span class="step">
-        <strong><i>T</i><sub>loss</sub> = RTT<sub>base</sub> + clamp(<i>μ</i><sub>dec</sub> + 3<i>σ</i><sub>dec</sub>,&nbsp; max(15 ms, RTT<sub>base</sub> / 8),&nbsp; RTT<sub>base</sub> / 2)</strong>
-      </span>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>问题场景</th>
+            <th>标准 IETF BBRv3（<code>fecMode = false</code>）</th>
+            <th>Braid-QUIC 自适应 BBRv3（<code>fecMode = true</code>）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>怎么判断堵车？</strong></td>
+            <td class="wrap">单轮丢包超过 2%，或收到路由器 ECN 拥塞标记，就把速率乘以 0.70。高随机丢包下每轮都在降速。</td>
+            <td class="wrap">单个随机丢包不再降速。改看三类更可靠的信号：① 排队延迟是否超标；② 路由器是否打上 ECN 标记；③ 降速后丢包是否明显减少（识别限速器与浅缓冲）。</td>
+          </tr>
+          <tr>
+            <td><strong>高丢包下怎么算带宽？</strong></td>
+            <td class="wrap">直接用收到的 ACK 速率 <i>R</i><sub>raw</sub> 做 10 轮最大值滤波。40% 丢包下只算得出 60% 的物理带宽。</td>
+            <td class="wrap">用随机丢包估计 <i>ε</i><sub>rand</sub> 把物理带宽还原回来：<i>R</i><sub>raw</sub> / (1 − <i>ε</i><sub>rand</sub>)。高丢包时自动拉长采样窗，防止短期波动把带宽算偏高。</td>
+          </tr>
+          <tr>
+            <td><strong>启动和排空怎么防过冲？</strong></td>
+            <td class="wrap">按补偿后的 <code>maxBW</code> 判断是否触顶；启动期丢满 8 包就提前退出。</td>
+            <td class="wrap">改看原始送达率 <i>R</i><sub>raw</sub> 判断是否触顶；FEC 救回的字节也计入启动增长；连续 2 轮深排队才退出并回退误估；<code>Drain</code> 强制降到原送达率的 70% 以下。</td>
+          </tr>
+          <tr>
+            <td><strong>正常传输时怎么控排队？</strong></td>
+            <td class="wrap">固定走完 <code>UP</code>（1.25×）一整个 RTT 才切 <code>DOWN</code>，巡航期只保留 15% 窗口余量（headroom）。</td>
+            <td class="wrap">保留 15% 余量。<code>UP</code> 阶段发现延迟抬头就<strong>中途立即止损</strong>；<code>CRUISE</code> 阶段排队超 75% 阈值就提前泄压；确认遇到限速器后改用 1.111× 温和试探。</td>
+          </tr>
+          <tr>
+            <td><strong>多条流竞争和 ECN 怎么公平？</strong></td>
+            <td class="wrap">ECN 平滑系数固定每轮 1/16，短延迟流调速比长延迟流快很多；巡航期长期排队时缺少渐进让渡。</td>
+            <td class="wrap">长期排队时每 2 轮做小步「乘性减、加性增」（AIMD），让大流把带宽让给新流；按 RTT 长短对齐 ECN 衰减速度，防止长延迟流被短流饿死。</td>
+          </tr>
+          <tr>
+            <td><strong>Wi-Fi 抖动和切网怎么办？</strong></td>
+            <td class="wrap">延迟方差按包平滑（约 4 个 ACK 就归零），容易把 Wi-Fi 抖动当排队；基础延迟只靠 10 秒 <code>ProbeRTT</code> 更新。</td>
+            <td class="wrap">只在平稳巡航期统计路径抖动 <i>J</i>，不被启动/试探干扰；路由切长（&gt; 20%）或切短（&gt; 15%）时立即清掉旧上限，以 2.0× 重新摸清带宽。</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
-    <p>
-      大流实测解码仅数毫秒时宽限自动收紧至 ~25 ms（比固定 75 ms 早 50 ms 兜底漏救包），交互流解码跨度较大时最高自动放宽至 0.50 · RTT 避免误重传。<strong>反过来，当链路为 0% 随机丢包的普通路由器队列时</strong>，自适应 FEC 自动回落至 3% 休眠保底（<i>c</i> ≤ 3.5%），立即恢复标准 RFC 9002 的 3 包快重传，消除无损链路的额外尾延迟。
-    </p>
 
-    <h3>3. 64 包滑窗 EWMA + 活跃窗口提前融合 + 突发感知</h3>
+    <h3>5.2 区分随机丢包与堵车：怎么估出 <i>ε</i><sub>rand</sub> 并还原带宽？</h3>
     <p>
-      物理丢包估计器不再采用从建连起持续累加的全局平均，而是每 64 个已确认结果的数据包封口更新一次指数滑动平均（新窗权重 <i>α</i> = 0.35，半衰期约 100 个包），并在累计满 12 个包起按比例提前融合当前未封口窗口，使丢包率从 50% → 1% 骤降时在 1 个 RTT 内即可响应；封口时同时原地排序丢失包号以零分配计算超额突发方差 <i>V</i><sub>burst</sub>。
+      这里面临一个两难问题：在 40% 随机丢包的 250 Mbps 链路上，实际到达对端并带回 ACK 的流量只有 250 × 0.6 = 150 Mbps。如果不把丢掉的 40% 还原回去，BBRv3 就会以为链路只有 150 Mbps。但在 50 ms 有限路由器缓存满溢时，丢包是因为自己发太快，此时绝不能拿去放大带宽。
     </p>
-
-    <h3>4. 单一真源 <i>ε</i><sub>rand</sub> 带宽还原与启动/探测防过冲</h3>
     <p>
-      在随机丢包 40% 的 250 Mbps 链路上，直接存活到达对端并带回 ACK 的吞吐仅有 250 × 0.6 = 150 Mbps。BBRv3 对投递速率样本乘以还原系数：
+      解决思路是<strong>由 BBRv3 统一维护一份不受排队和限速干扰的随机丢包估计 <i>ε</i><sub>rand</sub></strong>（代码中的 <code>randLossEst</code>），并直接共享给 FEC 控制器，两边共用同一份数据。更新 <i>ε</i><sub>rand</sub> 时利用一条简单的物理规律——<strong>链路总丢包率一定大于等于随机丢包率</strong>，因此采用「<strong>往下降要快，往上升要谨慎</strong>」的策略：
     </p>
     <div class="math-display">
       <span class="step">
+        总丢包比估计值低时（<i>ε</i><sub>wire</sub> &lt; <i>ε</i><sub>rand</sub>）：&nbsp;
+        <strong><i>τ</i><sub>down</sub> = 0.35 · RTT<sub>min</sub></strong>
+        &nbsp;&nbsp;（说明随机丢包确实降了，快速下调）
+      </span>
+      <span class="step">
+        总丢包比估计值高时（<i>ε</i><sub>wire</sub> &gt; <i>ε</i><sub>rand</sub>）：&nbsp;
+        <strong><i>α</i><sub>up</sub> = 1 − exp(<span class="frac"><span class="top">−Δ<i>t</i> · <i>w</i><sub>rand</sub><sup>2</sup></span><span class="bot">0.50 · RTT<sub>min</sub></span></span>)</strong>
+        &nbsp;&nbsp;（只在队列为空时才缓慢上调；限速期或主动试探期直接冻结）
+      </span>
+      <span class="step">
+        还原物理链路带宽：&nbsp;
         <strong><i>B̂</i> = <span class="frac"><span class="top"><i>R</i><sub>raw</sub></span><span class="bot">1 − min(<i>ε</i><sub>rand</sub>, 0.72)</span></span></strong>
       </span>
     </div>
     <p>
-      并将这份 <i>ε</i><sub>rand</sub>（代码中的 <code>randLossEst</code>）作为整条连接的<strong>唯一真源</strong>直接共享给 <code>fecController</code>，避免 FEC 冗余与 BBRv3 带宽补偿各自估算而发生漂移。同时增加两项防过冲机制：
+      上面公式里的 <i>w</i><sub>rand</sub> 叫「随机丢包置信度」（取值 0 到 1）：路由器没排队时接近 1，队列开始变长时迅速降到 0。我们在上升支取平方 <i>w</i><sub>rand</sub><sup>2</sup>，效果很直观——<strong>只要开始排队，<i>ε</i><sub>rand</sub> 就立刻冻住</strong>。这样既不会把排队丢包误算成随机丢包，也不会把之前学到的真实随机丢包率清零。
     </p>
+    <p>
+      在带宽统计上还有三项保护：一是 10 轮最大值滤波严格做到「每跑满 1 个 RTT 只占 1 个槽位」，避免发包密集时几毫秒就把 10 个槽全刷掉；二是应用层本身发得少（应用受限）时的低速率样本不会覆盖满载带宽；三是纯 ACK 包不消耗发包节奏器（Pacer）的配额，避免反向确认包把正常的控制帧和修复包堵住。
+    </p>
+
+    <h3>5.3 状态机防过冲：启动、排空与巡航怎么更稳？</h3>
+    <p>
+      在高丢包和有限缓存环境下，标准 BBRv3 的状态切换容易「冲过头」或者「提不起速」。我们对三个核心阶段做了如下调整：
+    </p>
+
+    <h4>A. <code>Startup</code> 启动阶段：快起速，但见好就收</h4>
     <ul>
-      <li><strong>启动期按原始送达速率判平 + 排队限制</strong>：启动期平顶检测改用未补偿的原始送达速率 <i>R</i><sub>raw</sub>（防止浅缓存丢包推高 1 / (1 − <i>p</i>) 让启动期无限延长），且一旦排队超过阈值或原始速率持平并伴随统计显著过量丢包，立即停止 <code>cwnd</code> 派生加速并进入 <code>Drain</code>。</li>
-      <li><strong>探测期（<code>ProbeBW_UP</code>）轮中提前退出</strong>：一旦平滑往返延迟 RTT<sub>smooth</sub>（免疫单包乱序毛刺）超过 RTT<sub>min</sub> + <i>Q</i><sub>thresh</sub>，不等轮末即在轮中切回 <code>ProbeBW_DOWN</code> 泄压。</li>
+      <li><strong>高丢包不拖慢启动</strong>：启动期每收到确认包，拥塞窗口就会翻倍增长。高丢包下很多源包是靠 FEC 救回来的，<code>OnFECRecovered()</code> 会把这部分救回的字节也算进启动增长，保证 250 Mbps / 200 ms 链路依然能在约 2 个 RTT 内拉满 6.25 MB 在途窗口。</li>
+      <li><strong>不让窗口和排队互相推高</strong>：启动期允许用当前窗口反推带宽（<code>cwnd / (2.0 · RTT_min)</code>）来加快起速，但前提是路由器没有明显排队（<code>recentMaxQ ≤ Q_thresh</code>）。一旦开始排队就停用，防止大缓存下越发越快、堆出几百毫秒延迟。</li>
+      <li><strong>看原始送达率判断是否触顶</strong>：如果链路上只有浅缓存，超发会导致丢包变多。若拿放大后的 <code>maxBW</code> 判断是否触顶，1 / (1 − <i>p</i>) 会越乘越大，启动期永远退不出来。改看未放大的原始送达率 <i>R</i><sub>raw</sub>，一旦连续 3 轮不再增长就立刻退出。</li>
+      <li><strong>排队退出时顺手纠偏</strong>：除了 3 轮持平，遇到「排队超标 + 增速变慢或过量丢包」或「连续 2 轮深度排队（<i>Q</i> &gt; 2<i>Q</i><sub>thresh</sub>，防止单轮抖动误判）」也会立刻切进 <code>Drain</code>。退出瞬间把刚才被尾丢弃推高的 <i>ε</i><sub>rand</sub> 回退一轮，同时把 <code>maxBW</code> 压回实测上限。</li>
     </ul>
 
-    <h3>5. 低于容量阶段采样（<code>Drain/Down</code>）与零队列限速器识别</h3>
+    <h4>B. <code>Drain</code> 排空阶段：确保真正慢下来</h4>
     <p>
-      对于 0 ms 令牌桶限速器、10 ms 浅缓冲 FIFO 或 5 ms CoDel AQM，排队延迟常低于拐点，仅靠排队延迟无法识别速率相关丢包。BBRv3 在 <code>Drain</code>（发包速率封顶 ≤ <i>β</i> · <i>R</i><sub>pre</sub>，其中 <i>β</i> = 0.70）与低排队高丢包 <code>ProbeBW_DOWN</code> 阶段对发出包区间 [<i>PN</i><sub>start</sub>, <i>PN</i><sub>end</sub>] 打标采样（累积满 2 · CWND<sub>init</sub> = 64 包，由中心极限定理 <i>Np</i>(1 − <i>p</i>) ≥ 10 与 3<i>σ</i> ≤ 0.20 共同锁定），得到实测丢包率 <i>p</i><sub>down</sub> 及其 2<i>σ</i> / 3<i>σ</i> 上界 <code>downLossCap</code>：
+      进入 <code>Drain</code> 时，如果之前 <code>maxBW</code> 被高估了，按 0.35× 算出来的排空速率可能依然比真实链路快，队列排不空。因此在 FEC 模式下，我们把排空速率额外封顶在「排空前原始送达率的 70%」（≤ 0.70 · <i>R</i><sub>pre</sub>），并要求至少发出 32 个包、持续半个 RTT<sub>min</sub>。这样既能把浅缓存排空，又能趁机测一次准确的低速丢包率。
+    </p>
+
+    <h4>C. <code>ProbeBW</code> 巡航与试探：发现堵车不等本轮结束</h4>
+    <ul>
+      <li><strong>试探期（<code>UP</code>）中途止损</strong>：正常每过一段时间会以 1.25× 试探有没有多余带宽，并保留 15% 窗口余量（headroom）给其他流。试探期间只要平滑延迟 RTT<sub>smooth</sub> 超过 RTT<sub>min</sub> + <i>Q</i><sub>thresh</sub>，不等这轮跑完就立刻切回 <code>DOWN</code> 泄压，避免把 50 ms 的路由器缓存冲爆。</li>
+      <li><strong>巡航期（<code>CRUISE</code>）提前泄压</strong>：平稳传输时只要发现排队超过 75% 阈值，就主动滑入 <code>DOWN</code> 把队列清空。</li>
+      <li><strong>错开多流试探时间</strong>：如果多条流总在同一时刻一起加速试探，就会同时把路由器挤爆。每条连接用独立的伪随机数生成器（<code>xorshift64*</code>）错开巡航时长：大带宽长延迟链路（BDP ≥ 320 包）保持 1.5–2.5 秒较长巡航，减少减速次数以保吞吐；中小链路缩短到 3.5–6.5 个 RTT（并限制最多 63 轮），让多条流在几秒内就能抢平带宽。</li>
+    </ul>
+
+    <h3>5.4 遇到零队列限速器或浅缓冲怎么办？——低于容量采样</h3>
+    <p>
+      有些网络瓶颈<strong>几乎不会产生排队延迟</strong>。最典型的例子是运营商的「令牌桶限速器」（超过 100 Mbps 直接丢包，缓存只有 0–2 ms），以及 10 ms 浅缓冲交换机或 5 ms CoDel AQM。这类链路上 RTT 几乎不变，光看延迟完全发现不了已经超速。
+    </p>
+    <p>
+      更麻烦的是，如果此时还在用 <i>R</i><sub>raw</sub> / (1 − <i>ε</i><sub>rand</sub>) 还原带宽，就会掉进一个恶性循环：<strong>超发 → 限速器丢包 → 误以为随机丢包变高 → 继续加大带宽补偿 → 丢更多包</strong>（即「中性不动点」）。
+    </p>
+    <div class="example-box">
+      <strong>怎么识破这种「不排队的限速」？思路非常直白：</strong><br/>
+      既然超速时会多出丢包，那只要在<strong>故意慢下来发包</strong>的阶段（<code>Drain</code> 降到 70% 以下，或 <code>ProbeBW_DOWN</code> 降到 90%），单独记下这一批发出包的序号范围 [<i>PN</i><sub>start</sub>, <i>PN</i><sub>end</sub>]，等它们确认回来后算出<strong>低速时的真实丢包率 <i>p</i><sub>down</sub></strong>。如果慢下来以后丢包率一下子掉了一大截，那就铁证如山：刚才多出来的丢包不是链路随机丢包，而是撞上限速器了。
+    </div>
+    <p>
+      为了让统计不被偶然波动误导，小流会跨多个降速阶段攒够至少 64 个包（老化时间至少 10 秒）再做判断，并算出 2<i>σ</i> / 3<i>σ</i> 统计上界 <code>downLossCap</code>。与此同时，算法还会盯紧三条「速率与丢包的联动特征」：提速试探时送达率没涨但丢包猛增、试探后一轮滞后出现同样跳变、或者降速后丢包突然骤降。
     </p>
     <ol>
-      <li><strong>打破浅缓存 / AQM 稳态中性不动点</strong>：若 <i>p</i><sub>down</sub> 的 3<i>σ</i> 上界显著低于启动/巡航期丢包，说明多出来的丢包必然由超发引起——立即将 <i>ε</i><sub>rand</sub> 重置为 <i>p</i><sub>down</sub>，按 <i>R</i><sub>pre</sub> / (1 − <i>p</i><sub>down</sub>) 钳制最大带宽并锚定整轮字节守恒上限 <i>C</i><sub>pol</sub>。</li>
-      <li><strong>物理守恒解锁提速</strong>：确认限速器后切换对称温和探测，仅当非应用受限探测轮同时满足整轮平均送达率 ≥ 1.05 · <i>C</i><sub>pol</sub>、存活交付效率 ≥ 90%、无超额丢包且无排队积压四条物理不变量时，才解锁恢复 1.25× 探测。</li>
+      <li><strong>确认撞上限速器后立刻刹车</strong>：一旦 <i>p</i><sub>down</sub> 的 3<i>σ</i> 上界明显低于平时丢包，或命中上述特征，立刻把 <i>ε</i><sub>rand</sub> 重置为 <i>p</i><sub>down</sub>，把最大带宽压回 <i>R</i><sub>pre</sub> / (1 − <i>p</i><sub>down</sub>)，并记下这条链路的真实送达天花板 <i>C</i><sub>pol</sub>。</li>
+      <li><strong>以后改用温和试探，带宽真的变宽才解锁</strong>：确认限速后，不再用 1.25× 猛冲，而是改用对称的 1.111× 温和试探。只有当一整轮试探同时满足四个条件——平均送达率比天花板高出 5% 以上、存活效率 ≥ 90%、没有多余丢包、也没有排队——才认定限速已经解除，恢复 1.25× 正常探测。</li>
     </ol>
     <p>
-      <strong>实测效果</strong>：10 ms 浅缓冲 FIFO 单流<strong>稳态发包倍率从 1.81× 骤降至 0.97×</strong>（吞吐 222.5–246.3 Mbps）；CoDel 5 ms AQM 单流稳态 <strong>1.04×</strong>，队列丢包大降 3.5×。
+      <strong>实测效果</strong>：10 ms 浅缓冲 FIFO 单流的<strong>稳态发包倍率从 1.81× 降到 0.97×</strong>（吞吐 222.5–246.3 Mbps）；5 ms CoDel AQM 单流稳态保持 <strong>1.04×</strong>，队列丢包减少 3.5×。
     </p>
 
-    <h3>6. BBRv3 自适应控制边界：采样、抖动隔离与限速器判定</h3>
+    <h3>5.5 为什么不用写死的经验阈值？三组自适应边界</h3>
     <p>
-      静态经验阈值很难同时适应差异极大的真实链路：低延迟 Wi-Fi 存在 5–10 ms 无线接入抖动，需要避免将非拥塞 RTT 波动误判为排队；高延迟链路共享有限路由器 FIFO 时，又必须尽早抑制真实队列积压以保护并发交互流的尾延迟。为此，<code>BBRv3Sender</code> 将带宽采样间隔、排队触发阈值与限速器判定边界统一由链路 RTT、发送步调与二项丢包统计推导给出，避免针对特定网络硬编码分段规则：
+      真实网络差异极大：家庭 Wi-Fi 只有 6 ms 延迟，但无线信道抢占经常带来 5–10 ms 的突发抖动；跨洋专线有 200 ms 延迟，路由器缓存却可能只有 50 ms。如果把「延迟涨 15 ms 就算拥塞」写死在代码里，Wi-Fi 会天天误降速，跨洋链路又太容易把队列塞满。
+    </p>
+    <p>
+      因此，<code>BBRv3Sender</code> 把三组最关键的边界——<strong>带宽采样窗口</strong>、<strong>排队判定阈值</strong>和<strong>限速跳变门槛</strong>——全部写成随 RTT、发包间隔和丢包统计自动变化的公式：
     </p>
 
-    <h4>A. 带宽采样窗口 Δ<i>t</i><sub>min</sub> 与高丢包方差扩窗</h4>
+    <h4>A. 带宽采样窗口 Δ<i>t</i><sub>min</sub>：高丢包时自动拉长采样时间</h4>
     <p>
-      采样时间窗过短时，单次 Pacer 突发或 ACK 压缩会显著高估瞬时交付率；在高随机丢包下，若窗口内包数 <i>N</i> 偏少，二项存活率波动经 BBRv3 的 10 轮极大值滤波器放大后，同样会系统性高估带宽。采样窗下界由发送突发尺度与存活率相对标准差共同约束：
+      测带宽时，如果统计时间太短（比如只有几毫秒），刚好撞上一小批集中到达的 ACK，算出来的瞬时带宽会虚高。在高随机丢包下，窗口内包数 <i>N</i> 太少时，运气好某几毫秒多活了几个包，经 10 轮最大值滤波放大后，也会把带宽高估 5%–10%。
+    </p>
+    <p>
+      因此采样窗口至少覆盖一次发包突发（Δ<i>t</i><sub>pace</sub> + 时钟粒度 <i>G</i>）且不短于四分之一 RTT<sub>min</sub>；当高丢包导致的相对波动 CV（变异系数）超过 2 倍丢包阈值（4%）时，自动把采样窗拉长到半个 RTT<sub>min</sub>：
     </p>
     <div class="math-display">
       <span class="step">
         <strong>Δ<i>t</i><sub>min</sub> = max(&nbsp;Δ<i>t</i><sub>pace</sub> + <i>G</i>,&nbsp; <span class="frac"><span class="top">RTT<sub>min</sub></span><span class="bot">4</span></span>&nbsp;)</strong>
-        &nbsp;&nbsp;（覆盖单次 Pacer 突发与时钟粒度 <i>G</i>，且每轮至少采样 4 次）
+        &nbsp;&nbsp;（覆盖单次发包突发与时钟粒度 <i>G</i>，每轮至少采样 4 次）
       </span>
       <span class="step">
         <strong>CV(<i>R̂</i><sub>raw</sub>) = √<span class="frac"><span class="top"><i>p</i></span><span class="bot">(1 − <i>p</i>) · <i>N</i></span></span></strong>
-        &nbsp;&nbsp;，当 CV &gt; 2 · <i>θ</i><sub>loss</sub> 时将采样下界放宽至&nbsp;
+        &nbsp;&nbsp;，当 CV &gt; 2 · <i>θ</i><sub>loss</sub> 时放宽至&nbsp;
         <strong><span class="frac"><span class="top">RTT<sub>min</sub></span><span class="bot">2</span></span></strong>
       </span>
     </div>
     <p style="font-size:13.5px;color:var(--muted);">
-      式中 <i>θ</i><sub>loss</sub> = 2% 为 BBRv3 丢包阈值，<i>N</i> ≈ CWND / (4 · MSS) 为基础采样窗内期望包数。无损及低延迟链路保持较高时间分辨率，高丢包大窗流则随二项方差自动扩窗以抑制带宽过估。
+      式中 <i>θ</i><sub>loss</sub> = 2%，<i>N</i> ≈ CWND / (4 · MSS) 是基础采样窗内的期望包数。无损链路保持高灵敏度，高丢包大流自动拉长窗口稳住估值。
     </p>
 
-    <h4>B. 巡航期抖动隔离 <i>J</i> 与单轮可排空排队阈值 <i>Q</i><sub>thresh</sub></h4>
+    <h4>B. 路径抖动 <i>J</i> 与排队阈值 <i>Q</i><sub>thresh</sub>：分清 Wi-Fi 抖动和真正排队</h4>
     <p>
-      RFC 9002 的 <code>rttVar</code> 采用逐 ACK 的 1/4 指数平滑（时间常数约 4 个 ACK）：在 200 Mbps 链路上 4 个 ACK 仅跨越约 0.2 ms，面对持续 5–10 ms 的 Wi-Fi TXOP 相关性抖动会迅速衰减归零，导致误降窗；反之，若将 <code>Startup</code>（2.77×）或 <code>ProbeBW_UP</code>（1.25×）主动填满 FIFO 产生的 RTT 波动计入抖动估计，则会掩盖真实的路由器排队，拖累并发交互流的 P95/P99。
+      标准 QUIC 的延迟方差 <code>rttVar</code> 每收到一个 ACK 就更新一次，大约 4 个 ACK 就会衰减掉。在 200 Mbps 链路上，4 个 ACK 只隔 0.2 ms，面对持续 5–10 ms 的 Wi-Fi 抖动，<code>rttVar</code> 很快归零，算法就会把无线抖动误判成堵车。反过来，如果在 <code>Startup</code>（2.77×）或 <code>ProbeBW_UP</code>（1.25×）自己把路由器塞满时去统计抖动，又会把真正的排队当成正常抖动，导致误放行。
     </p>
     <p>
-      因此，路径抖动 <i>J</i> 仅在恒速稳态的 <code>ProbeBW_CRUISE</code>（1.00×）轮次结束时以轮次级 3/4 EWMA 更新，排队触发阈值则锚定在单轮 <code>ProbeBW_DOWN</code>（<i>g</i><sub>down</sub> = 0.90）能够排空的队列深度与抖动包络的较大值：
+      我们的做法是<strong>把「学抖动」严格隔离在恒速巡航期</strong>：只在 <code>ProbeBW_CRUISE</code>（1.00×）每轮结束时，用本轮最大 <code>rttVar</code> 做 3/4 平滑更新路径抖动 <i>J</i>。排队阈值 <i>Q</i><sub>thresh</sub> 则取两者的较大值——「一轮 0.90× 减速能排空的队列深度（0.10 · RTT<sub>min</sub>）」与「3 倍抖动包络（3<i>J</i> + 2<i>G</i>）」：
     </p>
     <div class="math-display">
       <span class="step">
-        巡航轮末抖动更新：&nbsp;
+        巡航轮末更新路径抖动：&nbsp;
         <strong><i>J</i><sub><i>k</i></sub> = <span class="frac"><span class="top">3</span><span class="bot">4</span></span> <i>J</i><sub><i>k</i>−1</sub> + <span class="frac"><span class="top">1</span><span class="bot">4</span></span> max<sub>round</sub>(rttVar)</strong>
       </span>
       <span class="step">
-        有效排队延迟：&nbsp;
+        扣除抖动后的有效排队延迟：&nbsp;
         <strong><i>Q</i>(<i>t</i>) = max(&nbsp;RTT<sub>stand</sub> − RTT<sub>min</sub>,&nbsp; max(0,&nbsp; RTT<sub>latest</sub> − RTT<sub>min</sub> − 3 <i>J</i>)&nbsp;)</strong>
       </span>
       <span class="step">
@@ -1333,43 +1427,101 @@
       </span>
     </div>
     <ul>
-      <li><strong>随机丢包置信度与冷启动对齐</strong>：随机丢包置信度 <i>w</i><sub>rand</sub> 的排队尺度同步对齐至 max(8 ms, <i>Q</i><sub>thresh</sub>)，防止高抖动与高随机丢包叠加时误将 <i>ε</i><sub>rand</sub> 冻结归零；在尚未进入 <code>ProbeBW_CRUISE</code> 的 <code>Startup</code> 冷启动阶段，抖动下界保留当轮峰值 max(rttVar, max<sub>round</sub>(rttVar))，且无条件深队列退出（<i>Q</i> &gt; 2<i>Q</i><sub>thresh</sub>）需连续两轮触发，避免单轮抖动尖峰打断启动加速。</li>
-      <li><strong>低延迟抖动链路（Wi-Fi 6 ms RTT + 0–10 ms 突发抖动）</strong>：巡航期收敛至 <i>J</i> ≈ 3–4 ms，<i>Q</i><sub>thresh</sub> = 3<i>J</i> + 2<i>G</i> ≈ 11–14 ms，覆盖无线接入抖动，实测吞吐 <strong>149.2 Mbps</strong>（丢包 0.5%）。</li>
-      <li><strong>高延迟有限队列（200 ms RTT / 50 ms FIFO，并发交互流）</strong>：启动与探测尖峰被隔离，巡航期 <i>J</i> ≈ 0–1 ms，<i>Q</i><sub>thresh</sub> = 0.10 × 200 ms = 20 ms，单轮 0.90× 即可排空队列，满载共存 P95 为 <strong>150.1 ms</strong>（P99 = <strong>359.8 ms</strong>）。</li>
+      <li><strong>两套链路自动适配，无需手调</strong>：在 6 ms Wi-Fi + 0–10 ms 抖动下，巡航期自动学出 <i>J</i> ≈ 3–4 ms，阈值放宽到 11–14 ms，吞吐稳在 <strong>149.2 Mbps</strong>（丢包 0.5%）。在 200 ms / 50 ms FIFO 跨洋链路上，启动和试探尖峰被隔离在外，巡航期 <i>J</i> ≈ 0–1 ms，阈值收紧在 20 ms（一轮 0.90× 即可排空），并发交互流 P95 稳在 <strong>150.1 ms</strong>（P99 = <strong>359.8 ms</strong>）。</li>
+      <li><strong>冷启动与置信度同步对齐</strong>：随机丢包置信度 <i>w</i><sub>rand</sub> 的排队尺度同步对齐到 max(8 ms, <i>Q</i><sub>thresh</sub>)，避免高抖动 + 高丢包时把 <i>ε</i><sub>rand</sub> 误冻为零；刚建连尚未进入巡航时，抖动下界保留当轮峰值，且深队列退出需要连续两轮确认。</li>
     </ul>
 
-    <h4>C. 令牌桶限速器、过量丢包与路由切换边界</h4>
+    <h4>C. 限速器跳变门槛与几项导出参数</h4>
     <p>
-      在容量为 <i>C</i><sub>pol</sub>、固有随机丢包率为 <i>p</i><sub>0</sub> 的零队列令牌桶限速器下，当发送速率达到 <i>S</i> = <i>g</i> · <i>C</i><sub>pol</sub> 时，存活交付率被截平为 <i>C</i><sub>pol</sub>(1 − <i>p</i><sub>0</sub>)，理论线损增量为 Δ<i>L</i><sub>theory</sub> = (1 − <i>p</i><sub>0</sub>)(1 − 1 / <i>g</i>)。由此导出限速器判定、温和探测、公平性与深降增益的闭式参数：
+      假设链路有一个零队列限速器，上限是 <i>C</i><sub>pol</sub>，平时固有随机丢包率是 <i>p</i><sub>0</sub>。当你以 <i>g</i> 倍速率（例如 1.25×）去试探时，多发出去的包会被全部丢掉，理论上丢包率会跳升 Δ<i>L</i><sub>theory</sub> = (1 − <i>p</i><sub>0</sub>)(1 − 1 / <i>g</i>)。基于这个直接的物理关系，下面四个参数都不需要拍脑袋定魔数：
     </p>
     <div class="math-display">
       <span class="step">
-        限速器线损跳变门槛：&nbsp;
+        限速器丢包跳变门槛（取理论增量的一半与 3<i>σ</i> 噪声下界的较大值）：&nbsp;
         <strong>Δ<i>L</i><sub>thresh</sub>(<i>p</i><sub>0</sub>, <i>g</i>, <i>n</i>) = max(&nbsp;<span class="frac"><span class="top">1</span><span class="bot">2</span></span> (1 − <i>p</i><sub>0</sub>) · (1 − <span class="frac"><span class="top">1</span><span class="bot"><i>g</i></span></span>),&nbsp; 3 · √<span class="frac"><span class="top"><i>p</i><sub>0</sub>(1 − <i>p</i><sub>0</sub>)</span><span class="bot"><i>n</i></span></span>&nbsp;)</strong>
       </span>
       <span class="step">
-        温和探测增益与保持期：&nbsp;
-        <strong><i>g</i><sub>gentle</sub> = <span class="frac"><span class="top">1</span><span class="bot"><i>g</i><sub>down</sub></span></span> = <span class="frac"><span class="top">1</span><span class="bot">0.90</span></span> ≈ 1.111×</strong>
+        确认限速后的温和试探增益（与 0.90× 减速对称）与保持时间：&nbsp;
+        <strong><i>g</i><sub>gentle</sub> = <span class="frac"><span class="top">1</span><span class="bot">0.90</span></span> ≈ 1.111×</strong>
         &nbsp;&nbsp;，&nbsp;&nbsp;
-        <strong><i>T</i><sub>hold</sub> = max(<i>N</i><sub>filter</sub> · RTT<sub>min</sub>,&nbsp; <i>T</i><sub>cruise</sub>)</strong>
+        <strong><i>T</i><sub>hold</sub> = max(10 · RTT<sub>min</sub>,&nbsp; <i>T</i><sub>cruise</sub>)</strong>
       </span>
       <span class="step">
-        启动超发倍率与巡航 AIMD 因子：&nbsp;
-        <strong><i>r</i><sub>startup</sub> = √<i>g</i><sub>startup</sub> = √2.77 ≈ 1.664×</strong>
+        启动超发判定倍率与巡航 AIMD 缩放因子：&nbsp;
+        <strong><i>r</i><sub>startup</sub> = √2.77 ≈ 1.664×</strong>
         &nbsp;&nbsp;，&nbsp;&nbsp;
-        <strong><i>γ</i><sub>AIMD</sub> = <i>β</i><sup>1/3</sup> = 0.70<sup>1/3</sup> ≈ 0.888</strong>
+        <strong><i>γ</i><sub>AIMD</sub> = 0.70<sup>1/3</sup> ≈ 0.888</strong>
       </span>
       <span class="step">
-        低排队中性不动点破除增益：&nbsp;
-        <strong><i>g</i><sub>down,deep</sub> = min(&nbsp;<i>g</i><sub>down</sub>,&nbsp; max(<i>g</i><sub>drain</sub>,&nbsp; <i>g</i><sub>down</sub> · (1 − <i>p</i><sub>0</sub>))&nbsp;)</strong>
+        未确认信道前，为打破不动点而做的深度减速增益：&nbsp;
+        <strong><i>g</i><sub>down,deep</sub> = min(&nbsp;0.90,&nbsp; max(0.35,&nbsp; 0.90 · (1 − <i>p</i><sub>0</sub>))&nbsp;)</strong>
       </span>
     </div>
-    <p>配套运行守卫如下：</p>
+    <p>配套的两条安全保护：</p>
     <ul>
-      <li><strong>过量丢包判定</strong>：仅在无 ECN 且非 <code>ProbeBW_DOWN</code> 轮次触发，并同时要求满足二项 3<i>σ</i> 上界 <i>p</i><sub>0</sub> + 3<i>σ</i> 与字节守恒约束（原始交付低于预期存活速率），避免与 ECN 或降速阶段叠加压窗。</li>
-      <li><strong>高丢包线速利用率保护</strong>：一旦近期 <code>downLossCap</code> 确认当前丢包属于无队列随机信道（<i>ε</i><sub>rand</sub> ≤ <code>downLossCap</code>），<code>ProbeBW_DOWN</code> 保持标准 0.90× 而不再深降至 0.90(1 − <i>p</i><sub>0</sub>)，避免在 40%–60% 丢包下反复损失物理发送利用率。</li>
-      <li><strong>双向路由切换恢复</strong>：基础 RTT 永久拉长时由 <code>ProbeRTT</code>（10 秒老化窗）刷新基线并解除旧上限；成熟连接（轮次 &gt; 10）基础 RTT 骤降超过 15%（如蜂窝切回 Wi-Fi）时，同步清除旧路径限速与窗口上限以立即重探，同时不干扰满队列中刚加入的后入流（<code>S2</code> 收敛 <strong>Jain = 0.997</strong>）。</li>
+      <li><strong>不和 ECN 重复罚窗</strong>：过量丢包刹车只在没有 ECN 且不处于 <code>ProbeBW_DOWN</code> 的轮次触发，并同时检查丢包超过 3<i>σ</i> 上界、原始送达率低于预期。</li>
+      <li><strong>确认是纯随机丢包后不再深降</strong>：一旦 <code>downLossCap</code> 证实当前只是无队列的随机丢包信道（<i>ε</i><sub>rand</sub> ≤ <code>downLossCap</code>），<code>ProbeBW_DOWN</code> 就保持 0.90× 而不必降到 0.90(1 − <i>p</i><sub>0</sub>)，避免在 40%–60% 丢包下反复浪费发送时间。</li>
     </ul>
+
+    <h3>5.6 多条流抢带宽、ECN 队列与切网怎么处理？</h3>
+    <p>
+      上面的机制保证了单条流跑得快、不堵车。但在真实网络中，多条流会抢同一个路由器，手机也会在 Wi-Fi 和 4G/5G 之间切换。为此我们补齐了三块能力：
+    </p>
+
+    <h4>A. 多流共享队列：让先来的大流把带宽让出来</h4>
+    <p>
+      两条流共享一个路由器缓存时，后加入的新流往往很难抢到一半带宽。因为先来的大流即便排队，也容易在 <code>CRUISE</code> 和 <code>DOWN</code> 之间来回摆动，始终不肯把旧的 <code>maxBW</code> 降下来。
+    </p>
+    <p>
+      解决办法是引入经典的「<strong>乘性减、加性增（Chiu-Jain AIMD）</strong>」：只要巡航或降速期间持续排队（<i>Q</i> &gt; <i>Q</i><sub>thresh</sub>），每 2 轮把当前速率和窗口上限乘以 0.888（3 次正好等价于标准 BBRv3 的 0.70），再加回一小步 2 · MSS / RTT<sub>min</sub>，并在下一次试探前把旧的 <code>maxBW</code> 同步拉低。这样大流会平滑让出带宽，多流公平性收敛到 <strong><code>S2</code> Jain = 0.997</strong>。另外，一旦排队时发现实测带宽掉到预期以下（比如 Wi-Fi 切到 4G），立刻收紧速率上限，不等 10 轮旧记录过期。
+    </p>
+
+    <h4>B. 支持 ECN / L4S 队列，且不饿死长延迟流</h4>
+    <p>
+      支持 ECN（显式拥塞通知）的路由器在快堵车时不会直接丢包，而是给数据包打上拥塞标记（CE）。因为不丢包，ECN 拥塞控制和无线随机丢包补偿天然互不干扰。BBRv3 根据标记比例 <code>ecnAlpha</code> 按 <i>f</i><sub>ECN</sub> = max(0.70, 1 − 0.30 · <code>ecnAlpha</code>) 温和降速（兼容传统 RFC 3168 与新一代 L4S 队列）。
+    </p>
+    <p>
+      但这里有个常见坑：如果一条 160 ms 的跨洋流和一条 20 ms 的本地流共用同一个 CoDel/ECN 队列，本地流每秒能跑 50 个 RTT，跨洋流每秒只跑 6 个 RTT。按轮次更新会让跨洋流降速过慢、恢复也过慢，很快被本地流挤死。我们做了三处平衡：① 按 RTT<sub>min</sub> / 25 ms（上限 0.5）缩放 <code>ecnAlpha</code> 步长，让长短流按真实时间同步衰减；② 对 RTT &gt; 80 ms 的长流柔化单轮降幅，并加上按时间折算的加法项 3 · MSS / 25 ms；③ 长流在刚启动的前 5 轮免受 ECN 压窗，保证能顺利完成起步。
+    </p>
+
+    <h4>C. 网络切换（延迟变长或变短）与无损免打断</h4>
+    <ul>
+      <li><strong>延迟变长（例如路由绕行）</strong>：每隔 10 秒的 <code>ProbeRTT</code> 会刷新真实基础延迟 <code>minRTT</code>。如果新测出的基础延迟比旧值高出 20% 以上，说明路径已经变了，算法自动清掉旧路径留下的窗口和限速上限，以 2.0× 重新试探新链路。</li>
+      <li><strong>延迟变短（例如 4G 切回 Wi-Fi）</strong>：对于已经跑稳的连接（超过 10 轮），一旦发现基础延迟骤降超过 15%，同样立刻清掉旧上限以 2.0× 加速抢回新带宽，同时不会干扰刚加入满队列的新流。</li>
+      <li><strong>完全不堵车时免掉多余减速</strong>：如果链路一直几乎没有排队（延迟接近 <code>minRTT</code>）、零 ECN 且丢包 &lt; 0.5%，说明当前 <code>minRTT</code> 本来就是准的，直接顺延计时器，省去每 10 秒一次不必要的 <code>ProbeRTT</code> 减速。</li>
+    </ul>
+
+    <h3>5.7 与加密 FEC 及 RFC 9002 重传的配合</h3>
+    <p>
+      最后，自适应 BBRv3、加密 FEC 和 QUIC 原生重传通过三项直接配合，避免彼此「打架」：
+    </p>
+    <h4>A. 收到 <code>0xfe03</code> 恢复通知后立即取消重传</h4>
+    <p>
+      发送端用 32,768 槽环形表记录每个 FEC 序号对应的 QUIC 包号。收到对端发回的加密 <code>FEC_RECOVERED</code> 帧后，立即调用 <code>MarkFECRecovered()</code> 做三件事：
+    </p>
+    <ol>
+      <li>把该包从在途字节里扣掉，马上腾出发送窗口；如果正处在 <code>Startup</code>，同步通知 BBRv3 推进启动增长；</li>
+      <li>通知对应的 QUIC 流「数据已经恢复」，立刻取消重传；</li>
+      <li>把该包从待确认表里移除，同时记下对端这次实际花了多久才解出来（<i>t</i><sub>dec</sub>）。</li>
+    </ol>
+
+    <h4>B. 活跃时放宽判丢时间，休眠时恢复 3 包快重传</h4>
+    <p>
+      标准 QUIC 只要看到后面有 3 个包先到了，就立刻判定前面的包丢了并重传。但在 250 Mbps 链路上，连发 3 个包只隔 0.15 ms——对端根本来不及用 FEC 解码，发送端就已经白白重传了一遍。因此 FEC 活跃时关掉 3 包规则，改按实测解码耗时动态设定等待宽限（前 8 次用 1.375 · RTT，之后按均值加 3 倍标准差平滑）：
+    </p>
+    <div class="math-display">
+      <span class="step">
+        <strong><i>T</i><sub>loss</sub> = RTT<sub>base</sub> + clamp(<i>μ</i><sub>dec</sub> + 3<i>σ</i><sub>dec</sub>,&nbsp; max(15 ms, RTT<sub>base</sub> / 8),&nbsp; RTT<sub>base</sub> / 2)</strong>
+      </span>
+    </div>
+    <p>
+      大流解码只要几毫秒，宽限自动收紧到约 25 ms（漏救的包能比固定 75 ms 早 50 ms 触发兜底重传）；交互流解码跨度大时最高放宽到半个 RTT。如果链路变成无随机丢包，FEC 自动降到 3% 休眠档（<i>c</i> ≤ 3.5%），立刻恢复标准 3 包快重传，无损链路零延迟代价。
+    </p>
+
+    <h4>C. 64 包滑窗统计丢包，并在 BBRv3 试探期冻结 FEC 上调</h4>
+    <p>
+      底层丢包统计器每收齐 64 个包的结果更新一次指数滑动平均（权重 <i>α</i> = 0.35，半衰期约 100 包）。攒够 12 个包就开始提前融合当前窗口，这样丢包率从 50% 骤降到 1% 时，1 个 RTT 内就能反应过来；同时还会统计丢失包号的聚集程度（突发方差 <i>V</i><sub>burst</sub>）供 FEC 应对突发丢包。另外，每当 BBRv3 处于限速保持期、主动加速试探（<code>ProbeBW_UP</code>）或无队列降速滞后期时，会通过 <code>FreezeFECUp()</code> 暂时冻住 FEC 冗余上调，防止 BBRv3 自己试探出来的丢包反过来把 FEC 冗余越推越高。
+    </p>
   </section>
 
   <!-- SECTION 6: OVERHEAD & EXTRA TRAFFIC ACCOUNTING -->
@@ -1917,7 +2069,7 @@
     <div class="bug-card">
       <h4>问题 1：初期接入 FEC 后，开启 FEC 的吞吐反而低于未开启</h4>
       <p><strong>根因</strong>：<code>quic-go</code> 默认拥塞控制为 NewReno，只要出现丢包就将拥塞窗口减半；发送修复包增加了总包数，遭遇丢包频次更高，导致窗口被反复压低。<br/>
-      <strong>解决方案</strong>：实现 FEC 感知的 BBRv3 拥塞控制，并与 <code>MarkFECRecovered</code> 完整打通。</p>
+      <strong>解决方案</strong>：实现 FEC 感知的 BBRv3 拥塞控制，并与 <code>MarkFECRecovered</code> 直接联动。</p>
     </div>
 
     <div class="bug-card">
@@ -1968,7 +2120,7 @@
     <div class="bug-card">
       <h4>问题 11：ECN 拥塞转发缺失、路由跃迁死锁、受窗高 RTT 采样归零与跨 RTT <code>ecnAlpha</code> 衰减偏置（S1–S3, S6, S10）</h4>
       <p><strong>现象与根因</strong>：① <code>sentPacketHandler</code> 在收到 ECN-CE 时调用 <code>OnCongestionEvent</code> 而非 <code>OnECNCongestionEvent</code>，导致 FEC 模式下 ECN 退避失效，且 <code>bbrv3_sender</code> 在 ECN 轮次错误清零无线丢包补偿；② 路由基线 RTT 上跳后 <code>recentMaxQ</code> 与旧路径 <code>inflightHi</code> 未重定标；③ <code>idleGapThresh</code> 与 <code>minSampleDur</code> 同为 <code>minRTT/2</code>，导致受窗高 RTT 流每轮在攒够采样时长前被误判空闲归零；④ <code>ecnAlpha</code> 按轮次而非壁钟衰减使 20 ms 流比 160 ms 流快 8 倍软化退避；⑤ 上游 <code>lossDetectionTime</code> 在路径探测超时早于 <code>lossTime</code> 时回落至过期 <code>ptoTime</code> 引发 100% CPU 空转。<br/>
-      <strong>解决方案</strong>：打通 <code>OnECNCongestionEvent</code> 并保持无线丢包补偿与 ECN 正交、在 <code>ProbeRTT</code> 路由上跳时重定标 <code>recentMaxQ</code> 并释放旧路径上界、区分真实应用空闲与 1-RTT 窗口回程等待、按 <code>minRTT / 25ms</code> 对齐壁钟 <code>ecnAlpha</code> 收敛速度并引入 Chiu-Jain 加性均衡项，同时修复 <code>sentPacketHandler</code> 路径探测定时器分支。</p>
+      <strong>解决方案</strong>：接入 <code>OnECNCongestionEvent</code> 并保持无线丢包补偿与 ECN 正交、在 <code>ProbeRTT</code> 路由上跳时重定标 <code>recentMaxQ</code> 并释放旧路径上界、区分真实应用空闲与 1-RTT 窗口回程等待、按 <code>minRTT / 25ms</code> 对齐壁钟 <code>ecnAlpha</code> 收敛速度并引入 Chiu-Jain 加性均衡项，同时修复 <code>sentPacketHandler</code> 路径探测定时器分支。</p>
     </div>
 
     <div class="bug-card">
@@ -1989,7 +2141,7 @@
           <li><code>internal/fec/gf256.go</code>, <code>gf256_arm64.s</code>, <code>gf256_amd64.s</code> — GF(2<sup>8</sup>) 查表与 NEON / SSSE3+AVX2 向量乘加、XOR 核心（含纯 Go 回退）</li>
           <li><code>internal/fec/engine.go</code> — Braid 编解码器、<code>ConfigForLoss</code> 连续解析公式、长短窗调度与突发尾补发</li>
           <li><code>internal/wire/fec_frame.go</code>, <code>frame_type.go</code>, <code>frame_parser.go</code>, <code>transport_parameters.go</code> — <code>0xff0f</code> 握手协商与 <code>0xfe01/0xfe02/0xfe03</code> 加密帧</li>
-          <li><code>internal/congestion/bbrv3_sender.go</code> — IETF BBRv3 拥塞控制（<code>Drain 0.35</code>、<code>ProbeBW_DOWN 0.90</code>、15% headroom、指数 <code>ProbeUp</code>、随机化 <code>ProbeCruise</code>、L4S <code>ecnAlpha</code>、解耦 <code>randLossEst</code>、0ms Policer 检测与 <code>1.10×</code> 温和探测、<code>ProbeBW_UP</code> 轮中提前退出）</li>
+          <li><code>internal/congestion/bbrv3_sender.go</code> — 自适应 BBRv3 拥塞控制（<code>Drain 0.35</code>、<code>ProbeBW_DOWN 0.90</code>、15% headroom、指数 <code>ProbeUp</code>、BDP 分层随机 <code>ProbeCruise</code>、跨 RTT 归一化 L4S <code>ecnAlpha</code>、巡航期抖动隔离 <code>pathJitter</code>、统一维护并共享给 FEC 的 <code>randLossEst</code>、低于容量 <code>downLossCap</code> 采样、0 ms Policer 检测与 <code>1.111×</code> 温和探测、巡航 Chiu-Jain AIMD、<code>ProbeBW_UP</code> 轮中止损与双向路由切换恢复）</li>
           <li><code>internal/ackhandler/sent_packet_handler.go</code>, <code>wire_loss.go</code>, <code>sent_packet_history.go</code> — <code>MarkFECRecovered</code>、Dormant-FEC 快重传、ACK-Gap 实时物理丢包、活跃窗口 EWMA 融合、等效样本量 <code>N_eff</code> 与超额突发方差 <code>burstExcess</code></li>
           <li><code>fec_controller.go</code>, <code>packet_packer.go</code>, <code>connection.go</code>, <code>config.go</code> — TLS 1.3 密钥导出、队列/Policer 解耦 <code>randLossEst</code> + <code>burstExcessEst</code>、<code>LookupValidPN</code> 防投毒校验、单侧 0.5σ UCB 冗余调度、突发定时器与统计计数</li>
           <li><code>braid_sim_harness_test.go</code>, <code>braid_control_loop_stress_test.go</code>, <code>braid_state_machine_stress_test.go</code>, <code>braid_scale_and_fairness_stress_test.go</code>, <code>braid_adversarial_security_test.go</code>, <code>http3/braid_http3_stress_test.go</code> — <code>S1</code>–<code>S12</code> 全栈控制环、状态机、多流公平性、HTTP/3 与安全对抗压测套件</li>
