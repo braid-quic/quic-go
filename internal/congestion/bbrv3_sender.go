@@ -528,20 +528,19 @@ func (b *BBRv3Sender) OnRetransmissionTimeout(_ bool) {}
 
 func (b *BBRv3Sender) MaybeExitSlowStart() {}
 
-// randomLossConfidence evaluates the smooth C^infinity logistic 2D queuing-delay confidence:
+// randomLossConfidence evaluates the smooth C^infinity logistic queuing-delay confidence:
 //
-//	r_q = (latestRTT - minRTT) / max(20ms, 0.10 * minRTT)
+//	r_q = qDelay / qScale
 //	w_rand = 1 / (1 + exp(6 * (r_q - 0.85)))
 //
-// Returns ~1.0 when the bottleneck queue is empty (random link erasure) and decays smoothly
-// to ~0.0 as queuing delay approaches bottleneck buffer fill (congestion tail-drop).
-func randomLossConfidence(latestRTT, minRTT time.Duration) float64 {
-	if minRTT <= 0 || latestRTT <= 0 || latestRTT <= minRTT {
+// where qScale = max(8ms, queueThresh()) aligns random-loss attribution with the jitter-aware
+// 1-RTT drainable queue threshold. Returns ~1.0 when queuing is within the noise/jitter floor
+// (random link erasure) and decays smoothly to ~0.0 as queuing exceeds qScale (congestion).
+func randomLossConfidence(qDelay, qScale time.Duration) float64 {
+	if qScale <= 0 || qDelay <= 0 {
 		return 1.0
 	}
-	qDelay := float64(latestRTT - minRTT)
-	qScale := math.Max(float64(8*time.Millisecond), float64(minRTT)*0.10)
-	rq := qDelay / qScale
+	rq := float64(qDelay) / float64(qScale)
 	return 1.0 / (1.0 + math.Exp(6.0*(rq-0.85)))
 }
 
@@ -1702,7 +1701,8 @@ func (b *BBRv3Sender) SetWireLossRate(rate float64) {
 }
 
 func (b *BBRv3Sender) updateRandLossEst(wireLoss float64, now monotime.Time) {
-	wRand := randomLossConfidence(b.minRTT+b.recentMaxQ, b.minRTT)
+	qScale := max(8*time.Millisecond, b.queueThresh())
+	wRand := randomLossConfidence(b.recentMaxQ, qScale)
 	policer := b.policerActiveAt(now)
 	if !b.hasRandLoss {
 		if !policer {
