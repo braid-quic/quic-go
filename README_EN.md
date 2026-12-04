@@ -12,8 +12,8 @@ All FEC source sequence numbers, repair payloads, and recovery notifications are
 
 The standalone technical whitepaper—covering step-by-step derivations of all 9 closed-form analytical formulas, an interactive parameter calculator, full extra-traffic/overhead accounting, 6 channel loss models, and complete benchmark charts—is published online and bundled as a zero-dependency webpage:
 
-- **Online Whitepaper (English)**: <https://newfec.github.io/quic-go/en.html>
-- **在线白皮书（中文默认）**: <https://newfec.github.io/quic-go/>
+- **Online Whitepaper (English)**: <https://braid-quic.github.io/quic-go/en.html>
+- **在线白皮书（中文默认）**: <https://braid-quic.github.io/quic-go/>
 - **View locally**: open [`docs/en.html`](docs/en.html) or [`docs/index.html`](docs/index.html) directly in any browser (works 100% offline and prints cleanly to PDF).
 
 ---

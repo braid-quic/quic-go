@@ -12,8 +12,8 @@
 
 完整技术白皮书已部署上线，并作为零外部依赖的静态网页内置在仓库中，包含 **9 个连续解析公式的逐步推导与手算示例**、**实时参数计算器**、**冗余流量全账本**、**6 种网络丢包模型说明**以及全部实测图表：
 
-- **在线阅读（中文默认）**：<https://newfec.github.io/quic-go/>
-- **Online Whitepaper (English)**：<https://newfec.github.io/quic-go/en.html>
+- **在线阅读（中文默认）**：<https://braid-quic.github.io/quic-go/>
+- **Online Whitepaper (English)**：<https://braid-quic.github.io/quic-go/en.html>
 - **本地离线查看**：直接在浏览器中打开 [`docs/index.html`](docs/index.html) 或 [`docs/en.html`](docs/en.html)（完全离线可用，可直接打印为 PDF）。
 
 ---
