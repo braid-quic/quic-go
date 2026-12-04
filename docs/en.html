@@ -1293,6 +1293,7 @@
       </span>
     </div>
     <ul>
+      <li><strong>Random-loss attribution &amp; cold-start alignment</strong>: The queuing scale of <code>randomLossConfidence()</code> is aligned to max(8 ms, <i>Q</i><sub>thresh</sub>) so high jitter combined with 15%–70% random loss does not falsely freeze <i>ε</i><sub>rand</sub> near zero. During cold-start <code>Startup</code> (before <code>ProbeBW_CRUISE</code> initializes <i>J</i>), <code>effectiveJitter()</code> retains the current round's peak max(rttVar, max<sub>round</sub>(rttVar)), and unconditional deep-queue Startup exit (<i>Q</i> &gt; 2<i>Q</i><sub>thresh</sub>) requires two consecutive rounds so single-round jitter spikes do not abort Startup prematurely.</li>
       <li><strong>Low-RTT jittery link (Wi-Fi 6 ms RTT + 0–10 ms burst jitter)</strong>: Cruise converges to <i>J</i> ≈ 3–4 ms, giving <i>Q</i><sub>thresh</sub> = 3<i>J</i> + 2<i>G</i> ≈ 11–14 ms; wireless jitter is absorbed without false cuts at <strong>149.2 Mbps</strong> (0.5% drop).</li>
       <li><strong>High-RTT finite queue (200 ms RTT / 50 ms FIFO, concurrent interactive traffic)</strong>: Startup/ProbeUp spikes are excluded so Cruise observes <i>J</i> ≈ 0–1 ms, giving <i>Q</i><sub>thresh</sub> = 0.10 × 200 ms = 20 ms; one 0.90× round drains the queue, holding loaded P95 at <strong>150.1 ms</strong> (P99 = <strong>359.8 ms</strong>).</li>
     </ul>
@@ -1736,6 +1737,38 @@
           <tr><td><strong>H2 High Loss</strong> · 200ms RTT / 200M / 20% bi-dir loss</td><td class="num hi-cyan">128.3 Mbps</td><td class="num">201ms / 327ms</td><td class="num">20.1% (0% queue drop)</td><td class="num">220–224M / FEC active</td></tr>
           <tr><td><strong>J3 Jitter + High Loss</strong> · 150ms + 0–20ms jitter + 15% bi-dir loss / 200M</td><td class="num hi-cyan">140.1 Mbps</td><td class="num">173ms / 269ms</td><td class="num">15.0% (0% queue drop)</td><td class="num">209.1M / FEC active</td></tr>
           <tr><td><strong>P1 Zero-Queue Policer</strong> · 100ms RTT / 100M / 2ms token bucket / 0% loss</td><td class="num hi-green">85.5 Mbps</td><td class="num hi-green">101ms / 103ms</td><td class="num">8.2%</td><td class="num hi-green">99.8M / 1.6%</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.6 300-Cell Cartesian Matrix: RTT × Loss × Jitter (200 Mbps / 150 ms FIFO, Bulk + Loaded One-Way Latency)</h3>
+    <p>
+      Over a serialized <code>200 Mbps</code> bottleneck with a <code>150 ms</code> bounded FIFO, we evaluated all <strong>300 combinations</strong> of <strong>5 RTTs (50–250 ms) × 6 loss rates (1%–70%) × 5 correlated one-way jitter levels (0 / 5 / 15 / 30 / 80 ms) × 2 loss modes (downlink-only and symmetric bidirectional)</strong> with a concurrent 1 KB @ 20 ms interactive latency probe stream (300/300 completed with zero errors):
+    </p>
+    <div class="table-wrap">
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:17%;">
+          <col style="width:14%;">
+          <col style="width:15%;">
+          <col style="width:28%;">
+          <col style="width:26%;">
+        </colgroup>
+        <thead>
+          <tr>
+            <th>One-Way Jitter (RTT Swing)</th>
+            <th class="num">Downlink Avg Sh%</th>
+            <th class="num">Bidir Avg Sh%</th>
+            <th>Representative Steady Goodput (150–200 ms RTT, Downlink)</th>
+            <th>50–150 ms RTT Loaded One-Way P50 / P99</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>0 ms</strong> (clean)</td><td class="num hi-green">75.7%</td><td class="num hi-green">64.3%</td><td>1%: 171–187M · 15%: 144–149M · 30%: 108–123M · 50%: 67M · 70%: 43–44M</td><td>P50 = 25 / 50 / 76 ms · P99 = 32–126 ms (zero ARQ tail up to 50% loss)</td></tr>
+          <tr><td><strong>5 ms</strong> (0–10 ms RTT)</td><td class="num hi-green">72.2%</td><td class="num hi-green">67.3%</td><td>1%: 167–204M · 15%: 135M · 30%: 117–122M · 50%: 72–86M · 70%: 39–43M</td><td>P50 = 28 / 53 / 78 ms · P99 = 41–183 ms</td></tr>
+          <tr><td><strong>15 ms</strong> (0–30 ms RTT)</td><td class="num hi-green">64.1%</td><td class="num hi-green">61.8%</td><td>1%: 195–199M · 15%: 126–141M · 30%: 84–116M · 50%: 55–83M · 70%: 44M</td><td>P50 = 34 / 64 / 84 ms · P99 = 54–149 ms (121–548 ms at 150 ms high loss)</td></tr>
+          <tr><td><strong>30 ms</strong> (0–60 ms RTT)</td><td class="num hi-green">67.7%</td><td class="num hi-cyan">58.3%</td><td>1%: 163M · 5%: 167–170M · 15%: 129–150M · 30%: 106–110M · 50%: 72–73M · 70%: 36–43M</td><td>P50 = 40 / 70 / 95 ms · P99 = 70–240 ms (110M @ 150ms/30%, 109/189 ms)</td></tr>
+          <tr><td><strong>80 ms</strong> (0–160 ms extreme)</td><td class="num hi-cyan">46.4%</td><td class="num hi-amber">36.2%</td><td>1%: 122–131M · 5%: 127–156M · 15%: 99–104M · 30%: 73M · 50%: 55M · 70%: 14–24M</td><td>P50 = 66 / 97 / 120 ms · 50 ms RTT (320% relative swing) stays bounded by FIFO bufferbloat guard (12–59M)</td></tr>
         </tbody>
       </table>
     </div>

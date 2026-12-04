@@ -31,7 +31,7 @@
   - 解码器加固：固定 256 列溢出安全的高斯消元行（零截断）、RFC 1982 32 位序号回绕安全、恒定内存（满 MTU 1200 字节载荷下，一对编码器 + 解码器常驻堆约 `2 MB`，仅在确认激活 FEC 后分配）及按历史最大窗宽保护的内存清理。
 - **与丢包恢复、BBRv3 拥塞控制协同工作**：
   - **救回即取消重传 + 自适应 FEC 判丢宽限 + 无损休眠快重传**：收到 `0xfe03` 恢复通知后调用 `sentPacketHandler.MarkFECRecovered(pn)` 立即释放 `bytesInFlight`、确认流帧取消重传，并统计对端实际解码等待 `decWait`；FEC 活跃期间根据实测解码等待的 `mean + 3·dev` 动态调整时间判丢宽限（`[max(15ms, RTT/8), RTT/2]`，替代固定 `1.375× RTT`），而当自适应 FEC 降回 0% 丢包保底休眠态（`c ≤ 3.5%`）时自动恢复 RFC 9002 的 3 包快重传（Dormant-FEC Fast Retransmit）。
-  - **内置 IETF BBRv3 + 零 Magic Number 第一性原理公式 + 低于容量 `Drain/Down` 采样**：完整实现 IETF BBRv3（`internal/congestion/bbrv3_sender.go`：`Drain 0.35`、`ProbeBW_DOWN 0.90`、15% `inflight_hi` headroom、指数 `ProbeBW_UP`、随机化 `ProbeCruise`、L4S `ecnAlpha`、`ProbeRTT` 退出重置下界），并将采样、排队、限速器与公平性阈值全部重构为第一性原理闭式公式：① 采样窗口下界 `max(minPacingDelay + G, minRTT/4)`，高丢包下按二项存活率变异系数 $\text{CV}$ 自动扩窗至 `minRTT/2`；② 稳态 `ProbeBW_CRUISE` 隔离的轮次级对称 3/4 EWMA `pathJitter` 消除高速 4-ACK 衰落混叠与自致 FIFO 排队污染，排队触发阈值对齐 `0.90×` 1-RTT 可排空预算 `max((1-0.90)·minRTT, 3·pathJitter + 2G)`；③ 在 `Drain / ProbeBW_DOWN` 低于容量阶段采样独立生效的 `downLossCap`（已确认纯随机丢包时保持 `0.90×` 不做冗余深跌），打破浅缓存/CoDel AQM 的稳态中性不动点（`5–18ms × 60–300ms` 浅缓存 `90.4%–96.4%` 香农，10 ms 浅缓存 `222.5M / Steady 0.97×`）；④ 基于令牌桶分段守恒律与 $3\sigma$ 检验的零队列限速器检测（对称温和探测增益 `1/0.90 ≈ 1.11×`、保持期 `max(10·minRTT, bwProbeWait)`、成熟流基础 RTT 骤降 `> 15%` 对称释放旧路径上限）。
+  - **内置 IETF BBRv3 自适应控制边界与低于容量 `Drain/Down` 采样**：完整实现 IETF BBRv3（`internal/congestion/bbrv3_sender.go`：`Drain 0.35`、`ProbeBW_DOWN 0.90`、15% `inflight_hi` headroom、指数 `ProbeBW_UP`、随机化 `ProbeCruise`、L4S `ecnAlpha`、`ProbeRTT` 退出重置下界），由链路 RTT、步调与二项统计统一导出关键控制边界：① 采样窗口下界 `max(minPacingDelay + G, minRTT/4)`，高丢包下按二项存活率变异系数 $\text{CV}$ 自动扩窗至 `minRTT/2`；② 稳态 `ProbeBW_CRUISE` 隔离的轮次级 3/4 EWMA `pathJitter` 配合 `0.90×` 单轮可排空排队阈值 `Q_thresh = max(0.10·minRTT, 3·pathJitter + 2G)`，并将 `randomLossConfidence()` 排队尺度同步对齐至 `max(8ms, Q_thresh)`、在 `Startup` 冷启动期保留当轮峰值 `roundMaxRTTVar` 且深队列急刹需连续两轮触发，兼顾高抖动高丢包与有限 FIFO 尾延迟；③ `Drain / ProbeBW_DOWN` 低于容量采样（`downLossCap`）打破浅缓存/CoDel AQM 的稳态中性不动点（`5–18ms × 60–300ms` 浅缓存 `90.4%–96.4%` 香农，10 ms 浅缓存 `222.5M / Steady 0.97×`）；④ 基于令牌桶守恒律与 $3\sigma$ 检验的零队列限速器检测（温和探测增益 `1/0.90 ≈ 1.11×`、保持期 `max(10·minRTT, bwProbeWait)`、成熟流基础 RTT 骤降 `> 15%` 对称释放旧路径上限）。
   - **单一真源的随机丢包基线与突发感知**：
     - `BBRv3Sender` 统一维护纯净随机丢包基线 `randLossEst` 并直接共享给 `fecController`（消除两套估计器漂移）：总丢包下降时无条件快速收敛（`τ↓ = 0.35·RTT`），上升时受 `w_rand²` 权重与 `downLossCap` 双重制约（`τ↑ = 0.50·RTT`，限速/探测期暂停向上更新）。
     - 叠加零分配的**超额突发方差 `burstExcess()`**（64 包窗口间超额方差 + 丢包相邻聚集度 `p_adj`）与 `0.5σ` UCB 置信上界（`N_eff` 封顶 256）：在 0% 无损与均匀随机丢包（BEC）上不膨胀冗余，自动为 Gilbert-Elliott 突发信道预留余量。
@@ -123,6 +123,18 @@ conn.UseBBRv3(false)
 | **S11** | 伪造乐观 `FEC_RECOVERED` 投毒防御 + 11 类加密内层违规/空帧攻击 + `32,768` 环回绕与洪泛 | 未覆盖序号与内层 `ACK`/`CONNECTION_CLOSE`/`PATH_CHALLENGE`/嵌套 FEC 100% 触发 `PROTOCOL_VIOLATION` 拦截，0 panic |
 | **S12** | `container/heap` 最小堆事件轮模拟器 + 真实内核 `*net.UDPConn` OOB ECN/DF/DPLPMTUD | 消除逐包 `time.AfterFunc` 协程风暴；真实内核 OOB socket 实测 **367.4 Mbps**，`FECController` 热路径 `335.7 ns/op (0 allocs)` |
 
+### 延迟 × 丢包 × 抖动 300 组笛卡尔积压测摘要（`200 Mbps / 150 ms FIFO`，含满载单程时延）
+
+覆盖 `5 档 RTT (50–250 ms) × 6 档丢包 (1%–70%) × 5 档单向抖动 (0/5/15/30/80 ms) × 2 种方向（仅下行 / 双向对称）`，300/300 零报错：
+
+| 单向抖动（双程波动） | 仅下行均值 Sh% | 双向均值 Sh% | 代表性稳态吞吐（150–200 ms RTT，仅下行） | 50–150 ms RTT 满载单程 P50 / P99 |
+| :--- | :---: | :---: | :--- | :--- |
+| **0 ms**（无抖动） | **75.7%** | **64.3%** | `1%: 171–187M · 15%: 144–149M · 30%: 108–123M · 50%: 67M · 70%: 43–44M` | `P50 = 25/50/76 ms · P99 = 32–126 ms` |
+| **5 ms**（双程 0–10 ms） | **72.2%** | **67.3%** | `1%: 167–204M · 15%: 135M · 30%: 117–122M · 50%: 72–86M · 70%: 39–43M` | `P50 = 28/53/78 ms · P99 = 41–183 ms` |
+| **15 ms**（双程 0–30 ms） | **64.1%** | **61.8%** | `1%: 195–199M · 15%: 126–141M · 30%: 84–116M · 50%: 55–83M · 70%: 44M` | `P50 = 34/64/84 ms · P99 = 54–149 ms` |
+| **30 ms**（双程 0–60 ms） | **67.7%** | **58.3%** | `1%: 163M · 5%: 167–170M · 15%: 129–150M · 30%: 106–110M · 50%: 72–73M · 70%: 36–43M` | `P50 = 40/70/95 ms · P99 = 70–240 ms` |
+| **80 ms**（双程 0–160 ms） | **46.4%** | **36.2%** | `1%: 122–131M · 5%: 127–156M · 15%: 99–104M · 30%: 73M · 50%: 55M · 70%: 14–24M` | `P50 = 66/97/120 ms`（50ms 极端 320% 相对抖动受 FIFO 防护约束） |
+
 ---
 
 ## 运行测试套件
@@ -160,7 +172,7 @@ go test -tags=purego -bench=BenchmarkGF256 -benchmem ./internal/fec/...
 - `internal/fec/braid_codec_stress_test.go`, `braid_codec_variants_test.go` — 编解码极限耐力、随机丢包模型与多核算力压测
 - `internal/handshake/tls_conn_utls.go`, `crypto_setup.go` — `crypto/tls` 与 uTLS（`ChromeParrot`）统一的 `ExportKeyingMaterial`
 - `internal/wire/fec_frame.go`, `frame_type.go`, `frame_parser.go`, `transport_parameters.go` — 1-RTT 加密 FEC 帧、原子解析开关与 `0xff0f` 协商
-- `internal/congestion/bbrv3_sender.go`, `bbrv3_sender_test.go` — IETF BBRv3 FEC 感知拥塞控制（全第一性原理闭式公式、Cruise 隔离 `pathJitter`、1-RTT 可排空 `queueThresh`、解耦 `randLossEst`、0ms Policer 对称 `1/0.90 ≈ 1.11×` 温和探测）与单元测试
+- `internal/congestion/bbrv3_sender.go`, `bbrv3_sender_test.go` — IETF BBRv3 FEC 感知拥塞控制（自适应控制边界、Cruise 隔离 `pathJitter`、抖动对齐 `randomLossConfidence`、冷启动抖动保护、0ms Policer 温和探测）与单元测试
 - `internal/ackhandler/sent_packet_handler.go`, `wire_loss.go`, `wire_loss_test.go`, `sent_packet_history.go` — `MarkFECRecovered`、Dormant-FEC 快重传、ACK-Gap 实时物理丢包、活跃窗口 EWMA 融合、等效样本量 `N_eff` 与超额突发方差 `burstExcess`
 - `fec_controller.go`, `packet_packer.go`, `connection.go`, `config.go`, `interface.go` — QUIC 连接集成、`ActivateFEC()`、`UseBBRv3`、队列/Policer 解耦 `randLossEst` + `burstExcessEst` + 单侧 `0.5σ` UCB 置信上界与统计指标
 - `fec_chrome_parrot_test.go`, `fec_e2e_test.go`, `fec_packer_test.go`, `fec_controller_test.go` — 端到端与 `ChromeParrot` 集成测试
