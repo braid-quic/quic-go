@@ -830,7 +830,7 @@
         <li><strong>Time-triggered repair for sparse active streams</strong>: When a stream sends continuously below the debounce threshold (e.g. 4 ms/packet) at low loss (e.g. 1% loss, <i>c</i> ≈ 5%), a packet-count accumulator waits ~20 packets (80 ms) before emitting a repair. Whenever FEC is active (<code>c &gt; 3.5%</code>) and the oldest uncovered source packet has waited ≥ <code>clamp(0.18 · minRTT, 10 ms, 40 ms)</code> (36 ms at 200 ms RTT), the controller emits 1 compact short-window repair and debits 0.5 from the accumulator (0% overhead on lossless dormant links and bulk transfers). <strong>Result: 1%-loss 1,000-msg interactive P90 / P95 drops from 236.5 / 286.4 ms down to 104.4 / 176.5 ms (96.8% zero-retx)</strong>.</li>
       </ul>
       <p style="margin:8px 0 0;">
-        <strong>Measured impact</strong>: On 60fps 4 KB video at 20% / 40% / Video-Conf Heavy burst (GE4), P50 stays pinned at <strong>100.7–101.0 ms</strong> and P99 drops from <strong>984.2 / 1,993.8 / 766.9 ms</strong> (no-FEC) to <strong>361.0 / 392.8 / 332.6 ms</strong> (<strong>94.0%–97.0% zero-retx</strong>; down to <strong>151.8 / 143.6 ms</strong> in the 3-way control suite), while eliminating overhead spikes on 10–20 ms periodic streams.
+        <strong>Measured impact</strong>: On 60fps 4 KB video at 20% / 40% / Video-Conf Heavy burst (GE4), P50 stays pinned at <strong>100.5–101.0 ms</strong> and P99 drops from <strong>862.7 / 1,987.2 / 779.5 ms</strong> (no-FEC) to <strong>334.2 / 383.6 / 200.2 ms</strong> (<strong>96.7%–99.7% zero-retx</strong>; <strong>176.6 / 311.5 ms</strong> in the 3-way control suite), while eliminating overhead spikes on 10–20 ms periodic streams.
       </p>
     </div>
 
