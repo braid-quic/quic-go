@@ -288,6 +288,9 @@
     tr:last-child td { border-bottom: none; }
     tr:hover td { background: rgba(56, 189, 248, 0.05); }
     td.wrap { white-space: normal; line-height: 1.6; }
+    table.fixed-cols { table-layout: fixed; min-width: 860px; }
+    table.fixed-cols th, table.fixed-cols td { white-space: normal; vertical-align: top; line-height: 1.55; }
+    table.fixed-cols th.nowrap, table.fixed-cols td.nowrap { white-space: nowrap; }
     .num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; text-align: right; }
     th.num { text-align: right; }
     .hi-green { color: var(--green); font-weight: 700; }
@@ -1573,14 +1576,21 @@
       To isolate the contribution of loss-tolerant congestion control from FEC itself, we added a third baseline—<strong>BBRv3 with identical delivery-rate compensation (<code>UseBBRv3(true)</code>) and FEC disabled (pure ARQ)</strong>—measured using exact full-transfer wire ratios:
     </p>
     <div class="table-wrap">
-      <table>
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:22%;">
+          <col style="width:14%;">
+          <col style="width:18%;">
+          <col style="width:18%;">
+          <col style="width:28%;">
+        </colgroup>
         <thead>
           <tr>
             <th>Workload (250 Mbps / 200 ms RTT)</th>
             <th class="num">Plain BBRv3 (No FEC)</th>
             <th class="num">Compensated BBRv3 (No FEC)</th>
             <th class="num">Full Braid-QUIC (BBRv3+FEC)</th>
-            <th class="wrap">Attribution Takeaway</th>
+            <th>Attribution Takeaway</th>
           </tr>
         </thead>
         <tbody>
@@ -1596,13 +1606,19 @@
 
     <h3>7.1c Boundary Stress: Shallow Buffer (10 ms FIFO), CoDel AQM (5 ms), and VoIP Rate Cliff</h3>
     <div class="table-wrap">
-      <table>
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:21%;">
+          <col style="width:19%;">
+          <col style="width:16%;">
+          <col style="width:44%;">
+        </colgroup>
         <thead>
           <tr>
             <th>Boundary Scenario (250 Mbps / 200 ms RTT)</th>
             <th class="num">Measured Outcome</th>
             <th class="num">Steady Wire / Fairness</th>
-            <th class="wrap">Honest Assessment</th>
+            <th>Honest Assessment</th>
           </tr>
         </thead>
         <tbody>
@@ -1657,13 +1673,19 @@
 
     <h3>7.3 Codec Stress &amp; Endurance Benchmarks (Zero Byte Corruption)</h3>
     <div class="table-wrap">
-      <table>
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:17%;">
+          <col style="width:43%;">
+          <col style="width:32%;">
+          <col style="width:8%;">
+        </colgroup>
         <thead>
           <tr>
             <th>Stress Category</th>
             <th>Details</th>
             <th class="num">Result (SIMD / Pure Go Fallback)</th>
-            <th>Status</th>
+            <th class="nowrap">Status</th>
           </tr>
         </thead>
         <tbody>
@@ -1681,13 +1703,19 @@
 
     <h3>7.4 S1–S12 Protocol State-Machine, Control-Loop, Fairness, HTTP/3 &amp; Adversarial Security Matrix</h3>
     <div class="table-wrap">
-      <table>
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:18%;">
+          <col style="width:41%;">
+          <col style="width:33%;">
+          <col style="width:8%;">
+        </colgroup>
         <thead>
           <tr>
             <th>Suite</th>
             <th>Extreme Stress Scenario</th>
             <th class="num">Verified Metrics (BBRv3 + Auto-FEC)</th>
-            <th>Status</th>
+            <th class="nowrap">Status</th>
           </tr>
         </thead>
         <tbody>

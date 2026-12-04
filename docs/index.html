@@ -288,6 +288,9 @@
     tr:last-child td { border-bottom: none; }
     tr:hover td { background: rgba(56, 189, 248, 0.05); }
     td.wrap { white-space: normal; line-height: 1.6; }
+    table.fixed-cols { table-layout: fixed; min-width: 860px; }
+    table.fixed-cols th, table.fixed-cols td { white-space: normal; vertical-align: top; line-height: 1.55; }
+    table.fixed-cols th.nowrap, table.fixed-cols td.nowrap { white-space: nowrap; }
     .num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; text-align: right; }
     th.num { text-align: right; }
     .hi-green { color: var(--green); font-weight: 700; }
@@ -1706,14 +1709,21 @@
       为明确剥离「抗丢包拥塞控制」与「前向纠错（FEC）」各自的贡献，我们在 250 Mbps / 200 ms RTT 下增设了第三组对照——<strong>开启同等 BBRv3 投递速率补偿（<code>UseBBRv3(true)</code>）但关闭 FEC（纯 ARQ 重传）</strong>，并采用全量完整传输统计消除切片边界误差：
     </p>
     <div class="table-wrap">
-      <table>
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:22%;">
+          <col style="width:14%;">
+          <col style="width:18%;">
+          <col style="width:18%;">
+          <col style="width:28%;">
+        </colgroup>
         <thead>
           <tr>
             <th>测试项目（250 Mbps / 200 ms RTT）</th>
             <th class="num">普通 BBRv3（无 FEC）</th>
             <th class="num">抗丢包 BBRv3（无 FEC）</th>
             <th class="num">完整 Braid-QUIC（BBRv3+FEC）</th>
-            <th class="wrap">结论归因</th>
+            <th>结论归因</th>
           </tr>
         </thead>
         <tbody>
@@ -1729,13 +1739,19 @@
 
     <h3>7.1c 边界压测：浅缓冲（10 ms FIFO）、CoDel AQM（5 ms）与 VoIP 低频速率悬崖</h3>
     <div class="table-wrap">
-      <table>
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:21%;">
+          <col style="width:19%;">
+          <col style="width:16%;">
+          <col style="width:44%;">
+        </colgroup>
         <thead>
           <tr>
             <th>边界压测场景（250 Mbps / 200 ms RTT）</th>
             <th class="num">实测结果</th>
             <th class="num">稳态倍率 / 公平性</th>
-            <th class="wrap">工程评估</th>
+            <th>工程评估</th>
           </tr>
         </thead>
         <tbody>
@@ -1790,13 +1806,19 @@
 
     <h3>7.3 编解码引擎专项极限耐力与稳定性压测（全程 0 字节损坏）</h3>
     <div class="table-wrap">
-      <table>
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:17%;">
+          <col style="width:43%;">
+          <col style="width:32%;">
+          <col style="width:8%;">
+        </colgroup>
         <thead>
           <tr>
             <th>压测维度</th>
             <th>具体测试内容</th>
             <th class="num">实测结果（SIMD / 纯 Go 回退）</th>
-            <th>结论</th>
+            <th class="nowrap">结论</th>
           </tr>
         </thead>
         <tbody>
@@ -1814,13 +1836,19 @@
 
     <h3>7.4 S1–S12 协议状态机、控制环、公平性、HTTP/3 与对抗安全压测矩阵</h3>
     <div class="table-wrap">
-      <table>
+      <table class="fixed-cols">
+        <colgroup>
+          <col style="width:18%;">
+          <col style="width:41%;">
+          <col style="width:33%;">
+          <col style="width:8%;">
+        </colgroup>
         <thead>
           <tr>
             <th>套件</th>
             <th>极端压测内容</th>
             <th class="num">实测指标（BBRv3 + 自适应 FEC）</th>
-            <th>结论</th>
+            <th class="nowrap">结论</th>
           </tr>
         </thead>
         <tbody>
